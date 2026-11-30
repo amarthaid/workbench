@@ -126,6 +126,26 @@ export async function createCustomApp(args: {
   return (await getCustomApp(args.userId, id))!;
 }
 
+/** Record the client auth method that worked, so later token calls use it directly. */
+export async function setCustomAppAuthMethod(
+  id: string,
+  authMethod: NonNullable<CustomAppMetadata["authMethod"]>
+): Promise<void> {
+  const row = await db.get<{ metadata: string }>("SELECT metadata FROM custom_apps WHERE id = ?", [id]);
+  if (!row) return;
+  let metadata: CustomAppMetadata = {};
+  try {
+    metadata = JSON.parse(row.metadata) as CustomAppMetadata;
+  } catch {
+    /* corrupt metadata degrades to empty */
+  }
+  await db.run("UPDATE custom_apps SET metadata = ?, updated_at = ? WHERE id = ?", [
+    JSON.stringify({ ...metadata, authMethod }),
+    Math.floor(Date.now() / 1000),
+    id,
+  ]);
+}
+
 export async function setCustomAppHeaders(
   userId: string,
   id: string,
