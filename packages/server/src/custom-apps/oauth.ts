@@ -1,7 +1,7 @@
 import { config } from "../config";
 import { normalizeBaseUrl, assertSafeUrl, safeFetch } from "./ssrf";
 import { isOwnResource } from "./loop-guard";
-import { CustomApp, CustomAppMetadata, integrationKey } from "./store";
+import { CustomApp, CustomAppMetadata, integrationKey, setCustomAppAuthMethod } from "./store";
 import {
   createAuthState,
   verifyAuthState,
@@ -216,39 +216,83 @@ export async function buildCustomAppAuthUrl(
   return url.toString();
 }
 
+type AuthMethod = "client_secret_basic" | "client_secret_post" | "none";
+
+/**
+ * One token-endpoint POST with the client authenticated by `method`. Basic keeps
+ * the credentials only in the header (client_id must NOT also be in the body, or
+ * strict servers such as Notion reject it as "multiple authentication
+ * methods"); post and public clients put client_id (and the secret, for post)
+ * in the body.
+ */
+async function postToken(
+  app: CustomApp,
+  tokenEndpoint: string,
+  params: Record<string, string>,
+  method: AuthMethod
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    Accept: "application/json",
+  };
+  const body = new URLSearchParams(params);
+  if (app.clientSecret && method === "client_secret_basic") {
+    headers.Authorization = `Basic ${Buffer.from(`${app.clientId}:${app.clientSecret}`).toString("base64")}`;
+  } else {
+    body.set("client_id", app.clientId!);
+    if (app.clientSecret) body.set("client_secret", app.clientSecret);
+  }
+  if (app.metadata.resourceUrl) body.set("resource", app.metadata.resourceUrl);
+  return safeFetch(tokenEndpoint, { method: "POST", headers, body });
+}
+
+/**
+ * Some servers advertise client_secret_basic but read the client only from the
+ * form body (n8n answers 400 invalid_request, client_id expected a string).
+ * Only a client-authentication complaint on a Basic request is worth one retry
+ * with the credentials in the body.
+ */
+function isClientAuthRejection(status: number, text: string): boolean {
+  return (status === 400 || status === 401) && /client_id|invalid_client/i.test(text);
+}
+
+/**
+ * Token request with the app's recorded auth method; when a Basic request is
+ * refused for client authentication, retry once with post and remember that
+ * method so later refreshes go straight to it. Returns the response to read.
+ */
+async function postTokenWithFallback(
+  app: CustomApp,
+  tokenEndpoint: string,
+  params: Record<string, string>
+): Promise<Response> {
+  const method: AuthMethod = app.metadata.authMethod ?? "client_secret_basic";
+  const first = await postToken(app, tokenEndpoint, params, method);
+  if (first.ok || !app.clientSecret || method !== "client_secret_basic") return first;
+  const text = await first.clone().text();
+  if (!isClientAuthRejection(first.status, text)) return first;
+  const second = await postToken(app, tokenEndpoint, params, "client_secret_post");
+  if (second.ok) {
+    app.metadata = { ...app.metadata, authMethod: "client_secret_post" };
+    await setCustomAppAuthMethod(app.id, "client_secret_post");
+  }
+  return second.ok ? second : first;
+}
+
 async function exchangeCustomAppToken(
   app: CustomApp,
   code: string,
   codeVerifier: string
 ): Promise<{ accessToken: string; refreshToken?: string; expiresAt?: number; scopes: string }> {
-  const { tokenEndpoint, resourceUrl } = app.metadata;
+  const { tokenEndpoint } = app.metadata;
   if (!tokenEndpoint) throw new Error("CustomApp has no token endpoint");
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/x-www-form-urlencoded",
-    Accept: "application/json",
-  };
-  const body = new URLSearchParams({
+  const res = await postTokenWithFallback(app, tokenEndpoint, {
     grant_type: "authorization_code",
     code,
     redirect_uri: customAppCallbackUrl(app.id),
     code_verifier: codeVerifier,
   });
-
-  if (app.clientSecret && app.metadata.authMethod === "client_secret_basic") {
-    // Credentials live only in the Basic header — client_id must NOT also
-    // appear in the body, or strict ASes (Notion) reject it as "multiple
-    // authentication methods".
-    headers.Authorization = `Basic ${Buffer.from(`${app.clientId}:${app.clientSecret}`).toString("base64")}`;
-  } else {
-    // client_secret_post or public client (none): client_id in the body; the
-    // secret joins it only for the post method.
-    body.set("client_id", app.clientId!);
-    if (app.clientSecret) body.set("client_secret", app.clientSecret);
-  }
-  if (resourceUrl) body.set("resource", resourceUrl);
-
-  const res = await safeFetch(tokenEndpoint, { method: "POST", headers, body });
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`Token exchange failed ${res.status}: ${text.slice(0, 200)}`);
@@ -352,27 +396,14 @@ export async function refreshCustomAppToken(
   app: CustomApp,
   refreshToken: string
 ): Promise<{ accessToken: string; refreshToken?: string; expiresAt?: number }> {
-  const { tokenEndpoint, resourceUrl } = app.metadata;
+  const { tokenEndpoint } = app.metadata;
   if (!tokenEndpoint) throw new Error("CustomApp has no token endpoint");
   if (!app.clientId) throw new Error("CustomApp has no registered OAuth client");
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/x-www-form-urlencoded",
-    Accept: "application/json",
-  };
-  const body = new URLSearchParams({
+  const res = await postTokenWithFallback(app, tokenEndpoint, {
     grant_type: "refresh_token",
     refresh_token: refreshToken,
   });
-  if (app.clientSecret && app.metadata.authMethod === "client_secret_basic") {
-    headers.Authorization = `Basic ${Buffer.from(`${app.clientId}:${app.clientSecret}`).toString("base64")}`;
-  } else {
-    body.set("client_id", app.clientId);
-    if (app.clientSecret) body.set("client_secret", app.clientSecret);
-  }
-  if (resourceUrl) body.set("resource", resourceUrl);
-
-  const res = await safeFetch(tokenEndpoint, { method: "POST", headers, body });
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`Refresh failed ${res.status}: ${text.slice(0, 200)}`);
