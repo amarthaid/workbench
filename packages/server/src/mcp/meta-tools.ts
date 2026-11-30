@@ -843,6 +843,16 @@ function effectFields(effect: ToolEffect) {
   };
 }
 
+/**
+ * A user-chosen app name as it appears in agent-facing output. It is data, never
+ * prose: control characters and line breaks are removed (so it cannot start a
+ * new line of instructions) and the length is capped.
+ */
+export function agentLabel(name: string): string {
+  // eslint-disable-next-line no-control-regex
+  return name.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+}
+
 const SEARCH_LIMIT_DEFAULT = 10;
 const SEARCH_LIMIT_MAX = 50;
 const SEARCH_DESCRIPTION =
@@ -866,14 +876,24 @@ export const metaTools = [
         ...(await ensureIndex(ctx.userId)),
       ];
       const ranked = rankTools(all, args.query, args.limit ?? SEARCH_LIMIT_DEFAULT);
+      // A custom app is keyed `custom:<uuid>`; give the name the user chose so an
+      // agent can tell the apps apart. The key stays the identifier.
+      const customNames = new Map<string, string>();
+      if (ranked.some(({ tool }) => tool.integration.startsWith("custom:"))) {
+        for (const c of await listCustomApps(ctx.userId)) customNames.set(integrationKey(c.id), agentLabel(c.name));
+      }
       return {
-        tools: ranked.map(({ tool, score }) => ({
-          name: tool.name,
-          description: tool.description,
-          integration: tool.integration,
-          score,
-          effect: effectOf(tool),
-        })),
+        tools: ranked.map(({ tool, score }) => {
+          const integrationName = customNames.get(tool.integration);
+          return {
+            name: tool.name,
+            description: tool.description,
+            integration: tool.integration,
+            ...(integrationName ? { integrationName } : {}),
+            score,
+            effect: effectOf(tool),
+          };
+        }),
       };
     },
   },
@@ -937,6 +957,7 @@ export const metaTools = [
       const items = await Promise.all(
         integrations.map(async (i) => ({
           name: i.name,
+          ...(i.displayName ? { displayName: agentLabel(i.displayName) } : {}),
           version: i.version,
           connected:
             i.auth.type === "none"
@@ -952,6 +973,7 @@ export const metaTools = [
           // Same key as search_tools/execute_tools (`custom:<id>`), so agents
           // see one consistent identifier.
           name: integrationKey(c.id),
+          displayName: agentLabel(c.name),
           version: "MCP",
           connected: await isCustomAppConnected(ctx.userId, c),
         }))
