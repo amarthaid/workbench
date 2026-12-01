@@ -177,6 +177,16 @@ export const configSchema = z.object({
   // for free. Set this and point the scraper's Authorization: Bearer header
   // at it to re-enable scraping.
   METRICS_TOKEN: z.string().optional(),
+  // A second, internal listener that serves only GET /metrics with no
+  // credential, for scrapers that cannot send a Bearer header (annotation-based
+  // Prometheus discovery). It is safe only because nothing routes to it: do not
+  // list this port on a Service, ingress or gateway, and keep it off the public
+  // network. Unset = no such listener. The main port's /metrics is unchanged
+  // (closed unless METRICS_TOKEN is set).
+  METRICS_PORT: z.string().regex(/^\d{1,5}$/, "METRICS_PORT must be a port number").optional(),
+  // Interface for that listener. 0.0.0.0 reaches the pod IP; use 127.0.0.1 for a
+  // sidecar scraper.
+  METRICS_HOST: z.string().default("0.0.0.0"),
   // Internal URL for /mcp — used to route browser tools/call requests through
   // the mesh so that Istio's consistent-hash DestinationRule (keyed on
   // X-Browser-Session) places Chromium on the same replica for every call.

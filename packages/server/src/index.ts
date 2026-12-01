@@ -35,7 +35,7 @@ import { availableParallelism } from "node:os";
 import { db } from "./db.js";
 import "./telemetry/tracing";
 import { httpRequestsTotal, httpRequestDuration } from "./telemetry/metrics";
-import { registerMetricsRoute } from "./telemetry/metrics-route";
+import { registerMetricsRoute, startMetricsListener } from "./telemetry/metrics-route";
 import { flushAuditDestinations } from "./audit/destinations";
 import { installAuditContext } from "./audit/context";
 import { trustProxyOption } from "./trust-proxy";
@@ -135,6 +135,7 @@ async function main() {
 
   await app.listen({ port: parseInt(config.PORT), host: "0.0.0.0" });
   console.log(`Server running on port ${config.PORT}`);
+  await startMetricsListener();
 }
 
 if (config.CLUSTER_ENABLED) {
