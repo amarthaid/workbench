@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import type { FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
 import { config } from "../config";
 import { metricsRegistry } from "./metrics";
 
@@ -28,4 +28,43 @@ export function registerMetricsRoute(app: FastifyInstance): void {
     reply.header("Content-Type", metricsRegistry.contentType);
     return metricsRegistry.metrics();
   });
+}
+
+/**
+ * The internal metrics app: GET /metrics and nothing else, no credential. It
+ * exists on its own port (METRICS_PORT) that is never routed from outside, so
+ * reachability is the access control. Every other path, including the request
+ * for the app's own routes, is a bare 404.
+ */
+export function buildMetricsApp(): FastifyInstance {
+  const app = Fastify({ logger: false });
+  app.get("/metrics", async (_request, reply) => {
+    reply.header("Content-Type", metricsRegistry.contentType);
+    return metricsRegistry.metrics();
+  });
+  app.setNotFoundHandler((_request, reply) => reply.status(404).send());
+  return app;
+}
+
+/**
+ * Start the internal listener when METRICS_PORT is set. A bad value or a port
+ * equal to the main one is logged and skipped: the server must still start, and
+ * /metrics on the main port keeps its token rule.
+ */
+export async function startMetricsListener(): Promise<FastifyInstance | null> {
+  if (!config.METRICS_PORT) return null;
+  const port = parseInt(config.METRICS_PORT, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || String(port) === String(config.PORT)) {
+    console.error(`[metrics] METRICS_PORT=${config.METRICS_PORT} is not usable (must be 1-65535 and differ from PORT); internal listener not started`);
+    return null;
+  }
+  const app = buildMetricsApp();
+  try {
+    await app.listen({ port, host: config.METRICS_HOST });
+  } catch (err) {
+    console.error(`[metrics] could not listen on ${config.METRICS_HOST}:${port}: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+  console.log(`[metrics] internal listener on ${config.METRICS_HOST}:${port}`);
+  return app;
 }
