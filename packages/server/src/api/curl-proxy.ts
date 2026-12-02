@@ -4,7 +4,7 @@ import { verifyCurlToken } from "../auth/curl-session";
 import { createContext, type ToolContext } from "../plugins/context";
 import { registry } from "../plugins/registry";
 import { auditLogger } from "../audit/logger";
-import { noteAuth } from "../audit/context";
+import { noteAuth, requestLogFields } from "../audit/context";
 
 const AUDIT_PATH_MAX = 300;
 
@@ -108,6 +108,17 @@ async function resolveProxyBaseUrl(proxy: NonNullable<IntegrationProxy>, ctx: To
   throw new Error(`Cannot resolve proxy base URL for ${name}`);
 }
 
+/**
+ * The base URL's last path segment when it looks like an API version (`2.0`,
+ * `v1`, `3`), else undefined. Callers sometimes repeat it at the start of the
+ * path the proxy already prefixes.
+ */
+export function trailingVersionSegment(base: string): string | undefined {
+  const path = base.split(/[?#]/)[0].replace(/^[a-z][a-z0-9+.-]*:\/\/[^/]*/i, "");
+  const last = path.split("/").filter(Boolean).pop();
+  return last && /^v?\d+(\.\d+)*$/.test(last) ? last : undefined;
+}
+
 export async function registerCurlProxy(app: FastifyInstance): Promise<void> {
   await app.register(async (scope) => {
     // Parse every content-type as a raw buffer so the proxy can forward the
@@ -141,11 +152,23 @@ export async function registerCurlProxy(app: FastifyInstance): Promise<void> {
         } catch {
           return reply.code(401).send({ error: "Invalid or expired curl session token" });
         }
-
         const params = request.params as { integration: string; "*": string };
         const integration = params.integration;
         const tail = params["*"] ?? "";
         const start = Date.now();
+
+        // Attribute the request's own log lines (including "request completed")
+        // to the caller, with the field names of the "tool executed" lines.
+        // Never the query, the Authorization header or the token. A lookup
+        // failure must not fail the call.
+        try {
+          const log = request.log.child({ ...(await requestLogFields(session.userId)), user_id: session.userId, integration });
+          // Fastify's "request completed" line is written through reply.log.
+          request.log = log;
+          reply.log = log;
+        } catch {
+          // log without attribution
+        }
         const audit = (outcome: { status?: number; error?: string }) =>
           auditCurl(session.userId, integration, request.method, tail, start, outcome);
 
@@ -178,6 +201,14 @@ export async function registerCurlProxy(app: FastifyInstance): Promise<void> {
           const msg = err instanceof Error ? err.message : String(err);
           await audit({ status: 502, error: "cannot resolve proxy base URL" });
           return reply.code(502).send({ error: `Cannot resolve proxy base URL: ${msg}` });
+        }
+
+        // 5b. The proxy already adds the base's API version (e.g. /2.0). A path
+        // that repeats it as its first segment would double it upstream.
+        const version = trailingVersionSegment(base);
+        if (version && tail.split("/")[0] === version) {
+          await audit({ status: 400, error: "path repeats the API version prefix the proxy adds" });
+          return reply.code(400).send({ error: `The proxy already adds /${version} for this integration; remove it from the path` });
         }
 
         // 6. Build the target URL, preserving the original query string.

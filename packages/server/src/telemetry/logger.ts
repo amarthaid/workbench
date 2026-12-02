@@ -1,6 +1,14 @@
 import { redactAudioPath } from "../audio/capability";
 import { clientIp } from "../trust-proxy";
 
+// A /c/<integration>/* url is logged without its query string: the proxy
+// forwards the caller's query upstream and it can carry search terms or tokens.
+export function redactProxyQuery(url: string): string {
+  if (!url.startsWith("/c/")) return url;
+  const q = url.indexOf("?");
+  return q < 0 ? url : url.slice(0, q);
+}
+
 // Redact secrets from logs. req.url is kept visible for request tracing,
 // except for the browser audio capability (a live call's only credential,
 // valid for hours), which the req serializer masks. The jot upload token
@@ -39,7 +47,7 @@ export const loggerOptions = {
       }
       return {
         method: req.method,
-        url: redactAudioPath(req.url ?? ""),
+        url: redactProxyQuery(redactAudioPath(req.url ?? "")),
         hostname: req.hostname,
         remoteAddress,
         peerAddress: req.socket?.remoteAddress,
