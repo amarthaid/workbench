@@ -69,6 +69,7 @@ import { normalizeBaseUrl } from "../custom-apps/ssrf";
 import { invalidateIndex, ensureIndex } from "../custom-apps/index";
 import { can } from "../permissions/store";
 import { evictSession } from "../custom-apps/client";
+import { pauseSpacesPinnedTo } from "../spaces/pins";
 import { markConnected, startReaper, redeemPending, getPending, createPending } from "../auth/connections";
 import { resumeAuthorize } from "../auth/oauth-server/resume";
 import { AccountPendingError, isRecentlyDeclined } from "../approvals/signup";
@@ -716,6 +717,13 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     try {
       const done = await handlePluginCallback(integration, code, state, binding);
       await markConnected(done.userId, integration, done.connectId, { account: done.account, label: done.label });
+      // A reconnect that could not verify who signed in: delegated Spaces pinned
+      // to this account stop until the owner confirms them again.
+      if (done.needsSpacePause) {
+        await pauseSpacesPinnedTo(done.userId, integration, done.connectionId, "a reconnect could not verify the account").catch((e) =>
+          request.log.warn({ integration, err: e instanceof Error ? e.message : String(e) }, "pausing delegated Spaces failed")
+        );
+      }
       return result("ok");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
