@@ -20,3 +20,5 @@
 .origins-add-row .ui-input { flex: 1 1 280px; width: auto; min-width: 0; font-family: var(--font-mono, ui-monospace, monospace); font-size: 13px; }
 .origins-warn { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-8); font-size: 13px; color: var(--text-2); }
 .origins-error { margin: 0; font-size: 12px; color: var(--danger); }
+
+.origins-help { margin: 0; font-size: 12px; color: var(--text-3); }

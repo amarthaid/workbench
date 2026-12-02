@@ -12,7 +12,7 @@ import "./space-origins.css";
 
 const USES: SpaceOriginUse[] = ["embed", "media", "code"];
 const USE_LABEL: Record<SpaceOriginUse, string> = {
-  embed: "Embeds",
+  embed: "Video and embeds",
   media: "Images, media, fonts",
   code: "Styles and scripts",
 };
@@ -232,6 +232,9 @@ export function SpaceOriginsCard({ origins, onSaved }: { origins: SpaceOrigin[];
               disabled={busy}
               onToggle={(u) => setPicked((p) => (p.includes(u) ? p.filter((x) => x !== u) : [...p, u]))}
             />
+            <p className="origins-help">
+              Video and embeds are played in the portal's own player when a Space asks for one. They never load inside the Space.
+            </p>
             {picked.includes("code") && (
               <p className="origins-warn">
                 <Badge variant="orange">Higher risk</Badge> A host allowed for styles and scripts can run code inside every

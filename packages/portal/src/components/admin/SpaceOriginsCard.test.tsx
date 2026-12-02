@@ -35,7 +35,7 @@ describe("SpaceOriginsCard list", () => {
     renderCard();
     const yt = row("https://www.youtube-nocookie.com");
     expect(within(yt).getByRole("group", { name: "Allowed for https://www.youtube-nocookie.com" })).toBeInTheDocument();
-    expect(chip(yt, "Embeds")).toHaveAttribute("aria-pressed", "true");
+    expect(chip(yt, "Video and embeds")).toHaveAttribute("aria-pressed", "true");
     expect(chip(yt, "Images, media, fonts")).toHaveAttribute("aria-pressed", "false");
     expect(chip(yt, "Styles and scripts")).toHaveAttribute("aria-pressed", "false");
     expect(yt).toHaveTextContent("Added by admin@example.com, 3d ago");
@@ -50,6 +50,13 @@ describe("SpaceOriginsCard list", () => {
   it("says plainly when nothing is allowed", () => {
     renderCard([]);
     expect(screen.getByText("Nothing allowed. Spaces cannot load from outside this workbench.")).toBeInTheDocument();
+  });
+
+  it("explains that video and embeds play in the portal player, not in the Space", () => {
+    renderCard([]);
+    expect(
+      screen.getByText("Video and embeds are played in the portal's own player when a Space asks for one. They never load inside the Space.")
+    ).toBeInTheDocument();
   });
 
   it("states what is always blocked", () => {
@@ -75,7 +82,7 @@ describe("SpaceOriginsCard changes", () => {
 
   it("turning a use off needs no confirm", async () => {
     renderCard();
-    fireEvent.click(chip(row("https://images.example.com"), "Embeds"));
+    fireEvent.click(chip(row("https://images.example.com"), "Video and embeds"));
     await waitFor(() =>
       expect(api.setAdminSpaceOrigins).toHaveBeenCalledWith([
         body(LIST)[0],
@@ -140,11 +147,11 @@ describe("SpaceOriginsCard changes", () => {
     renderCard();
     const yt = row("https://www.youtube-nocookie.com");
     fireEvent.click(chip(yt, "Images, media, fonts"));
-    await waitFor(() => expect(chip(yt, "Embeds")).toBeDisabled());
+    await waitFor(() => expect(chip(yt, "Video and embeds")).toBeDisabled());
     expect(screen.getByRole("button", { name: "Remove https://images.example.com" })).toBeDisabled();
     expect(screen.getByLabelText("Host to add")).toBeDisabled();
     done(LIST);
-    await waitFor(() => expect(chip(yt, "Embeds")).toBeEnabled());
+    await waitFor(() => expect(chip(yt, "Video and embeds")).toBeEnabled());
   });
 });
 
@@ -157,12 +164,12 @@ describe("SpaceOriginsCard add form", () => {
   it("labels the controls, defaults to Embeds, and disables Add until valid input", () => {
     renderCard([]);
     const group = screen.getByRole("group", { name: "Allowed for the new host" });
-    expect(within(group).getByRole("button", { name: "Embeds" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(group).getByRole("button", { name: "Video and embeds" })).toHaveAttribute("aria-pressed", "true");
     const btn = screen.getByRole("button", { name: "Add host" });
     expect(btn).toBeDisabled();
     fireEvent.change(screen.getByLabelText("Host to add"), { target: { value: "https://player.example.com" } });
     expect(btn).toBeEnabled();
-    fireEvent.click(within(group).getByRole("button", { name: "Embeds" }));
+    fireEvent.click(within(group).getByRole("button", { name: "Video and embeds" }));
     expect(btn).toBeDisabled();
   });
 
