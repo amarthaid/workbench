@@ -99,10 +99,19 @@ wait_for_connection({ connectionId })
 | `bitbucket_decline_pr` | Close the PR without merging |
 | `bitbucket_list_pr_commits` | The PR's commits as slim rows |
 | `bitbucket_get_file` | Raw file contents at a specific ref |
+| `bitbucket_list_dir` | Directory listing at a ref (name, type, size, path) |
+| `bitbucket_search_code` | Code search across a workspace, with trimmed matching lines |
+| `bitbucket_list_commits` | Commits on a branch or path as slim rows |
+| `bitbucket_get_commit` | One commit with its diffstat, and an optional capped raw diff |
+| `bitbucket_list_branches` | Branches with tip commit, optional name filter |
+| `bitbucket_list_tags` | Tags with tagged commit, optional name filter |
 | `bitbucket_list_default_reviewers` | Who Bitbucket will auto-attach to new PRs |
 | `bitbucket_search_users` | Resolve workspace members to UUIDs |
 | `bitbucket_trigger_pipeline` | Start a default or custom pipeline on a ref |
 | `bitbucket_get_pipeline` | Poll one pipeline's state and result |
+| `bitbucket_list_pipelines` | Recent pipeline runs, newest first |
+| `bitbucket_list_pipeline_steps` | The steps of one run, or a single step |
+| `bitbucket_get_pipeline_step_log` | Tail of a step's log, capped, with a truncated flag |
 | `bitbucket_stop_pipeline` | Stop a running pipeline |
 | `bitbucket_get_clone_url` | Mint `https://x-token-auth:<token>@bitbucket.org/...` for clone, pull, or push |
 

@@ -431,7 +431,7 @@ export const declinePR = {
 export const getFile = {
   name: "bitbucket_get_file",
   description:
-    "Read a file's raw text content from a repository at a specific ref. `ref` is required and must be a real branch name or commit hash (e.g. \"main\" or a 40-char SHA — \"HEAD\" is NOT valid on this API). Useful for seeing surrounding code that a PR diff doesn't show. Returns the file contents as plain text.",
+    "Read a file's raw text content from a repository at a specific ref. `ref` is required and must be a real branch name or commit hash (e.g. \"main\" or a 40-char SHA — \"HEAD\" is NOT valid on this API). Useful for seeing surrounding code that a PR diff doesn't show. Returns the file contents as plain text. To browse a directory instead, use bitbucket_list_dir.",
   integration: "atlassian-bitbucket",
   effect: "read",
   inputSchema: z.object({
@@ -670,5 +670,351 @@ export const searchUsers = {
         })),
       hasMore: Boolean(data.next),
     };
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Read tools for code browsing, search, pipelines, commits and refs.
+// Every path segment is encoded, and every response is shaped to the fields an
+// agent acts on (no links, avatars or nested owner objects).
+// ---------------------------------------------------------------------------
+
+const MAX_TEXT_CHARS = 20000;
+
+const seg = (s: unknown) => encodeURIComponent(String(s));
+const repoBase = (workspace: string, repoSlug: string) =>
+  `${BASE}/repositories/${seg(workspace)}/${seg(repoSlug)}`;
+const encodePath = (p: string) =>
+  String(p)
+    .split("/")
+    .filter((s) => s.length > 0)
+    .map(encodeURIComponent)
+    .join("/");
+
+function pageParams(args: any, defaultLen: number): URLSearchParams {
+  const params = new URLSearchParams();
+  params.set("page", String(args.page ?? 1));
+  params.set("pagelen", String(args.pagelen ?? defaultLen));
+  return params;
+}
+
+/** Keep the last `max` characters, reporting the original size. */
+function tailText(text: string, max: number) {
+  const truncated = text.length > max;
+  return { text: truncated ? text.slice(text.length - max) : text, truncated, total_chars: text.length };
+}
+
+function firstLine(s: unknown): string | undefined {
+  return typeof s === "string" ? s.split("\n")[0] : undefined;
+}
+
+export const listDir = {
+  name: "bitbucket_list_dir",
+  description:
+    "List the entries of a directory in a repository at a ref. Returns { entries: [{ name, type: commit_file | commit_directory, size (files only), path }], hasMore }. Omit `path` for the repository root. `ref` must be a real branch name or commit hash (\"HEAD\" is not valid). Use this to explore a repo's layout before reading a file with bitbucket_get_file. Page forward with `page` (pagelen defaults to 100).",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string(),
+    repoSlug: z.string(),
+    ref: z.string().describe("Branch name or commit hash (\"HEAD\" is not valid)"),
+    path: z.string().optional().describe("Directory path within the repository; omit for the root"),
+    page: z.number().default(1),
+    pagelen: z.number().default(100),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const p = args.path ? encodePath(args.path) : "";
+    const res = await ctx.http(
+      `${repoBase(args.workspace, args.repoSlug)}/src/${seg(args.ref)}/${p ? `${p}/` : ""}?${pageParams(args, 100)}`
+    );
+    const data = await res.json();
+    return {
+      entries: (data.values ?? []).map((e: any) => {
+        const path = String(e.path ?? "");
+        const out: any = { name: path.split("/").pop(), type: e.type, path };
+        if (e.type === "commit_file" && e.size !== undefined) out.size = e.size;
+        return out;
+      }),
+      hasMore: Boolean(data.next),
+    };
+  },
+};
+
+export const searchCode = {
+  name: "bitbucket_search_code",
+  description:
+    "Search code across a workspace's repositories. Returns { results: [{ path, match_count, lines: [{ line, text }] }], hasMore } where lines are the matching lines (each trimmed to 200 characters, at most 5 per file). Bitbucket's code search must be enabled on the workspace and only indexes default branches. `query` is the search string; Bitbucket supports filters such as `repo:name`, `lang:ts`, `path:src`, `ext:json` inside it. workspace defaults to the user's first workspace. Page forward with `page` (pagelen defaults to 10).",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string().optional(),
+    query: z.string().describe("Search string, optionally with filters such as repo:name lang:ts"),
+    page: z.number().default(1),
+    pagelen: z.number().default(10),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const workspace = await resolveWorkspace(ctx, args.workspace);
+    const params = new URLSearchParams();
+    params.set("search_query", String(args.query));
+    params.set("page", String(args.page ?? 1));
+    params.set("pagelen", String(args.pagelen ?? 10));
+    const res = await ctx.http(`${BASE}/workspaces/${seg(workspace)}/search/code?${params}`);
+    const data = await res.json();
+    return {
+      results: (data.values ?? []).map((v: any) => ({
+        path: v.file?.path,
+        match_count: v.content_match_count,
+        lines: (v.content_matches ?? [])
+          .flatMap((m: any) => m.lines ?? [])
+          .slice(0, 5)
+          .map((l: any) => ({
+            line: l.line,
+            text: (l.segments ?? []).map((s: any) => s.text ?? "").join("").slice(0, 200),
+          })),
+      })),
+      hasMore: Boolean(data.next),
+    };
+  },
+};
+
+function slimPipelineRow(p: any) {
+  return {
+    uuid: p.uuid,
+    build_number: p.build_number,
+    state: p.state?.name,
+    result: p.state?.result?.name ?? p.state?.stage?.name,
+    ref_name: p.target?.ref_name,
+    created_on: p.created_on,
+    duration_in_seconds: p.duration_in_seconds,
+  };
+}
+
+export const listPipelines = {
+  name: "bitbucket_list_pipelines",
+  description:
+    "List a repository's Bitbucket Pipelines runs, newest first, as slim rows { uuid, build_number, state (PENDING | IN_PROGRESS | COMPLETED), result (SUCCESSFUL | FAILED | STOPPED), ref_name, created_on, duration_in_seconds }. Use to find a recent or failing run, then bitbucket_list_pipeline_steps for its steps. Returns { pipelines, hasMore }; page forward with `page` (pagelen defaults to 10). workspace defaults to the user's first workspace.",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string().optional(),
+    repoSlug: z.string(),
+    page: z.number().default(1),
+    pagelen: z.number().default(10),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const workspace = await resolveWorkspace(ctx, args.workspace);
+    const params = new URLSearchParams();
+    params.set("sort", "-created_on");
+    params.set("page", String(args.page ?? 1));
+    params.set("pagelen", String(args.pagelen ?? 10));
+    const res = await ctx.http(`${repoBase(workspace, args.repoSlug)}/pipelines/?${params}`);
+    const data = await res.json();
+    return {
+      pipelines: (data.values ?? []).map(slimPipelineRow),
+      hasMore: Boolean(data.next),
+    };
+  },
+};
+
+function slimStep(s: any) {
+  return {
+    uuid: s.uuid,
+    name: s.name,
+    state: s.state?.name,
+    result: s.state?.result?.name ?? s.state?.stage?.name,
+    started_on: s.started_on,
+    completed_on: s.completed_on,
+    duration_in_seconds: s.duration_in_seconds,
+  };
+}
+
+export const listPipelineSteps = {
+  name: "bitbucket_list_pipeline_steps",
+  description:
+    "List the steps of one pipeline run as slim rows { uuid, name, state, result, started_on, completed_on, duration_in_seconds }. Pass `stepUuid` to fetch just that step. Use to find which step failed, then bitbucket_get_pipeline_step_log with its uuid to read the output. Returns { steps }. pipelineUuid is the uuid (with braces) from bitbucket_list_pipelines. workspace defaults to the user's first workspace.",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string().optional(),
+    repoSlug: z.string(),
+    pipelineUuid: z.string().describe("Pipeline uuid (with braces)"),
+    stepUuid: z.string().optional().describe("Fetch only this step"),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const workspace = await resolveWorkspace(ctx, args.workspace);
+    const base = `${repoBase(workspace, args.repoSlug)}/pipelines/${seg(args.pipelineUuid)}/steps/`;
+    if (args.stepUuid) {
+      const res = await ctx.http(`${base}${seg(args.stepUuid)}`);
+      const s = await res.json();
+      return { steps: s && s.uuid ? [slimStep(s)] : [] };
+    }
+    const res = await ctx.http(`${base}?pagelen=100`);
+    const data = await res.json();
+    return { steps: (data.values ?? []).map(slimStep) };
+  },
+};
+
+export const getPipelineStepLog = {
+  name: "bitbucket_get_pipeline_step_log",
+  description:
+    "Read the log output of one pipeline step as text. Logs are huge, so only the last `maxChars` characters (default 20000, the tail is where failures usually are) are returned. Returns { log, truncated, total_chars }; truncated is true when earlier output was dropped. Get stepUuid from bitbucket_list_pipeline_steps. workspace defaults to the user's first workspace.",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string().optional(),
+    repoSlug: z.string(),
+    pipelineUuid: z.string().describe("Pipeline uuid (with braces)"),
+    stepUuid: z.string().describe("Step uuid (with braces)"),
+    maxChars: z.number().default(MAX_TEXT_CHARS).describe("Characters of log tail to return"),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const workspace = await resolveWorkspace(ctx, args.workspace);
+    const res = await ctx.http(
+      `${repoBase(workspace, args.repoSlug)}/pipelines/${seg(args.pipelineUuid)}/steps/${seg(args.stepUuid)}/log`
+    );
+    const text = await readText(res);
+    const max = Math.max(1, Math.min(Number(args.maxChars ?? MAX_TEXT_CHARS), MAX_TEXT_CHARS));
+    const t = tailText(text, max);
+    return { log: t.text, truncated: t.truncated, total_chars: t.total_chars };
+  },
+};
+
+function commitAuthor(c: any) {
+  return c.author?.user?.display_name ?? c.author?.raw;
+}
+
+export const listCommits = {
+  name: "bitbucket_list_commits",
+  description:
+    "List commits in a repository, newest first, as slim rows { hash (full), message (first line), author, date }. Pass `branch` (a branch, tag or commit; may contain slashes) to list that history, otherwise the default branch is used. Optional `path` limits to commits touching a file or directory. Returns { commits, hasMore }; page forward with `page` (pagelen defaults to 10). Use bitbucket_get_commit for one commit's detail and changed files.",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string(),
+    repoSlug: z.string(),
+    branch: z.string().optional().describe("Branch, tag or commit to list history from"),
+    path: z.string().optional().describe("Only commits that touch this path"),
+    page: z.number().default(1),
+    pagelen: z.number().default(10),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const params = pageParams(args, 10);
+    if (args.path) params.set("path", String(args.path));
+    const suffix = args.branch ? `/${seg(args.branch)}` : "";
+    const res = await ctx.http(`${repoBase(args.workspace, args.repoSlug)}/commits${suffix}?${params}`);
+    const data = await res.json();
+    return {
+      commits: (data.values ?? []).map((c: any) => ({
+        hash: c.hash,
+        message: firstLine(c.message),
+        author: commitAuthor(c),
+        date: c.date,
+      })),
+      hasMore: Boolean(data.next),
+    };
+  },
+};
+
+export const getCommit = {
+  name: "bitbucket_get_commit",
+  description:
+    "Get one commit: { hash, message (full), author, date, parents, url, diffstat: [{ path, status, lines_added, lines_removed }] }. The diffstat lists changed files without their content. Set `includeDiff` to also get the raw unified diff as `diff`, capped at 20000 characters with diff_truncated and diff_total_chars. Use after bitbucket_list_commits.",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string(),
+    repoSlug: z.string(),
+    hash: z.string().describe("Commit hash"),
+    includeDiff: z.boolean().default(false).describe("Also return the raw diff, capped at 20000 characters"),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const base = repoBase(args.workspace, args.repoSlug);
+    const h = seg(args.hash);
+    const [commitRes, statRes] = await Promise.all([
+      ctx.http(`${base}/commit/${h}`),
+      ctx.http(`${base}/diffstat/${h}?pagelen=100`),
+    ]);
+    const c = await commitRes.json();
+    const stat = await statRes.json();
+    const out: any = {
+      hash: c.hash,
+      message: c.message,
+      author: commitAuthor(c),
+      date: c.date,
+      parents: (c.parents ?? []).map((p: any) => p.hash),
+      url: c.links?.html?.href,
+      diffstat: (stat.values ?? []).map((d: any) => ({
+        path: d.new?.path ?? d.old?.path,
+        status: d.status,
+        lines_added: d.lines_added,
+        lines_removed: d.lines_removed,
+      })),
+    };
+    if (args.includeDiff) {
+      const diffRes = await ctx.http(`${base}/diff/${h}`);
+      const text = await readText(diffRes);
+      const truncated = text.length > MAX_TEXT_CHARS;
+      out.diff = truncated ? text.slice(0, MAX_TEXT_CHARS) : text;
+      out.diff_truncated = truncated;
+      out.diff_total_chars = text.length;
+    }
+    return out;
+  },
+};
+
+function refRow(r: any) {
+  return {
+    name: r.name,
+    hash: r.target?.hash,
+    date: r.target?.date,
+    message: firstLine(r.target?.message),
+  };
+}
+
+function refFilter(params: URLSearchParams, query: unknown) {
+  if (query) params.set("q", `name ~ "${String(query).replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`);
+}
+
+export const listBranches = {
+  name: "bitbucket_list_branches",
+  description:
+    "List a repository's branches as slim rows { name, hash (tip commit), date, message (tip commit first line) }. Optional `query` filters to branch names containing that text. Returns { branches, hasMore }; page forward with `page` (pagelen defaults to 25). Use to confirm a branch exists before bitbucket_create_pr or bitbucket_trigger_pipeline.",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string(),
+    repoSlug: z.string(),
+    query: z.string().optional().describe("Substring filter on the branch name"),
+    page: z.number().default(1),
+    pagelen: z.number().default(25),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const params = pageParams(args, 25);
+    refFilter(params, args.query);
+    const res = await ctx.http(`${repoBase(args.workspace, args.repoSlug)}/refs/branches?${params}`);
+    const data = await res.json();
+    return { branches: (data.values ?? []).map(refRow), hasMore: Boolean(data.next) };
+  },
+};
+
+export const listTags = {
+  name: "bitbucket_list_tags",
+  description:
+    "List a repository's tags as slim rows { name, hash (tagged commit), date, message (first line) }. Optional `query` filters to tag names containing that text. Returns { tags, hasMore }; page forward with `page` (pagelen defaults to 25). Use to find a release tag to pass as a ref to bitbucket_get_file or bitbucket_list_dir.",
+  integration: "atlassian-bitbucket",
+  effect: "read",
+  inputSchema: z.object({
+    workspace: z.string(),
+    repoSlug: z.string(),
+    query: z.string().optional().describe("Substring filter on the tag name"),
+    page: z.number().default(1),
+    pagelen: z.number().default(25),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const params = pageParams(args, 25);
+    refFilter(params, args.query);
+    const res = await ctx.http(`${repoBase(args.workspace, args.repoSlug)}/refs/tags?${params}`);
+    const data = await res.json();
+    return { tags: (data.values ?? []).map(refRow), hasMore: Boolean(data.next) };
   },
 };
