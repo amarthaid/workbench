@@ -1,4 +1,4 @@
 .video-player-frame { display: block; width: 100%; aspect-ratio: 16 / 9; border: 0; border-radius: var(--radius); background: var(--bg-sunk); }
-.video-player-facade { display: grid; place-items: center; gap: var(--s-8); aspect-ratio: 16 / 9; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-sunk); text-align: center; padding: var(--s-16); }
+.video-player-facade { display: grid; place-content: center; justify-items: center; gap: var(--s-8); aspect-ratio: 16 / 9; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-sunk); text-align: center; padding: var(--s-16); }
 .video-player-facade p { margin: 0; font-size: 13px; color: var(--text-2); }
 .video-player-host { font-family: var(--font-mono, ui-monospace, monospace); font-size: 14px; overflow-wrap: anywhere; }
