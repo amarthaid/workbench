@@ -5,6 +5,7 @@ import { effectOf } from "@a-workbench/shared";
 import { config } from "../config";
 import { registry } from "../plugins/registry";
 import { executeSingle, executeMany, type ExecResult } from "../mcp/meta-tools";
+import { ACCOUNT_MAX_LENGTH } from "../mcp/account-select";
 import { resolveMcpUser } from "../auth/oauth-server/resolve";
 import { getToken } from "../auth/tokens";
 import { hasValidCookies } from "../auth/cookie";
@@ -20,12 +21,32 @@ import { hasRecipe, runWithBrowserAffinity } from "../auth/reconnect/affinity";
 // A caller that wants a whole 2 MB payload uses this endpoint.
 
 const SingleBody = z.object({ tool: z.string().min(1), args: z.record(z.unknown()).optional() });
+// A batch item may name its own account (a sibling of `tool` and `args`, as in
+// execute_tools). The single form never reads `account` from the body: a flat
+// body's unknown keys are tool arguments, so it travels in the query or header.
+const BatchItem = SingleBody.extend({ account: z.string().min(1).max(ACCOUNT_MAX_LENGTH).optional() });
 const BatchBody = z.object({
-  executions: z.array(SingleBody).min(1),
+  executions: z.array(BatchItem).min(1),
 });
 
+// Which account to run as, for the whole request: `?account=` or the
+// `X-Workbench-Account` header (the query wins). Ignored unless the person has
+// two or more accounts for the integration.
+const ACCOUNT_HEADER = "x-workbench-account";
+function requestedAccount(request: FastifyRequest): { value?: string; error?: string } {
+  const q = (request.query as Record<string, unknown> | undefined)?.account;
+  const h = request.headers[ACCOUNT_HEADER];
+  const raw = typeof q === "string" ? q : Array.isArray(h) ? h[0] : h;
+  if (raw === undefined || raw === "") return {};
+  if (typeof raw !== "string" || raw.length > ACCOUNT_MAX_LENGTH) {
+    return { error: `account must be a string of at most ${ACCOUNT_MAX_LENGTH} characters` };
+  }
+  return { value: raw };
+}
+
 // Keys that are part of the envelope, not tool arguments. Everything else in
-// a flat body is forwarded to the tool.
+// a flat body is forwarded to the tool. (`account` is deliberately not here:
+// it never rides in the body of the flat form.)
 const ENVELOPE_KEYS = new Set(["tool", "args", "executions"]);
 
 type Resolution = { ok: true; name: string } | { ok: false; error: string };
@@ -62,6 +83,9 @@ function resolveToolName(integration: string, tool: string): Resolution {
 // concern.
 function statusForError(error: string): number {
   if (error === "NOT_CONNECTED") return 409; // credential missing — connect first
+  if (error === "ACCOUNT_REQUIRED") return 409; // several accounts, none chosen
+  if (error === "ACCOUNT_NOT_FOUND") return 404; // the alias names no account of theirs
+  if (error === "ACCOUNT_NOT_SUPPORTED") return 400; // custom apps have no accounts
   if (error.startsWith("Invalid arguments for ")) return 400; // schema rejected the args
   return 502; // the plugin handler or its upstream failed
 }
@@ -206,6 +230,8 @@ export async function registerRestRoutes(app: FastifyInstance): Promise<void> {
             return reply.status(400).send({ error: "Body must be a JSON object" });
           }
           const raw = body as Record<string, unknown>;
+          const reqAccount = requestedAccount(request);
+          if (reqAccount.error) return reply.status(400).send({ error: reqAccount.error });
 
           // Batch form — same semantics as the `execute_tools` meta-tool: HTTP
           // 200 with an index-aligned `results` array, one failing item never
@@ -231,6 +257,7 @@ export async function registerRestRoutes(app: FastifyInstance): Promise<void> {
               runnable.map((e) => ({
                 tool: (e.resolution as { ok: true; name: string }).name,
                 args: e.item.args ?? {},
+                account: e.item.account ?? reqAccount.value,
               }))
             );
             // Unresolvable names never reach the engine; they get their own
@@ -265,7 +292,7 @@ export async function registerRestRoutes(app: FastifyInstance): Promise<void> {
             return reply.status(404).send({ error: resolution.error, integration });
           }
 
-          const outcome = await executeSingle(userId, resolution.name, args);
+          const outcome = await executeSingle(userId, resolution.name, args, undefined, { account: reqAccount.value });
           if ("error" in outcome) {
             return reply
               .status(statusForError(outcome.error))
@@ -273,7 +300,12 @@ export async function registerRestRoutes(app: FastifyInstance): Promise<void> {
           }
           // No result cap: the whole payload is serialized as-is. That is the
           // point of this endpoint.
-          return reply.send({ integration, tool: resolution.name, result: outcome.result });
+          return reply.send({
+            integration,
+            tool: resolution.name,
+            result: outcome.result,
+            ...(outcome.account !== undefined ? { account: outcome.account } : {}),
+          });
         };
         return isOwner ? runWithBrowserAffinity(execute) : execute();
       }
