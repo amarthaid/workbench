@@ -115,6 +115,14 @@ export default function Apps() {
     return new Map(entries);
   }, [connectionsData]);
 
+  const accountsMap = useMemo<Map<string, number>>(
+    () =>
+      new Map(
+        (connectionsData?.connections ?? []).map((c: { name: string; accounts?: number }) => [c.name, c.accounts ?? 0] as [string, number])
+      ),
+    [connectionsData]
+  );
+
   const integrations: IntegrationSummary[] = data?.integrations ?? [];
   const connectedCount = integrations.filter((i) => connectionMap.get(i.name)).length;
 
@@ -215,6 +223,7 @@ export default function Apps() {
               key={i.name}
               integration={i}
               connected={connectionMap.get(i.name) ?? false}
+              accounts={accountsMap.get(i.name)}
               busy={busy === i.name}
               onOpen={() => setQuickView(i.name)}
               onConnect={() => connect(i)}
@@ -230,6 +239,7 @@ export default function Apps() {
           key={quickViewApp.name}
           integration={quickViewApp}
           connected={connectionMap.get(quickViewApp.name) ?? false}
+          accounts={accountsMap.get(quickViewApp.name)}
           busy={busy === quickViewApp.name}
           onClose={() => setQuickView(null)}
           onConnect={() => {

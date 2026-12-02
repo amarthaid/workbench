@@ -54,11 +54,14 @@ import {
   toolsHash,
   userSpaceStates,
   updateSpaceMeta,
+  type DelegatePins,
   type Space,
   type Visibility,
 } from "./store";
 import { pendingRequestCounts } from "../approvals/kinds";
 import { mintSig } from "./sig";
+import { pinnedConnection, pinsValid, resolveOwnerPins, runsAsFor, viewerAccountFor } from "./pins";
+import { config } from "../config";
 import { takeOwnerToken, takeToken } from "./rate-limit";
 
 // The portal API behind the Space shell. Portal session only: the shell is the
@@ -90,6 +93,8 @@ interface ErrorBody {
   integration?: string;
   tool?: string;
   retryAfterMs?: number;
+  // The account a call will run as, when the person (or the owner) has several.
+  runsAs?: Array<{ integration: string; integrationName: string; label: string | null }>;
   // DELEGATION_OFF: why ("turned_off" | "tools_changed"); OWNER_NOT_CONNECTED
   // on a call: "owner_not_connected", the same reason the detail shows.
   reason?: string;
@@ -116,12 +121,15 @@ async function openable(name: string, viewer: Viewer): Promise<Space | null> {
   return (await canView(space, viewer)) ? space : null;
 }
 
-async function isConnected(integration: string, userId: string): Promise<boolean> {
+// `pinned`: a delegated Space's connection for this integration. Without it the
+// default account answers (getToken never picks a non-default one), so a
+// connected-but-not-default account does not count as connected.
+async function isConnected(integration: string, userId: string, pinned?: number): Promise<boolean> {
   const integ = registry.getIntegration(integration);
   if (!integ) return false;
   if (integ.auth.type === "none") return true;
   if (integ.auth.type === "cookie") return hasValidCookies(userId, integration);
-  return !!(await getToken(userId, integration));
+  return !!(await (pinned !== undefined ? getToken(userId, integration, { connectionId: pinned }) : getToken(userId, integration)));
 }
 
 const isInternal = isInternalTool;
@@ -131,7 +139,7 @@ const isInternal = isInternalTool;
  * each usable non-read tool its approval mode (from `rows`, the one policy read
  * of the request) and whether the viewer may change it.
  */
-async function buildToolList(space: Space, viewerId: string, connectedAs: string, rows: ApprovalRows) {
+async function buildToolList(space: Space, viewerId: string, connectedAs: string, rows: ApprovalRows, usePins = false) {
   const tools = [];
   for (const name of space.tools) {
     const tool = registry.getTool(name);
@@ -159,7 +167,7 @@ async function buildToolList(space: Space, viewerId: string, connectedAs: string
       integration: tool.integration,
       integrationName: integ.displayName ?? tool.integration,
       effect: effectOf(tool),
-      connected: await isConnected(tool.integration, connectedAs),
+      connected: await isConnected(tool.integration, connectedAs, usePins ? pinnedConnection(space, tool.integration) : undefined),
       description: tool.description ?? "",
       delegable: tool.delegable !== false,
       ...(approval ? { approval, approvalEditable: approvalEditable(space, viewerId, name) } : {}),
@@ -173,13 +181,13 @@ async function buildToolList(space: Space, viewerId: string, connectedAs: string
  * not connected. Tools that no longer exist are ignored: they cannot run, so
  * there is nothing to connect for them.
  */
-async function unconnectedIntegrations(space: Space, userId: string): Promise<string[]> {
+async function unconnectedIntegrations(space: Space, userId: string, usePins = false): Promise<string[]> {
   const seen = new Map<string, string>();
   for (const name of space.tools) {
     const tool = registry.getTool(name);
     const integ = tool ? registry.getIntegration(tool.integration) : undefined;
     if (!tool || !integ || isInternal(tool) || seen.has(tool.integration)) continue;
-    if (!(await isConnected(tool.integration, userId))) seen.set(tool.integration, integ.displayName ?? tool.integration);
+    if (!(await isConnected(tool.integration, userId, usePins ? pinnedConnection(space, tool.integration) : undefined))) seen.set(tool.integration, integ.displayName ?? tool.integration);
   }
   return [...seen.values()];
 }
@@ -192,7 +200,7 @@ async function unconnectedIntegrations(space: Space, userId: string): Promise<st
  * they are held; it says nothing of the owner's permission or account.
  */
 async function ownerNotConnectedMessage(space: Space, ownerId: string): Promise<string | null> {
-  const missing = await unconnectedIntegrations(space, ownerId);
+  const missing = await unconnectedIntegrations(space, ownerId, true);
   if (missing.length === 0) return null;
   const ownerEmail = (await ownerEmailOf(space.ownerId)) ?? "The owner";
   return `${ownerEmail} needs to reconnect ${missing.join(", ")} before this Space can be used.`;
@@ -300,8 +308,8 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
             ...(mine ? { pending_requests: requestCounts.get(s.name) ?? 0 } : {}),
             delegate_access: mine ? s.accessMode === "owner" : delegation?.mode === "owner",
             delegation_suspended: mine
-              ? delegationSuspended(s)
-              : delegation?.mode === "off" && delegation.reason === "tools_changed",
+              ? delegationSuspended(s) || !(await pinsValid(s))
+              : delegation?.mode === "off" && (delegation.reason === "tools_changed" || delegation.reason === "account_changed"),
             ...(mine && s.accessMode === "owner" && ownerCan === false ? { delegation_blocked: "no_permission" as const } : {}),
           });
         }
@@ -328,8 +336,10 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         // One policy read for the whole request: the tool list, the shown
         // hash and the consent state all come from the same rows.
         const rows = await policyRows(space, viewer.userId);
-        const tools = await buildToolList(space, viewer.userId, connectedAs, rows);
+        const tools = await buildToolList(space, viewer.userId, connectedAs, rows, delegation.mode === "owner");
         const consent = await checkConsent(space, viewer.userId, rows);
+        const runsAs = await runsAsFor(space, viewer.userId);
+        const delegatedAs = mine && space.accessMode === "owner" ? await runsAsFor(space, "", undefined, true) : [];
 
         return {
           name: space.name,
@@ -352,8 +362,14 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           // never the owner's permission or account state.
           delegate_access: mine ? space.accessMode === "owner" : delegation.mode === "owner",
           delegation_suspended: mine
-            ? delegationSuspended(space)
-            : delegation.mode === "off" && delegation.reason === "tools_changed",
+            ? delegationSuspended(space) || (delegation.mode === "off" && delegation.reason === "account_changed")
+            : delegation.mode === "off" && (delegation.reason === "tools_changed" || delegation.reason === "account_changed"),
+          // "Runs as <label>": only for an integration where the viewer (or, for
+          // a delegated Space, the owner) has two or more accounts. The label is
+          // display text; never a login, email or remote id.
+          ...(runsAs.length > 0 ? { runsAs } : {}),
+          // Owner only: the accounts a delegated Space is pinned to.
+          ...(delegatedAs.length > 0 ? { delegatedAs } : {}),
           // Owner only: the stored mode is on but the owner lacks the permission.
           ...(mine && space.accessMode === "owner" && ownerCanDelegate === false
             ? { delegation_blocked: "no_permission" as const }
@@ -544,14 +560,32 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           !(await can(viewer.userId, "spaces.delegate_access"));
         // true on a Space already on, unpaused, for the same list: nothing to
         // confirm (a double submit), so no confirm and no second ON row.
+        // A pin that is no longer valid (its account was removed, replaced or
+        // reconnected as someone else) is also something to confirm again.
+        const pinBroken = config.MULTI_ACCOUNT_ENABLED && space.accessMode === "owner" && !(await pinsValid(space));
         const reconfirm =
           delegate === true &&
-          !(space.accessMode === "owner" && !delegationSuspended(space) && reviewedHash === toolsHash(space.tools));
+          (pinBroken || !(space.accessMode === "owner" && !delegationSuspended(space) && reviewedHash === toolsHash(space.tools)));
+        // Turning delegation on, or confirming it again, pins the owner's
+        // current default (or only) account per integration, in the same write.
+        // Two or more accounts with none chosen is refused: nothing is guessed.
+        let pins: DelegatePins | undefined;
+        if (reconfirm && config.MULTI_ACCOUNT_ENABLED) {
+          const resolved = await resolveOwnerPins(viewer.userId, space.tools);
+          if (!resolved.ok) {
+            return fail(reply, 409, {
+              code: "ACCOUNT_REQUIRED",
+              message: `You have ${resolved.accounts} ${resolved.displayName} accounts and none is the default. Choose a default in Settings, then turn on delegated access.`,
+              integration: resolved.integration,
+            });
+          }
+          pins = resolved.pins;
+        }
         if (visibility !== space.visibility || reconfirm || modeOff || forcedOff) {
           const updated = await updateSpaceMeta(space.name, viewer.userId, {
             visibility,
             ...(reconfirm
-              ? { accessMode: "owner" as const, confirmDelegation: true, expectedToolsHash: reviewedHash }
+              ? { accessMode: "owner" as const, confirmDelegation: true, expectedToolsHash: reviewedHash, ...(pins ? { delegateAccounts: pins } : {}) }
               : delegate === false || forcedOff
                 ? { accessMode: "viewer" as const }
                 : {}),
@@ -702,6 +736,14 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const space = await openable(request.params.name, viewer);
         if (!space) return notFound(reply);
 
+        // 1b. A page never picks the account: whose account a call runs as is
+        // decided by the person (their default) or the owner's pin, never by
+        // page code. A top-level `account` is refused; `args.account` is the
+        // tool's own argument and passes through untouched.
+        if (config.MULTI_ACCOUNT_ENABLED && Object.prototype.hasOwnProperty.call(body, "account")) {
+          return fail(reply, 400, { code: "ACCOUNT_NOT_ALLOWED", message: "A Space cannot choose which account a call runs as." });
+        }
+
         // 2. Consent to the current tool list (and, when delegated, the
         // owner's auto set). The policy is read once; step 7 reuses it.
         const rows = await policyRows(space, viewer.userId);
@@ -813,11 +855,13 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
 
         // 7. A tool whose mode is "ask" needs the shell's own confirmation.
         if (approvalFor(space, viewer.userId, toolName, rows) === "ask" && body.confirmed !== true) {
+          const runsAs = await runsAsFor(space, viewer.userId, tool.integration);
           return refuse(428, {
             code: "CONFIRMATION_REQUIRED",
             message: `${toolName} needs your confirmation.`,
             integration: tool.integration,
             tool: toolName,
+            ...(runsAs.length > 0 ? { runsAs } : {}),
           });
         }
 
@@ -858,9 +902,30 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         // attributed to the Space in the audit log.
         const audit = currentAuditContext();
         if (audit) audit.client_name = `space:${space.name}`;
+        // A viewer's own call runs as their default account, reads and writes
+        // alike. With several accounts and none chosen it is held, in words that
+        // name no account: the page sees only that a choice is needed.
+        let viewerAccount: string | undefined;
+        if (!actor) {
+          const v = await viewerAccountFor(viewer.userId, tool.integration);
+          if (v.kind === "ambiguous") {
+            return fail(reply, 409, {
+              code: "ACCOUNT_REQUIRED",
+              message: "Choose a default account in Settings.",
+              integration: tool.integration,
+              tool: toolName,
+            });
+          }
+          if (v.kind === "default") viewerAccount = v.account;
+        }
+        const pin = actor ? pinnedConnection(space, tool.integration) : undefined;
         const outcome = actor
-          ? await executeDelegated(space.ownerId, actor, toolName, args as Record<string, unknown>)
-          : await executeSingle(viewer.userId, toolName, args as Record<string, unknown>, new Map());
+          ? pin !== undefined
+            ? await executeDelegated(space.ownerId, actor, toolName, args as Record<string, unknown>, { connectionId: pin })
+            : await executeDelegated(space.ownerId, actor, toolName, args as Record<string, unknown>)
+          : viewerAccount !== undefined
+            ? await executeSingle(viewer.userId, toolName, args as Record<string, unknown>, new Map(), { account: viewerAccount })
+            : await executeSingle(viewer.userId, toolName, args as Record<string, unknown>, new Map());
         if ("result" in outcome) return { result: outcome.result };
         if (outcome.error === "NOT_CONNECTED") {
           if (actor) {

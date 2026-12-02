@@ -4,14 +4,24 @@ import { registry } from "../src/plugins/registry";
 import { db } from "../src/db";
 import { TokenRefreshError, _setClockForTest } from "../src/auth/token-refresh";
 
-vi.mock("../src/auth/tokens", () => ({
-  getToken: vi.fn(),
+vi.mock("../src/auth/tokens", () => {
+  const getToken = vi.fn();
+  return {
+  getToken,
   storeToken: vi.fn(),
+  // Refresh locks and writes back by connection id; every test row is id 7.
+  resolveConnectionId: vi.fn(async () => 7),
+  getTokenWithId: vi.fn(async (...a: unknown[]) => {
+    const data = await (getToken as (...x: unknown[]) => Promise<unknown>)(...a);
+    return data ? { id: 7, data } : null;
+  }),
+  updateTokenById: vi.fn(async () => true),
   // createContext reads the per-connection config (self-hosted instance URL)
   // through this. A factory mock replaces the module wholesale, so anything
   // the subject imports must be listed here or the import throws.
   getConnectionConfig: vi.fn(async () => null),
-}));
+  };
+});
 
 vi.mock("../src/auth/cookie", () => ({
   getCookies: vi.fn(),
@@ -366,7 +376,7 @@ describe("createContext", () => {
     };
 
     it("refreshes access token when expiry is within skew window", async () => {
-      const { getToken, storeToken } = await import("../src/auth/tokens");
+      const { getToken, updateTokenById } = await import("../src/auth/tokens");
       const { getPluginOAuthCreds } = await import("../src/auth/plugin-oauth");
 
       vi.spyOn(registry, "getIntegration").mockReturnValue(oauth2Integration);
@@ -397,15 +407,14 @@ describe("createContext", () => {
       expect(body.get("client_id")).toBe("cid");
       expect(body.get("client_secret")).toBe("csec");
       expect(body.get("refresh_token")).toBe("rt-old");
-      expect(storeToken).toHaveBeenCalledWith(
-        "user-1",
-        "google-gmail",
+      expect(updateTokenById).toHaveBeenCalledWith(
+        7,
         expect.objectContaining({ accessToken: "fresh", refreshToken: "rt-old" })
       );
     });
 
     it("accepts rotated refresh token from response", async () => {
-      const { getToken, storeToken } = await import("../src/auth/tokens");
+      const { getToken, updateTokenById } = await import("../src/auth/tokens");
       const { getPluginOAuthCreds } = await import("../src/auth/plugin-oauth");
 
       vi.spyOn(registry, "getIntegration").mockReturnValue(oauth2Integration);
@@ -425,15 +434,14 @@ describe("createContext", () => {
 
       const ctx = await createContext("user-1", "google-gmail");
       await ctx.getToken();
-      expect(storeToken).toHaveBeenCalledWith(
-        "user-1",
-        "google-gmail",
+      expect(updateTokenById).toHaveBeenCalledWith(
+        7,
         expect.objectContaining({ accessToken: "fresh", refreshToken: "rt-new" })
       );
     });
 
     it("does not refresh when expiry is in the future", async () => {
-      const { getToken, storeToken } = await import("../src/auth/tokens");
+      const { getToken, updateTokenById } = await import("../src/auth/tokens");
       vi.spyOn(registry, "getIntegration").mockReturnValue(oauth2Integration);
       vi.mocked(getToken).mockResolvedValue({
         accessToken: "still-good",
@@ -448,7 +456,7 @@ describe("createContext", () => {
       const token = await ctx.getToken();
       expect(token).toBe("still-good");
       expect(fetchMock).not.toHaveBeenCalled();
-      expect(storeToken).not.toHaveBeenCalled();
+      expect(updateTokenById).not.toHaveBeenCalled();
     });
 
     it("throws if no refresh token stored", async () => {
@@ -664,14 +672,15 @@ describe("retry once on 401 with a shared refresh", () => {
     vi.clearAllMocks();
     await db.run("DELETE FROM pending_auth WHERE integration = ?", ["__token_refresh__"]);
     _setClockForTest({ now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) });
-    const { getToken, storeToken } = await import("../src/auth/tokens");
+    const { getToken, updateTokenById } = await import("../src/auth/tokens");
     const { getPluginOAuthCreds } = await import("../src/auth/plugin-oauth");
     vi.spyOn(registry, "getIntegration").mockReturnValue(integ as any);
     vi.mocked(getPluginOAuthCreds).mockReturnValue({ clientId: "cid", clientSecret: "csec" });
     stored = { accessToken: "stale", refreshToken: "rt-1", expiresAt: future(), scopes: "" };
     vi.mocked(getToken).mockImplementation(async () => ({ ...stored }));
-    vi.mocked(storeToken).mockImplementation(async (_u: string, _i: string, d: any) => {
+    vi.mocked(updateTokenById).mockImplementation(async (_id: number, d: any) => {
       stored = { ...d };
+      return true;
     });
     tokenCalls = 0;
     apiAuth = [];
@@ -741,7 +750,7 @@ describe("retry once on 401 with a shared refresh", () => {
 
   it("waits on another process's lock and takes its token", async () => {
     const { createHash } = await import("node:crypto");
-    const key = "refresh:" + createHash("sha256").update("u1\0acme").digest("hex").slice(0, 40);
+    const key = "refresh:" + createHash("sha256").update("conn\x007").digest("hex").slice(0, 40);
     await db.run("INSERT INTO pending_auth (state, user_id, integration, expires_at) VALUES (?, ?, ?, ?)", [
       key,
       "u1",
@@ -761,7 +770,7 @@ describe("retry once on 401 with a shared refresh", () => {
 
   it("takes over a lock whose holder died", async () => {
     const { createHash } = await import("node:crypto");
-    const key = "refresh:" + createHash("sha256").update("u1\0acme").digest("hex").slice(0, 40);
+    const key = "refresh:" + createHash("sha256").update("conn\x007").digest("hex").slice(0, 40);
     await db.run("INSERT INTO pending_auth (state, user_id, integration, expires_at) VALUES (?, ?, ?, ?)", [
       key,
       "u1",

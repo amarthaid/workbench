@@ -1,4 +1,4 @@
-import { getToken, getConnectionConfig, TokenData } from "../auth/tokens";
+import { getToken, getConnectionConfig, listAccounts, TokenData } from "../auth/tokens";
 import { isExpiring, refreshToken } from "../auth/token-refresh";
 import { getCookies, CookieData, isCookieExpired } from "../auth/cookie";
 import { registry } from "./registry";
@@ -37,6 +37,13 @@ export interface ToolContext {
   // Per-connection config set at connect time (e.g. { instanceUrl } for a
   // self-hosted GitLab). Returns {} when none was stored.
   getConfig(): Record<string, unknown>;
+  /**
+   * Which account of the integration this call runs as: the alias, and the
+   * person's own display label. Set only when the call was routed to a specific
+   * connection (MULTI_ACCOUNT_ENABLED); undefined otherwise. Read-only.
+   */
+  readonly account?: string;
+  readonly accountLabel?: string | null;
 }
 
 // Cache resolved Atlassian cloud IDs per (user, product) so we don't hit
@@ -60,6 +67,9 @@ async function resolveAtlassianCloudId(
 }
 
 export interface CreateContextOptions {
+  // Run as this connection row instead of the default one. Never used for cookie
+  // integrations, which keep one session per person and always use the default.
+  connectionId?: number;
   // false: a dead cookie session is returned as is, never revived through the
   // reconnect recipe (a call made on someone else's behalf, a delegated Space).
   autoReconnect?: boolean;
@@ -71,7 +81,20 @@ export async function createContext(
   integration: string,
   opts?: CreateContextOptions
 ): Promise<ToolContext> {
-  const rawConfig = await getConnectionConfig(userId, integration);
+  const connectionId = opts?.connectionId;
+  // Without a connection id every read is exactly the legacy call (default row).
+  const sel = connectionId !== undefined ? { connectionId } : undefined;
+  const readToken = () => (sel ? getToken(userId, integration, sel) : getToken(userId, integration));
+  const rawConfig = sel
+    ? await getConnectionConfig(userId, integration, sel)
+    : await getConnectionConfig(userId, integration);
+  let account: string | undefined;
+  let accountLabel: string | null | undefined;
+  if (sel) {
+    const row = (await listAccounts(userId, integration)).find((a) => a.id === connectionId);
+    account = row?.account;
+    accountLabel = row?.label;
+  }
   let parsedConfig: Record<string, unknown> = {};
   if (rawConfig) {
     try {
@@ -86,6 +109,8 @@ export async function createContext(
 
   const ctx: ToolContext = {
     userId,
+    account,
+    accountLabel,
 
     getConfig(): Record<string, unknown> {
       return parsedConfig;
@@ -93,14 +118,16 @@ export async function createContext(
 
     async getToken(): Promise<string> {
       if (!tokenData) {
-        tokenData = await getToken(userId, integration);
+        tokenData = await readToken();
         if (!tokenData) throw new Error("Not connected");
       }
       if (isExpiring(tokenData)) {
         if (registry.getIntegration(integration)?.auth.type !== "oauth2") {
           throw new Error("Cannot refresh non-oauth2 integration");
         }
-        tokenData = await refreshToken(userId, integration, tokenData.accessToken);
+        tokenData = await (sel
+          ? refreshToken(userId, integration, tokenData.accessToken, sel)
+          : refreshToken(userId, integration, tokenData.accessToken));
       }
       return tokenData.accessToken;
     },
@@ -111,7 +138,7 @@ export async function createContext(
 
       if (integrationConfig?.auth.type === "apikey") {
         if (!tokenData) {
-          tokenData = await getToken(userId, integration);
+          tokenData = await readToken();
           if (!tokenData) throw new Error("NOT_CONNECTED");
         }
         const allowedHosts = integrationConfig.auth.allowedHosts;
@@ -185,7 +212,7 @@ export async function createContext(
         const atlassianMatch = url.match(/^https:\/\/api\.atlassian\.com\/ex\/(jira|confluence)\/cloud-id\//);
         if (atlassianMatch) {
           const product = atlassianMatch[1] as "jira" | "confluence";
-          const cacheKey = `${userId}:${product}`;
+          const cacheKey = `${connectionId !== undefined ? `conn:${connectionId}` : userId}:${product}`;
           let cloudId = atlassianCloudIdCache.get(cacheKey);
           if (!cloudId) {
             const resolved = await resolveAtlassianCloudId(token, product);
@@ -217,7 +244,9 @@ export async function createContext(
         return res;
       }
       await res.body?.cancel().catch(() => undefined);
-      tokenData = await refreshToken(userId, integration, token);
+      tokenData = await (sel
+        ? refreshToken(userId, integration, token, sel)
+        : refreshToken(userId, integration, token));
       return send(tokenData.accessToken);
     },
   };

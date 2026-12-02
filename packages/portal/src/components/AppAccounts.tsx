@@ -1,0 +1,372 @@
+import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  listAccounts,
+  setDefaultAccount,
+  renameAccount,
+  deleteAccount,
+  type AccountInfo,
+  type IntegrationSummary,
+} from "../api";
+import { Box } from "./ui/Box";
+import { Badge } from "./ui/Badge";
+import { Button } from "./ui/Button";
+import { Input } from "./ui/Input";
+import { Modal } from "./ui/Modal";
+import { ListRow } from "./ui/ListRow";
+import { RowAction, RowActions } from "./ui/RowActions";
+import { ConfirmDialog } from "./dialogs/ConfirmDialog";
+import { useToast } from "./ui/Toast";
+
+const LABEL_MAX = 60;
+
+/** What the person sees an account called: the name they gave it, else what the provider reported. */
+export function accountTitle(a: Pick<AccountInfo, "label" | "account">): string {
+  return a.label?.trim() || a.account;
+}
+
+interface Flow {
+  connect: (integ: IntegrationSummary, intent?: `reconnect:${number}` | "add") => Promise<boolean>;
+}
+
+/**
+ * Everything about an app's accounts that only exists once more than one
+ * account per app is on: the Accounts box (from two accounts), the decision
+ * dialog after adding one, and the toast when "add" met an account that was
+ * already connected. Mounted only when the server says multiple accounts are
+ * on, so a one-account person (or the flag off) never renders any of it.
+ */
+export function AppAccounts({ integration, flow }: { integration: IntegrationSummary; flow: Flow }) {
+  const name = integration.name;
+  const qc = useQueryClient();
+  const toast = useToast();
+  const [search, setSearch] = useSearchParams();
+  const added = search.get("added");
+  const refreshed = search.get("refreshed");
+
+  const { data } = useQuery({ queryKey: ["accounts", name], queryFn: () => listAccounts(name) });
+  const accounts = data?.accounts ?? [];
+
+  const [editing, setEditing] = useState<AccountInfo | null>(null);
+  const [removing, setRemoving] = useState<AccountInfo | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  // "Add account" met an account that was already connected: nothing new to name.
+  useEffect(() => {
+    if (refreshed !== "1") return;
+    toast.show({ message: "That account is already connected, credentials refreshed", durationMs: 6000 });
+    const next = new URLSearchParams(search);
+    next.delete("refreshed");
+    setSearch(next, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshed]);
+
+  function refresh() {
+    void qc.invalidateQueries({ queryKey: ["accounts", name] });
+    void qc.invalidateQueries({ queryKey: ["connections"] });
+  }
+
+  function clearAdded() {
+    const next = new URLSearchParams(search);
+    next.delete("added");
+    setSearch(next, { replace: true });
+  }
+
+  const justAdded = added ? accounts.find((a) => a.account === added) : undefined;
+  const currentDefault = accounts.find((a) => a.isDefault);
+  const decide = accounts.length >= 2 && justAdded && !justAdded.isDefault && !justAdded.labelCustom ? justAdded : undefined;
+  const unnamed = accounts.some((a) => !a.labelCustom);
+
+  async function makeDefault(a: AccountInfo) {
+    setError(null);
+    try {
+      await setDefaultAccount(name, a.id);
+      refresh();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not change the default");
+    }
+  }
+
+  if (accounts.length < 2 && !decide) return null;
+
+  return (
+    <>
+      {accounts.length >= 2 && (
+        <Box title={`Accounts (${accounts.length})`}>
+          {unnamed && (
+            <p className="wb-accounts-note space-muted">
+              Name your accounts so you and your agents can tell them apart. Edit label on each row.
+            </p>
+          )}
+          {error && <div className="ui-form-error wb-accounts-error">{error}</div>}
+          {accounts.map((a) => (
+            <ListRow
+              key={a.id}
+              icon={<span className="ui-list-row-initial">{accountTitle(a).charAt(0).toUpperCase()}</span>}
+              title={accountTitle(a)}
+              chips={a.isDefault ? <Badge variant="green">Default</Badge> : undefined}
+              subtitle={
+                <>
+                  {a.remoteId && a.remoteId !== a.label && <div>Signed in as {a.remoteId}</div>}
+                  {!a.connected && <div>Not connected</div>}
+                </>
+              }
+              actions={
+                <RowActions>
+                  {!a.isDefault && <RowAction onClick={() => void makeDefault(a)}>Set default</RowAction>}
+                  <RowAction onClick={() => setEditing(a)}>Edit label</RowAction>
+                  <RowAction onClick={() => void flow.connect(integration, `reconnect:${a.id}`)}>Reconnect</RowAction>
+                  <RowAction danger onClick={() => setRemoving(a)}>Disconnect</RowAction>
+                </RowActions>
+              }
+            />
+          ))}
+        </Box>
+      )}
+
+      {editing && (
+        <EditLabelDialog
+          account={editing}
+          onClose={() => setEditing(null)}
+          onSave={async (label) => {
+            await renameAccount(name, editing.id, label);
+            setEditing(null);
+            refresh();
+          }}
+        />
+      )}
+
+      {removing && (
+        <DisconnectDialog
+          account={removing}
+          others={accounts.filter((a) => a.id !== removing.id)}
+          onClose={() => setRemoving(null)}
+          onConfirm={async (newDefaultId) => {
+            if (newDefaultId !== undefined) await setDefaultAccount(name, newDefaultId);
+            await deleteAccount(name, removing.id);
+            setRemoving(null);
+            refresh();
+          }}
+        />
+      )}
+
+      {decide && (
+        <NameAccountDialog
+          account={decide}
+          currentDefault={currentDefault}
+          onDismiss={clearAdded}
+          onSave={async (label, makeThisDefault) => {
+            await renameAccount(name, decide.id, label);
+            if (makeThisDefault) await setDefaultAccount(name, decide.id);
+            clearAdded();
+            refresh();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function EditLabelDialog({
+  account,
+  onClose,
+  onSave,
+}: {
+  account: AccountInfo;
+  onClose: () => void;
+  onSave: (label: string) => Promise<void>;
+}) {
+  const [label, setLabel] = useState(accountTitle(account));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const trimmed = label.trim();
+  return (
+    <Modal
+      open
+      size="sm"
+      onClose={busy ? () => undefined : onClose}
+      title="Edit label"
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button
+            disabled={busy || trimmed === "" || trimmed.length > LABEL_MAX}
+            onClick={async () => {
+              setBusy(true);
+              setError(null);
+              try {
+                await onSave(trimmed);
+              } catch (e) {
+                setError(e instanceof Error ? e.message : "Could not save the label");
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? "Saving..." : "Save"}
+          </Button>
+        </>
+      }
+    >
+      <label className="ui-field-label" htmlFor="account-label">Label</label>
+      <Input id="account-label" value={label} maxLength={LABEL_MAX} onChange={(e) => setLabel(e.target.value)} autoFocus />
+      <p className="space-muted">Shown here and to your agents. Up to {LABEL_MAX} characters.</p>
+      {error && <div className="ui-form-error">{error}</div>}
+    </Modal>
+  );
+}
+
+/**
+ * Disconnect one account. Removing the default while two or more others remain
+ * leaves the app with no default (the server never picks one), so that case
+ * first asks which account takes over.
+ */
+function DisconnectDialog({
+  account,
+  others,
+  onClose,
+  onConfirm,
+}: {
+  account: AccountInfo;
+  others: AccountInfo[];
+  onClose: () => void;
+  onConfirm: (newDefaultId?: number) => Promise<void>;
+}) {
+  const needsChoice = account.isDefault && others.length >= 2;
+  const [choice, setChoice] = useState<number>(others[0]?.id ?? 0);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const title = accountTitle(account);
+
+  const run = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onConfirm(needsChoice ? choice : undefined);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not disconnect");
+      setBusy(false);
+    }
+  };
+
+  if (!needsChoice) {
+    return (
+      <>
+        <ConfirmDialog
+          open
+          title={`Disconnect ${title}?`}
+          body="Stored credentials for this account will be removed. Agents lose access to it until you connect it again."
+          confirmLabel="Disconnect"
+          destructive
+          onCancel={onClose}
+          onConfirm={() => void run()}
+        />
+        {error && <div className="ui-form-error">{error}</div>}
+      </>
+    );
+  }
+
+  return (
+    <Modal
+      open
+      size="sm"
+      onClose={busy ? () => undefined : onClose}
+      title={`Disconnect ${title}?`}
+      footer={
+        <>
+          <Button variant="outline" onClick={onClose} disabled={busy}>Cancel</Button>
+          <Button variant="danger" disabled={busy} onClick={() => void run()}>
+            {busy ? "Disconnecting..." : "Disconnect"}
+          </Button>
+        </>
+      }
+    >
+      <p>{title} is the default account. Choose which account becomes the default.</p>
+      <fieldset className="wb-account-choices">
+        <legend className="ui-sr-only">New default account</legend>
+        {others.map((o) => (
+          <label key={o.id} className="wb-account-choice">
+            <input type="radio" name="new-default" checked={choice === o.id} onChange={() => setChoice(o.id)} />
+            <span>{accountTitle(o)}</span>
+          </label>
+        ))}
+      </fieldset>
+      {error && <div className="ui-form-error">{error}</div>}
+    </Modal>
+  );
+}
+
+/**
+ * The explicit decision after a second account is added: what to call it, and
+ * whether it becomes the default. Dismissing keeps the provider's label and
+ * the existing default; the Accounts box keeps a notice until it is named.
+ */
+function NameAccountDialog({
+  account,
+  currentDefault,
+  onDismiss,
+  onSave,
+}: {
+  account: AccountInfo;
+  currentDefault?: AccountInfo;
+  onDismiss: () => void;
+  onSave: (label: string, makeDefault: boolean) => Promise<void>;
+}) {
+  const [label, setLabel] = useState(accountTitle(account));
+  const [makeDefault, setMakeDefault] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const trimmed = label.trim();
+  const keepName = currentDefault ? accountTitle(currentDefault) : "the current default";
+  return (
+    <Modal
+      open
+      size="sm"
+      onClose={busy ? () => undefined : onDismiss}
+      title="Name this account"
+      footer={
+        <>
+          <Button variant="outline" onClick={onDismiss} disabled={busy}>Not now</Button>
+          <Button
+            disabled={busy || trimmed === "" || trimmed.length > LABEL_MAX}
+            onClick={async () => {
+              setBusy(true);
+              setError(null);
+              try {
+                await onSave(trimmed, makeDefault);
+              } catch (e) {
+                setError(e instanceof Error ? e.message : "Could not save");
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? "Saving..." : "Save"}
+          </Button>
+        </>
+      }
+    >
+      <p>You now have two accounts connected. Name this one so you and your agents can tell them apart.</p>
+      <label className="ui-field-label" htmlFor="new-account-name">Name</label>
+      <Input
+        id="new-account-name"
+        value={label}
+        maxLength={LABEL_MAX}
+        required
+        onChange={(e) => setLabel(e.target.value)}
+        autoFocus
+      />
+      <fieldset className="wb-account-choices">
+        <legend className="ui-field-label">Which account do agents use when they do not say?</legend>
+        <label className="wb-account-choice">
+          <input type="radio" name="default-choice" checked={!makeDefault} onChange={() => setMakeDefault(false)} />
+          <span>Keep {keepName} as the default</span>
+        </label>
+        <label className="wb-account-choice">
+          <input type="radio" name="default-choice" checked={makeDefault} onChange={() => setMakeDefault(true)} />
+          <span>Make this one the default</span>
+        </label>
+      </fieldset>
+      {error && <div className="ui-form-error">{error}</div>}
+    </Modal>
+  );
+}

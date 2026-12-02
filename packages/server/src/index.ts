@@ -13,6 +13,7 @@ import { registerSpaceApiRoutes } from "./spaces/api";
 import { registerApprovalRoutes } from "./approvals/routes";
 import { startSpaceUploadReaper } from "./spaces/pending";
 import { backfillDelegatedConsents } from "./spaces/approvals";
+import { backfillDelegationPins, wireAccountPauses } from "./spaces/pins";
 import { registerCurlProxy } from "./api/curl-proxy";
 import { registerRestRoutes } from "./api/rest-routes";
 import { registerWorkspaceRoutes } from "./workspace/routes";
@@ -69,6 +70,14 @@ async function main() {
     await backfillDelegatedConsents();
   } catch (e) {
     console.error(`[spaces] consent backfill failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  // Multiple accounts: pause delegated Spaces on an unverifiable reconnect, and
+  // pin delegation that predates the pin. Both are no-ops with the flag off.
+  wireAccountPauses();
+  try {
+    await backfillDelegationPins();
+  } catch (e) {
+    console.error(`[spaces] delegation pin backfill failed: ${e instanceof Error ? e.message : String(e)}`);
   }
   await registerApiRoutes(app);
   await registerAdminRoutes(app);

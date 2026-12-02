@@ -35,10 +35,11 @@ export class DbDestination implements AuditDestination {
       event.error ?? null,
       event.duration_ms ?? null,
       Math.floor(new Date(event.timestamp).getTime() / 1000),
+      event.account ?? null,
     ];
     const insert = `INSERT INTO audit_log (user_id, user_email, source_ip, user_agent, auth_method, client_id, client_name,
-         actor_user_id, actor_email, integration, tool, action, success, error, duration_ms, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+         actor_user_id, actor_email, integration, tool, action, success, error, duration_ms, created_at, account)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
     if (!hasPayload) {
       await db.run(insert, params);
       return;

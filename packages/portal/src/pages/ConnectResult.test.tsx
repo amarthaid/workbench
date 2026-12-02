@@ -123,3 +123,28 @@ describe("ConnectResult", () => {
     expect(back).toHaveAttribute("href", "/apps/acme");
   });
 });
+
+describe("ConnectResult with more than one account", () => {
+  it("a mismatched reconnect says nothing was changed and is not a success", async () => {
+    renderPage("/connected/acme?status=mismatch");
+    expect(await screen.findByText("Different account")).toBeInTheDocument();
+    expect(screen.getByText(/different one than the one you are reconnecting/)).toBeInTheDocument();
+    expect(screen.getByText(/Nothing was changed/)).toBeInTheDocument();
+    expect(document.querySelector(".connect-result-card.is-ok")).toBeNull();
+  });
+
+  it("a newly added account sends the person back to name it", async () => {
+    renderPage("/connected/acme?status=ok&account=home&existing=0");
+    expect(await screen.findByRole("link", { name: /Back to/ })).toHaveAttribute("href", "/apps/acme?added=home");
+  });
+
+  it("an add that met an existing account says credentials were refreshed", async () => {
+    renderPage("/connected/acme?status=ok&account=home&existing=1");
+    expect(await screen.findByRole("link", { name: /Back to/ })).toHaveAttribute("href", "/apps/acme?refreshed=1");
+  });
+
+  it("today's link is unchanged without the new parameters", async () => {
+    renderPage("/connected/acme?status=ok");
+    expect(await screen.findByRole("link", { name: /Back to/ })).toHaveAttribute("href", "/apps/acme");
+  });
+});

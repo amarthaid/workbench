@@ -1151,3 +1151,94 @@ export const setAdminIntegrationEnabled = (name: string, enabled: boolean) =>
 
 export const setAdminBrowserBlockedDomains = (domains: string[], allowed?: string[]) =>
   adminPut("/api/admin/config/browser-blocked-domains", allowed === undefined ? { domains } : { domains, allowed });
+
+
+// ─── Multiple accounts per integration ─────────────────────────────────────
+// Portal session only on the server. Everything here is inert unless the
+// server reports multiAccountEnabled (GET /api/auth/me).
+
+/** One entry of GET /api/connections. `accounts` is 0 or 1 until a person adds a second. */
+export interface ConnectionEntry {
+  name: string;
+  connected: boolean;
+  autoReconnect?: ReconnectStatus;
+  accounts?: number;
+  /** Only with two or more accounts: the default one's label (or alias). */
+  defaultLabel?: string | null;
+}
+
+export interface AccountInfo {
+  id: number;
+  account: string;
+  /** Display text. Provider-derived until the person names the account (labelCustom). */
+  label: string | null;
+  labelCustom: boolean;
+  /** What the provider calls this account (an email or login). Only the owner of the account sees it. */
+  remoteId: string | null;
+  isDefault: boolean;
+  connected: boolean;
+}
+
+export class AccountApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly code?: string
+  ) {
+    super(message);
+    this.name = "AccountApiError";
+  }
+}
+
+async function accountRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, init);
+  if (res.status === 401) {
+    localStorage.removeItem("awb_token");
+    window.location.href = "/login";
+    throw new AccountApiError(401, "Unauthorized");
+  }
+  if (!res.ok) {
+    const detail = (await res.json().catch(() => ({}))) as { error?: string; message?: string };
+    throw new AccountApiError(res.status, detail.message || detail.error || "Request failed", detail.error);
+  }
+  return res.json() as Promise<T>;
+}
+
+const accountsPath = (integration: string) => `/api/connections/${encodeURIComponent(integration)}/accounts`;
+
+export async function listAccounts(integration: string): Promise<{ accounts: AccountInfo[] }> {
+  return accountRequest(accountsPath(integration), { headers: getHeaders() });
+}
+
+export async function setDefaultAccount(integration: string, id: number): Promise<{ success: boolean }> {
+  return accountRequest(`${accountsPath(integration)}/${id}/default`, { method: "PUT", headers: authHeaders() });
+}
+
+export async function renameAccount(integration: string, id: number, label: string): Promise<{ success: boolean; label: string | null }> {
+  return accountRequest(`${accountsPath(integration)}/${id}`, {
+    method: "PUT",
+    headers: getHeaders(),
+    body: JSON.stringify({ label }),
+  });
+}
+
+export async function deleteAccount(integration: string, id: number): Promise<{ success: boolean }> {
+  return accountRequest(`${accountsPath(integration)}/${id}`, { method: "DELETE", headers: authHeaders() });
+}
+
+/** What an OAuth flow is for: a new account, or renewing one. */
+export type AccountIntent = "add" | `reconnect:${number}`;
+
+/** Start the provider flow for one account. Resolves with the consent URL to navigate to. */
+export async function startAccountAuth(
+  integration: string,
+  intent: AccountIntent,
+  instanceUrl?: string
+): Promise<{ type: "oauth2"; url: string }> {
+  const qs = new URLSearchParams({ intent });
+  if (instanceUrl) qs.set("instanceUrl", instanceUrl);
+  return accountRequest(`/api/auth/plugin/${encodeURIComponent(integration)}/start?${qs.toString()}`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
+}

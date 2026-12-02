@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { FastifyReply, FastifyRequest } from "fastify";
 import { config } from "../config";
 
@@ -33,4 +34,39 @@ export function readConnectBindingCookie(request: FastifyRequest, key: string): 
   const cookie = request.headers.cookie ?? "";
   const m = cookie.match(new RegExp(`(?:^|;\\s*)${cookieName(key)}=([^;]+)`));
   return m ? m[1] : undefined;
+}
+
+/**
+ * Cookie key for one OAuth flow: a hash of its state, so two flows for the same
+ * integration (two tabs, "add account" next to a reconnect) each keep their own
+ * binding instead of the second Set-Cookie replacing the first. The state is
+ * secret-ish and never written to a cookie name in the clear.
+ */
+export function stateBindingKey(state: string): string {
+  return "s" + createHash("sha256").update(state).digest("hex").slice(0, 24);
+}
+
+/**
+ * The binding for a callback: the state-keyed cookie, else the old
+ * per-integration one, so a flow started by a worker that predates this change
+ * still completes during a rolling deploy.
+ */
+export function readConnectBindingForState(
+  request: FastifyRequest,
+  state: string | undefined,
+  integration: string
+): string | undefined {
+  return (state ? readConnectBindingCookie(request, stateBindingKey(state)) : undefined) ??
+    readConnectBindingCookie(request, integration);
+}
+
+/** Clear both spellings (see readConnectBindingForState). */
+export function clearConnectBindingForState(
+  reply: FastifyReply,
+  state: string | undefined,
+  integration: string,
+  path: string
+): void {
+  if (state) clearConnectBindingCookie(reply, stateBindingKey(state), path);
+  clearConnectBindingCookie(reply, integration, path);
 }

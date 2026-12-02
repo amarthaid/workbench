@@ -6,7 +6,8 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import { registry } from "../plugins/registry";
 import { createContext } from "../plugins/context";
 import { auditLogger } from "../audit/logger";
-import { getToken } from "../auth/tokens";
+import { getToken, listAccounts } from "../auth/tokens";
+import { selectAccount, discoverableAccounts, ACCOUNT_MAX_LENGTH, type AccountView } from "./account-select";
 import { ensureIndex, getToolForUser, type IndexedTool } from "../custom-apps/index";
 import { rankTools } from "../plugins/search";
 import { getCustomApp, listCustomApps, integrationKey, isCustomAppConnected } from "../custom-apps/store";
@@ -50,12 +51,56 @@ interface MetaTool {
   handler: (ctx: never, args: never) => Promise<unknown>;
 }
 
+/**
+ * Which account a connect call is for, once a person can have several. Only
+ * reached with MULTI_ACCOUNT_ENABLED on and the integration already connected;
+ * otherwise connect behaves exactly as before.
+ *
+ * - one account, nothing said: the legacy reconnect of that account.
+ * - two or more, nothing said: ACCOUNT_REQUIRED, so the agent asks which.
+ * - mode 'add': a new account. mode 'reconnect' (or just `account`): that one.
+ */
+async function resolveConnectIntent(
+  userId: string,
+  integration: string,
+  opts: { mode?: "add" | "reconnect"; account?: string }
+): Promise<{ intent?: string } | { error: string; message: string; accounts: { account: string; label: string | null; default: boolean }[] }> {
+  const accounts = await listAccounts(userId, integration);
+  const view = accounts.map((a) => ({ account: a.account, label: a.label, default: a.isDefault }));
+  if (opts.mode === "add") return { intent: "add" };
+  if (opts.account !== undefined) {
+    const hit = accounts.find((a) => a.account === opts.account);
+    if (!hit) {
+      return { error: "ACCOUNT_NOT_FOUND", message: `No account '${opts.account}' for ${integration}.`, accounts: view };
+    }
+    return { intent: `reconnect:${hit.id}` };
+  }
+  if (accounts.length >= 2) {
+    return {
+      error: "ACCOUNT_REQUIRED",
+      message: `${integration} has ${accounts.length} accounts. Pass mode 'add' to connect another, or account '<alias>' to reconnect one.`,
+      accounts: view,
+    };
+  }
+  if (opts.mode === "reconnect" && accounts.length === 1) return { intent: `reconnect:${accounts[0].id}` };
+  return {};
+}
+
+// `mode` and `account` only mean something once MULTI_ACCOUNT_ENABLED is on and
+// the person already has the integration connected; otherwise they are ignored.
+const CONNECT_INPUT = z.object({
+  integration: z.string(),
+  mode: z.enum(["add", "reconnect"]).optional(),
+  account: z.string().optional(),
+});
+
 async function startConnect(
   userId: string,
-  integration: string
+  integration: string,
+  opts: { mode?: "add" | "reconnect"; account?: string } = {}
 ): Promise<
   | { connectionId: string; type: "oauth2" | "cookie"; url: string }
-  | { error: string }
+  | { error: string; message?: string; accounts?: { account: string; label: string | null; default: boolean }[] }
 > {
   const integ = registry.getIntegration(integration);
   if (!integ) return { error: "Integration not found" };
@@ -71,7 +116,16 @@ async function startConnect(
   // workbench user it was minted for, and nothing else. Warming a browser
   // session or building a provider consent URL happens at /api/connect/redeem,
   // once a human has proved they own this account.
-  const rec = await createPending({ userId, integration, type: integ.auth.type, ttlSeconds: ttl });
+  let intent: string | undefined;
+  if (config.MULTI_ACCOUNT_ENABLED && integ.auth.type === "oauth2") {
+    const connected = (await listAccounts(userId, integration)).length > 0;
+    if (connected) {
+      const resolved = await resolveConnectIntent(userId, integration, opts);
+      if ("error" in resolved) return resolved;
+      intent = resolved.intent;
+    }
+  }
+  const rec = await createPending({ userId, integration, type: integ.auth.type, ttlSeconds: ttl, intent });
   const jwt = await signConnectToken(
     { connectionId: rec.connectionId, userId, integration, sessionId: userId },
     ttl
@@ -87,8 +141,10 @@ async function startConnect(
 // The per-item engine behind `execute_tools` (batch) and the REST endpoint
 // (`POST /rest/:integration`). Never throws — failures come back as { error }.
 export type ExecResult =
-  | { result: unknown }
-  | { error: string; integration?: string; message?: string; ref_id?: string };
+  // `account` (the alias used) is present only when the person has two or more
+  // accounts for the tool's integration.
+  | { result: unknown; account?: string }
+  | { error: string; integration?: string; message?: string; ref_id?: string; accounts?: AccountView[] };
 
 // `ref_id` names an execution so `{{step:<ref_id>.path}}` (and `return`) can
 // read its result. Same grammar as the id segment of the ref itself.
@@ -164,7 +220,10 @@ function resolveTemplate(
   return value;
 }
 
-export type Execution = { ref_id?: string; tool: string; args?: Record<string, unknown> };
+// `account` is a literal alias, a sibling of `tool` and `args`: it is never
+// resolved from {{step:}} or {{vault:}}, so a tool output cannot steer which
+// account a later call runs as.
+export type Execution = { ref_id?: string; tool: string; args?: Record<string, unknown>; account?: string };
 
 function badRef(e: unknown): string {
   if (e instanceof ComposeRefError) return `BAD_REF: ${e.message}`;
@@ -205,7 +264,7 @@ export async function composeTools(
     } catch (e) {
       return { error: badRef(e), ref_id: refId };
     }
-    const out = await executeSingle(userId, step.tool, args, vault ?? undefined);
+    const out = await executeSingle(userId, step.tool, args, vault ?? undefined, { account: step.account });
     if ("error" in out) return { ...out, ref_id: refId };
     results.set(refId, out.result);
     last = out.result;
@@ -261,6 +320,7 @@ const executeToolsInput = z
             .optional(),
           tool: z.string(),
           args: z.record(z.unknown()).default({}),
+          account: z.string().min(1).max(ACCOUNT_MAX_LENGTH).optional(),
         })
       )
       .min(1),
@@ -304,15 +364,16 @@ export async function executeSingle(
   userId: string,
   toolName: string,
   rawArgs: Record<string, unknown>,
-  preSubstituted?: Map<string, string>
+  preSubstituted?: Map<string, string>,
+  opts?: { account?: string }
 ): Promise<ExecResult> {
   // An ordinary call never carries an actor, even inside a scope that has one.
   const audit = currentAuditContext();
   if (audit?.actor_user_id !== undefined) {
     const { actor_user_id: _actor, ...rest } = audit;
-    return runWithAuditContext(rest, () => runSingle(userId, toolName, rawArgs, preSubstituted));
+    return runWithAuditContext(rest, () => runSingle(userId, toolName, rawArgs, preSubstituted, { account: opts?.account }));
   }
-  return runSingle(userId, toolName, rawArgs, preSubstituted);
+  return runSingle(userId, toolName, rawArgs, preSubstituted, { account: opts?.account });
 }
 
 /**
@@ -333,10 +394,13 @@ export async function executeDelegated(
   ownerId: string,
   actorUserId: string,
   toolName: string,
-  rawArgs: Record<string, unknown>
+  rawArgs: Record<string, unknown>,
+  // The owner's connection a delegated Space pinned. Never a caller-supplied
+  // alias: a delegated call ignores `account` and reveals no owner account name.
+  opts?: { connectionId?: number }
 ): Promise<ExecResult> {
   return runWithAuditContext({ ...(currentAuditContext() ?? {}), actor_user_id: actorUserId }, () =>
-    runSingle(ownerId, toolName, rawArgs, undefined, { actorUserId })
+    runSingle(ownerId, toolName, rawArgs, undefined, { actorUserId, connectionId: opts?.connectionId })
   );
 }
 
@@ -345,7 +409,7 @@ async function runSingle(
   toolName: string,
   rawArgs: Record<string, unknown>,
   preSubstituted?: Map<string, string>,
-  opts?: { actorUserId?: string }
+  opts?: { actorUserId?: string; account?: string; connectionId?: number }
 ): Promise<ExecResult> {
   const actor = opts?.actorUserId;
   // What the audit log may record of the arguments (AUDIT_PAYLOAD): the ones
@@ -355,7 +419,18 @@ async function runSingle(
   const targetTool = registry.getTool(toolName);
   if (!targetTool && !actor) {
     const appTool = await getToolForUser(userId, toolName);
-    if (appTool) return executeCustomAppSingle(userId, appTool, rawArgs, preSubstituted);
+    if (appTool) {
+      // A custom app is one connection per app: there is no account to pick, and
+      // the value must never travel upstream.
+      if (opts?.account !== undefined && config.MULTI_ACCOUNT_ENABLED) {
+        return {
+          error: "ACCOUNT_NOT_SUPPORTED",
+          integration: appTool.integration,
+          message: "Custom apps have a single connection; remove `account` from this call.",
+        };
+      }
+      return executeCustomAppSingle(userId, appTool, rawArgs, preSubstituted);
+    }
   }
   return withSpan(
     "execute_single",
@@ -376,6 +451,33 @@ async function runSingle(
       }
 
       const integ = registry.getIntegration(targetTool.integration);
+      // Which account this call runs as. With one account (or the flag off) this
+      // is a no-op and the call is exactly what it always was.
+      const selected = await selectAccount(userId, integ, targetTool.integration, effectOf(targetTool), {
+        requested: opts?.account,
+        actor: !!actor,
+        pinnedConnectionId: opts?.connectionId,
+      });
+      const acctField = selected.ok && selected.account !== undefined ? { account: selected.account } : {};
+      if (!selected.ok) {
+        await auditLogger.log({
+          user_id: userId,
+          integration: targetTool.integration,
+          tool: toolName,
+          action: "EXECUTE",
+          args: auditArgs,
+          success: false,
+          error: selected.error,
+          duration_ms: Date.now() - start,
+        });
+        return {
+          error: selected.error,
+          integration: targetTool.integration,
+          message: selected.message,
+          ...(selected.accounts ? { accounts: selected.accounts } : {}),
+        };
+      }
+      const connectionId = selected.connectionId;
       const isConnected =
         integ?.auth.type === "none"
           ? true
@@ -383,12 +485,15 @@ async function runSingle(
             ? await (actor
                 ? ensureCookieSession(userId, targetTool.integration, NO_RECONNECT)
                 : ensureCookieSession(userId, targetTool.integration))
-            : !!(await getToken(userId, targetTool.integration));
+            : !!(await (connectionId !== undefined
+                ? getToken(userId, targetTool.integration, { connectionId })
+                : getToken(userId, targetTool.integration)));
 
       if (!isConnected) {
         await auditLogger.log({
           user_id: userId,
           integration: targetTool.integration,
+          ...acctField,
           tool: toolName,
           action: "EXECUTE",
           args: auditArgs,
@@ -400,6 +505,7 @@ async function runSingle(
           error: "NOT_CONNECTED",
           integration: targetTool.integration,
           message: `${targetTool.integration} not connected. Use connect('${targetTool.integration}') to connect.`,
+          ...(selected.multi && selected.accounts ? { accounts: selected.accounts } : {}),
         };
       }
 
@@ -428,6 +534,7 @@ async function runSingle(
             await auditLogger.log({
               user_id: userId,
               integration: targetTool.integration,
+              ...acctField,
               tool: toolName,
               action: "EXECUTE",
               args: auditArgs,
@@ -508,6 +615,7 @@ async function runSingle(
           await auditLogger.log({
             user_id: userId,
             integration: targetTool.integration,
+            ...acctField,
             tool: toolName,
             action: "EXECUTE",
             args: auditArgs,
@@ -528,6 +636,7 @@ async function runSingle(
         await auditLogger.log({
           user_id: userId,
           integration: targetTool.integration,
+          ...acctField,
           tool: toolName,
           action: "EXECUTE",
           args: auditArgs,
@@ -538,9 +647,12 @@ async function runSingle(
       }
 
       try {
-        const toolCtx = actor
-          ? await createContext(userId, targetTool.integration, NO_RECONNECT)
-          : await createContext(userId, targetTool.integration);
+        const toolCtx =
+          connectionId !== undefined
+            ? await createContext(userId, targetTool.integration, { ...(actor ? NO_RECONNECT : {}), connectionId })
+            : actor
+              ? await createContext(userId, targetTool.integration, NO_RECONNECT)
+              : await createContext(userId, targetTool.integration);
         const result = scrubVaultValues(
           await targetTool.handler(toolCtx, parsedArgs as Record<string, unknown>),
           scrubEntries,
@@ -551,6 +663,7 @@ async function runSingle(
         await auditLogger.log({
           user_id: userId,
           integration: targetTool.integration,
+          ...acctField,
           tool: toolName,
           action: "EXECUTE",
           args: auditArgs,
@@ -571,7 +684,7 @@ async function runSingle(
         const durationS = duration_ms / 1000;
         toolExecutionsTotal.inc({ integration: targetTool.integration, tool: toolName, success: "true" });
         toolExecutionDuration.observe({ integration: targetTool.integration, tool: toolName, success: "true" }, durationS);
-        return { result };
+        return { result, ...(selected.multi && selected.account !== undefined ? { account: selected.account } : {}) };
       } catch (e) {
         if (e instanceof VaultScrubError) {
           // The result could not be scrubbed structurally (e.g. a BigInt or
@@ -581,6 +694,7 @@ async function runSingle(
           await auditLogger.log({
             user_id: userId,
             integration: targetTool.integration,
+            ...acctField,
             tool: toolName,
             action: "EXECUTE",
             args: auditArgs,
@@ -614,6 +728,7 @@ async function runSingle(
         await auditLogger.log({
           user_id: userId,
           integration: targetTool.integration,
+          ...acctField,
           tool: toolName,
           action: "EXECUTE",
           args: auditArgs,
@@ -804,7 +919,7 @@ export async function executeCustomAppSingle(
 // results, and one failing item never aborting the rest.
 export async function executeMany(
   userId: string,
-  executions: { tool: string; args?: Record<string, unknown> }[]
+  executions: { tool: string; args?: Record<string, unknown>; account?: string }[]
 ): Promise<{ results: ExecResult[] }> {
   const results: ExecResult[] = new Array(executions.length);
   // Bounded worker pool: cap concurrency so a large batch can't open an
@@ -817,7 +932,7 @@ export async function executeMany(
       const i = next++;
       if (i >= executions.length) return;
       const ex = executions[i];
-      results[i] = await executeSingle(userId, ex.tool, ex.args ?? {});
+      results[i] = await executeSingle(userId, ex.tool, ex.args ?? {}, undefined, { account: ex.account });
     }
   };
   await Promise.all(
@@ -882,9 +997,18 @@ export const metaTools = [
       if (ranked.some(({ tool }) => tool.integration.startsWith("custom:"))) {
         for (const c of await listCustomApps(ctx.userId)) customNames.set(integrationKey(c.id), agentLabel(c.name));
       }
+      // Hits carry only the number of accounts, and only past one, so a person
+      // with a single account sees exactly what they always did.
+      const accountCounts = new Map<string, number>();
+      for (const integration of new Set(ranked.map(({ tool }) => tool.integration))) {
+        if (integration.startsWith("custom:")) continue;
+        const n = (await discoverableAccounts(ctx.userId, integration)).length;
+        if (n >= 2) accountCounts.set(integration, n);
+      }
       return {
         tools: ranked.map(({ tool, score }) => {
           const integrationName = customNames.get(tool.integration);
+          const accounts = accountCounts.get(tool.integration);
           return {
             name: tool.name,
             description: tool.description,
@@ -892,6 +1016,7 @@ export const metaTools = [
             ...(integrationName ? { integrationName } : {}),
             score,
             effect: effectOf(tool),
+            ...(accounts ? { accounts } : {}),
           };
         }),
       };
@@ -910,7 +1035,18 @@ export const metaTools = [
           t.inputSchema instanceof z.ZodType
             ? zodToJsonSchema(t.inputSchema as z.ZodTypeAny)
             : t.inputSchema;
-        return { schema, ...effectFields(effectOf(t)) };
+        const accounts = await discoverableAccounts(ctx.userId, t.integration);
+        return {
+          schema,
+          ...effectFields(effectOf(t)),
+          ...(accounts.length >= 2
+            ? {
+                accounts,
+                accountHint:
+                  "Several accounts are connected. Pass `account` (an alias above) as a sibling of `tool` and `args` in execute_tools. Omitted: reads use the default, writes ask you to choose.",
+              }
+            : {}),
+        };
       }
       const ct = await getToolForUser(ctx.userId, args.tool);
       if (!ct) return { error: "Tool not found" };
@@ -926,6 +1062,7 @@ export const metaTools = [
       "`ref_id` names an execution so its result can be read as `{{step:<ref_id>.<path>}}` (path segments are keys or array indexes, e.g. `{{step:list.files.0.id}}`). It must match " + REF_ID_PATTERN + ", be at most " + REF_ID_MAX + " characters and be unique; it is only accepted together with `compose` or `return`.\n\n" +
       "`compose: true` runs the executions in order instead (at most " + COMPOSE_MAX_EXECUTIONS + ", each with a `ref_id`) and resolves `{{step:...}}` refs in a later execution's args from earlier results. A ref that is the whole value keeps its type; one embedded in text interpolates. Stops at the first failing execution; the error carries its `ref_id`. Answers `{ result }`: the resolved `return`, or without `return` the last execution's result.\n\n" +
       "`return` is a template (any JSON) resolved over the results by `ref_id` and is the only thing sent back, so leave fat fields (csv, content, bytes) out of it. Without `compose`, the batch runs concurrently as usual, args are not interpolated, and failed executions are listed under `errors`.\n\n" +
+      "`account` (a sibling of `tool` and `args`, at most " + ACCOUNT_MAX_LENGTH + " characters) picks which of the person's accounts to run as, and only matters when they have two or more for that integration. Omitted: reads use the default account; writes and deletes answer ACCOUNT_REQUIRED listing the accounts, so ask the person which. An unknown alias answers ACCOUNT_NOT_FOUND. Results then carry the `account` used. It is a literal: never resolved from `{{step:}}` or `{{vault:}}`.\n\n" +
       "`{{vault:NAME}}` resolves only in args you write — never in `return`, and never in text that arrives inside a tool's output.\n\n" +
       "A result too large to return inline (over " + MAX_RESULT_CHARS.toLocaleString("en-US") + " characters) comes back as `{ _overflow: true, url, bytes, preview, url_expires_at }` in place of that item's `result`. Download it with `curl -sS -o out.json \"<url>\"` (no auth header; reusable until it expires) and filter it locally with jq/grep instead of printing it whole.",
     inputSchema: executeToolsInput,
@@ -955,17 +1092,27 @@ export const metaTools = [
     handler: async (ctx: { userId: string }) => {
       const integrations = registry.listIntegrations();
       const items = await Promise.all(
-        integrations.map(async (i) => ({
-          name: i.name,
-          ...(i.displayName ? { displayName: agentLabel(i.displayName) } : {}),
-          version: i.version,
-          connected:
-            i.auth.type === "none"
-              ? true
-              : i.auth.type === "cookie"
-                ? await hasValidCookies(ctx.userId, i.name)
-                : !!(await getToken(ctx.userId, i.name)),
-        }))
+        integrations.map(async (i) => {
+          const rows =
+            config.MULTI_ACCOUNT_ENABLED && i.auth.type !== "none" && i.auth.type !== "cookie" && i.multiAccount !== false
+              ? await listAccounts(ctx.userId, i.name)
+              : [];
+          return {
+            name: i.name,
+            ...(i.displayName ? { displayName: agentLabel(i.displayName) } : {}),
+            version: i.version,
+            connected:
+              i.auth.type === "none"
+                ? true
+                : i.auth.type === "cookie"
+                  ? await hasValidCookies(ctx.userId, i.name)
+                  : !!(await getToken(ctx.userId, i.name)) || rows.some((r) => r.connected),
+            // Only past one account: a single account looks exactly as before.
+            ...(rows.length >= 2
+              ? { accounts: rows.map((r) => ({ account: r.account, label: r.label, default: r.isDefault, connected: r.connected })) }
+              : {}),
+          };
+        })
       );
       const customApps = await listCustomApps(ctx.userId);
       const customAppItems = await Promise.all(
@@ -984,8 +1131,9 @@ export const metaTools = [
   {
     name: "connect",
     description: CONNECT_DESCRIPTION,
-    inputSchema: z.object({ integration: z.string() }),
-    handler: (ctx: { userId: string }, args: { integration: string }) => startConnect(ctx.userId, args.integration),
+    inputSchema: CONNECT_INPUT,
+    handler: (ctx: { userId: string }, args: z.infer<typeof CONNECT_INPUT>) =>
+      startConnect(ctx.userId, args.integration, { mode: args.mode, account: args.account }),
   },
   {
     name: "wait_for_connection",
@@ -997,7 +1145,13 @@ export const metaTools = [
         const rec = await getPending(args.connectionId);
         if (!rec) return { error: "Unknown connectionId" };
         if (rec.userId !== ctx.userId) return { error: "Unknown connectionId" }; // same shape — no existence oracle
-        if (rec.status === "CONNECTED") return { status: "CONNECTED" };
+        if (rec.status === "CONNECTED") {
+          return {
+            status: "CONNECTED",
+            ...(rec.account !== undefined ? { account: rec.account } : {}),
+            ...(rec.label ? { label: rec.label } : {}),
+          };
+        }
         if (rec.status === "EXPIRED") return { status: "EXPIRED" };
         if (Date.now() >= deadline) { await reapOne(args.connectionId); return { status: "TIMEOUT" }; }
         await new Promise((r) => setTimeout(r, 1000));
@@ -1007,8 +1161,9 @@ export const metaTools = [
   {
     name: "get_auth_url",
     description: CONNECT_DESCRIPTION,
-    inputSchema: z.object({ integration: z.string() }),
-    handler: (ctx: { userId: string }, args: { integration: string }) => startConnect(ctx.userId, args.integration),
+    inputSchema: CONNECT_INPUT,
+    handler: (ctx: { userId: string }, args: z.infer<typeof CONNECT_INPUT>) =>
+      startConnect(ctx.userId, args.integration, { mode: args.mode, account: args.account }),
   },
   {
     name: "curl_session",
@@ -1045,14 +1200,36 @@ export const metaTools = [
             ? true
             : integ.auth.type === "cookie"
               ? await hasValidCookies(ctx.userId, name)
-              : !!(await getToken(ctx.userId, name));
+              : !!(await getToken(ctx.userId, name)) ||
+                (config.MULTI_ACCOUNT_ENABLED && (await listAccounts(ctx.userId, name)).some((r) => r.connected));
         if (!isConnected) errors.push(`${name}: not connected`);
+      }
+      // Pin the connection the token will use. With two or more accounts and no
+      // default there is no safe answer, so ask instead of guessing.
+      const conns: Record<string, number> = {};
+      if (config.MULTI_ACCOUNT_ENABLED) {
+        for (const name of args.integrations) {
+          const integ = registry.getIntegration(name);
+          if (!integ || !integ.proxy || integ.auth.type === "none" || integ.auth.type === "cookie" || integ.multiAccount === false) continue;
+          const rows = await listAccounts(ctx.userId, name);
+          if (rows.length === 0) continue;
+          const def = rows.find((r) => r.isDefault) ?? (rows.length === 1 ? rows[0] : undefined);
+          if (!def) {
+            errors.push(
+              `${name}: ACCOUNT_REQUIRED, ${rows.length} accounts and no default (${rows.map((r) => r.account).join(", ")}); the person must choose a default in the portal`
+            );
+            continue;
+          }
+          conns[name] = def.id;
+        }
       }
       if (errors.length) {
         await audit(false, errors.join("; "));
         return { error: errors.join("; ") };
       }
-      const token = await signCurlToken(ctx.userId, args.integrations, args.expiresInSeconds);
+      const token = Object.keys(conns).length
+        ? await signCurlToken(ctx.userId, args.integrations, args.expiresInSeconds, conns)
+        : await signCurlToken(ctx.userId, args.integrations, args.expiresInSeconds);
       await audit(true);
       return {
         token,
@@ -1104,6 +1281,11 @@ export const metaToolSchemas: Record<(typeof metaTools)[number]["name"], Record<
               description: "Names this execution so {{step:<ref_id>.<path>}} can read its result. Unique; required on every execution with compose: true; only accepted with compose or return",
             },
             tool: { type: "string", description: "Tool name returned by search_tools" },
+            account: {
+              type: "string",
+              maxLength: ACCOUNT_MAX_LENGTH,
+              description: "Only when the person has two or more accounts for this tool's integration: the account alias to run as (see ACCOUNT_REQUIRED errors, list_integrations, get_tool_schema). Ignored otherwise. A literal: never a {{step:}} or {{vault:}} reference. Omitted: reads use the default account, writes and deletes answer ACCOUNT_REQUIRED so you can ask which",
+            },
             args: { type: "object", description: "Arguments for the tool. With compose: true, {{step:<ref_id>.<path>}} (array index allowed: {{step:list.files.0.id}}) is replaced by that earlier result", additionalProperties: true },
           },
           required: ["tool"],
@@ -1124,7 +1306,15 @@ export const metaToolSchemas: Record<(typeof metaTools)[number]["name"], Record<
   list_integrations: { type: "object", properties: {} },
   connect: {
     type: "object",
-    properties: { integration: { type: "string", description: "Integration name" } },
+    properties: {
+      integration: { type: "string", description: "Integration name" },
+      mode: {
+        type: "string",
+        enum: ["add", "reconnect"],
+        description: "Only when the integration is already connected and multiple accounts are enabled: 'add' connects another account, 'reconnect' renews one",
+      },
+      account: { type: "string", description: "Alias of the account to reconnect (see the accounts listed in an ACCOUNT_REQUIRED error)" },
+    },
     required: ["integration"],
   },
   wait_for_connection: {
@@ -1137,7 +1327,11 @@ export const metaToolSchemas: Record<(typeof metaTools)[number]["name"], Record<
   },
   get_auth_url: {
     type: "object",
-    properties: { integration: { type: "string", description: "Integration name" } },
+    properties: {
+      integration: { type: "string", description: "Integration name" },
+      mode: { type: "string", enum: ["add", "reconnect"], description: "See connect" },
+      account: { type: "string", description: "See connect" },
+    },
     required: ["integration"],
   },
   curl_session: {

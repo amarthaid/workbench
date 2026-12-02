@@ -21,6 +21,7 @@ import {
   type SpaceTool,
 } from "../spaces-api";
 import { createSpaceBridge, runsAsOwner, type ConfirmRequest } from "../spaces/bridge";
+import { RunsAsLines } from "../spaces/RunsAs";
 import { SpaceToolList } from "../spaces/ToolList";
 import { ConfirmActionModal } from "../spaces/ConfirmActionModal";
 import { SharingModal } from "../spaces/SharingModal";
@@ -110,6 +111,7 @@ function ConsentScreen({
             need your OK every time they run.
           </p>
         )}
+        <RunsAsLines entries={space.runsAs} />
         <SpaceToolList
           tools={space.tools}
           connectHref={delegated ? undefined : (integration) => `/apps/${encodeURIComponent(integration)}`}
@@ -141,6 +143,8 @@ interface Banner {
   key: string;
   text: string;
   connect?: { integration: string; name: string };
+  /** A link to where the person fixes it, e.g. choosing a default account. */
+  fix?: { href: string; text: string };
 }
 
 interface Pending {
@@ -250,6 +254,13 @@ function SpaceRunner({
       // The owner's connection: only the owner can fix it, so no Connect link.
       onOwnerNotConnected: (integration, message) => addBanner({ key: `owner:${integration}`, text: message }),
       onToolNotDelegable: (tool, message) => addBanner({ key: `not-delegable:${tool}`, text: message }),
+      // Two or more accounts and no default: the message says what to do, the link goes there.
+      onAccountRequired: (integration, message) =>
+        addBanner({
+          key: `account:${integration}`,
+          text: message,
+          fix: { href: `/apps/${encodeURIComponent(integration)}`, text: "Choose a default account" },
+        }),
       onDelegationOff: (reason, message) => callbacks.current.onDelegationOff({ reason, message }),
       onConsentRequired: () => callbacks.current.onConsentRequired(),
       onPaused: () => callbacks.current.onStopped("paused"),
@@ -347,6 +358,11 @@ function SpaceRunner({
           {banners.map((b) => (
             <div key={b.key} className="space-banner" role="status">
               <span>{b.text}</span>
+              {b.fix && (
+                <a href={b.fix.href} target="_blank" rel="noopener">
+                  {b.fix.text}
+                </a>
+              )}
               {b.connect && (
                 <a href={`/apps/${encodeURIComponent(b.connect.integration)}`} target="_blank" rel="noopener">
                   Connect {b.connect.name}
@@ -529,7 +545,7 @@ export default function SpaceShell() {
     return (
       <CenterCard>
         <h1 className="space-card-title">
-          {off.reason === "tools_changed"
+          {off.reason === "tools_changed" || off.reason === "account_changed"
             ? "Space paused"
             : off.reason === "owner_not_connected"
               ? "Waiting for the owner"

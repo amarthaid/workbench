@@ -11,15 +11,17 @@ import { integrationTools } from "./integration-tools";
 interface Props {
   integration: IntegrationSummary;
   connected: boolean;
+  /** How many accounts are connected; the chip shows the count past one. */
+  accounts?: number;
   busy: boolean;
   /** Start the connect flow. The caller owns the flow and its dialogs. */
   onConnect: () => void;
   onClose: () => void;
 }
 
-function chipFor(i: IntegrationSummary, connected: boolean): { label: string; variant: "green" | "neutral" | "orange" } {
+function chipFor(i: IntegrationSummary, connected: boolean, accounts?: number): { label: string; variant: "green" | "neutral" | "orange" } {
   if (i.authType === "none") return { label: "Built-in", variant: "neutral" };
-  if (connected) return { label: "Connected", variant: "green" };
+  if (connected) return { label: accounts !== undefined && accounts > 1 ? `Connected (${accounts})` : "Connected", variant: "green" };
   if (i.configured === false) return { label: "Not configured", variant: "orange" };
   return { label: "Not connected", variant: "neutral" };
 }
@@ -29,9 +31,9 @@ function chipFor(i: IntegrationSummary, connected: boolean): { label: string; va
  * and what its tools can do. Forms and flows (headers, browser tools,
  * disconnect, removal) stay on the full page, one click away through Manage.
  */
-export function AppQuickView({ integration: i, connected, busy, onConnect, onClose }: Props) {
+export function AppQuickView({ integration: i, connected, accounts, busy, onConnect, onClose }: Props) {
   const label = i.displayName || i.name;
-  const chip = chipFor(i, connected);
+  const chip = chipFor(i, connected, accounts);
   const detail = useQuery({ queryKey: ["integration", i.name], queryFn: () => fetchIntegration(i.name), retry: false });
   const tools = detail.data ? integrationTools(detail.data) : [];
   // A headers app is connected by its stored headers: there is no flow to start.

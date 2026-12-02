@@ -9,12 +9,19 @@
 // so a later document in the frame can neither call nor read replies. A second
 // load is treated as a navigation and stops the bridge.
 
+import { runsAsText } from "./RunsAs";
 import { SpaceApiError, type DelegationOff, type SpaceCallBody, type SpaceDetail, type SpaceErrorBody, type SpaceTool } from "../spaces-api";
 
 export interface FrameLike {
   addEventListener(type: "load", listener: () => void): void;
   removeEventListener(type: "load", listener: () => void): void;
   readonly contentWindow: { postMessage(message: unknown, targetOrigin: string, transfer?: Transferable[]): void } | null;
+}
+
+/** "Runs as" text for a confirmation, only where the person has a choice of account. */
+function accountFor(space: SpaceDetail, integration: string): { account?: string } {
+  const entry = space.runsAs?.find((r) => r.integration === integration);
+  return entry ? { account: runsAsText(entry) } : {};
 }
 
 export interface BridgeApi {
@@ -34,6 +41,8 @@ export interface ConfirmRequest {
   args: unknown;
   /** Set when the call runs with someone else's access: their email. */
   runAs?: string;
+  /** Which account the call runs as, when there is a choice ("Runs as ..."). */
+  account?: string;
 }
 
 export interface BridgeOptions {
@@ -54,6 +63,8 @@ export interface BridgeOptions {
   onDelegationOff?(reason: DelegationOff["reason"], message: string): void;
   /** TOOL_NOT_DELEGABLE: this tool never runs with someone else's access. */
   onToolNotDelegable?(tool: string, message: string): void;
+  /** ACCOUNT_REQUIRED: the person has several accounts and no default. The message names no account. */
+  onAccountRequired?(integration: string, message: string): void;
   onConsentRequired?(): void;
   onPaused?(): void;
   onNavigatedAway?(): void;
@@ -185,6 +196,7 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
       ...(tool.description ? { description: tool.description } : {}),
       args,
       ...(runsAsOwner(space) ? { runAs: space.ownerEmail } : {}),
+      ...accountFor(space, tool.integration),
     });
     if (!allowed) {
       fail("DENIED", paused ? "This Space was paused" : "The viewer denied this action", {
@@ -282,7 +294,10 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     }
     if (error.code === "DELEGATION_OFF") {
       dispose();
-      opts.onDelegationOff?.(error.reason === "tools_changed" ? "tools_changed" : "turned_off", error.message);
+      opts.onDelegationOff?.(
+        error.reason === "tools_changed" || error.reason === "account_changed" ? error.reason : "turned_off",
+        error.message
+      );
       return;
     }
     // The owner is missing a connection the Space uses: the Space is closed to
@@ -295,6 +310,12 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     if (error.code === "TOOL_NOT_DELEGABLE" && type === "call") {
       const tool = error.tool ?? (isObject(payload) && typeof payload.tool === "string" ? payload.tool : "");
       opts.onToolNotDelegable?.(tool, error.message);
+      return;
+    }
+    if (error.code === "ACCOUNT_REQUIRED" && type === "call") {
+      const integration =
+        error.integration ?? (isObject(payload) && typeof payload.integration === "string" ? payload.integration : "");
+      if (integration) opts.onAccountRequired?.(integration, error.message);
       return;
     }
     if (error.code === "NOT_CONNECTED" && type === "call") {

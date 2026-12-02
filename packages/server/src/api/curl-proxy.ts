@@ -134,7 +134,7 @@ export async function registerCurlProxy(app: FastifyInstance): Promise<void> {
         if (!authHeader.startsWith("Bearer ")) {
           return reply.code(401).send({ error: "Authorization: Bearer <curl-session-token> required" });
         }
-        let session: { userId: string; integrations: string[] };
+        let session: { userId: string; integrations: string[]; conns?: Record<string, number> };
         try {
           session = await verifyCurlToken(authHeader.slice(7));
           noteAuth("curl_token");
@@ -163,7 +163,12 @@ export async function registerCurlProxy(app: FastifyInstance): Promise<void> {
         }
 
         // 4. Create context (needed for token refresh + dynamic base URL resolution).
-        const ctx = await createContext(session.userId, integration);
+        // A token minted with multiple accounts pins the connection row; an older
+        // token (or an integration with one account) uses the default.
+        const pinned = session.conns?.[integration];
+        const ctx = pinned !== undefined
+          ? await createContext(session.userId, integration, { connectionId: pinned })
+          : await createContext(session.userId, integration);
 
         // 5. Resolve the base URL (static from manifest or dynamic from connection config).
         let base: string;

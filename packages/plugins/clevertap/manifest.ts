@@ -5,6 +5,8 @@ export default {
   description: "Mobile analytics — profiles, events, campaigns, and reports (read-only).",
   logo: "logo.svg",
   categories: ["analytics", "marketing"],
+  // Writes its own credentials row from a tool handler: never a multi-account row.
+  multiAccount: false,
   auth: {
     type: "apikey" as const,
     headerName: "X-CleverTap-Account-Id",

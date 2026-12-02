@@ -3,6 +3,7 @@ import { can } from "../permissions/store";
 import { db } from "../db";
 import { isBlocked } from "../auth/user-status";
 import { delegationSuspended, type Space, type Visibility } from "./store";
+import { pinsValid } from "./pins";
 
 // Delegated access: whether a Space's tool calls may run with its owner's
 // connections. See docs/internal/superpowers/specs/2026-11-26-space-delegated-access-design.md.
@@ -30,7 +31,7 @@ export async function mayEnableDelegation(ownerId: string, visibility: Visibilit
 export type DelegationState =
   | { mode: "viewer" }
   | { mode: "owner"; runAs: string }
-  | { mode: "off"; reason: "turned_off" | "tools_changed"; message: string };
+  | { mode: "off"; reason: "turned_off" | "tools_changed" | "account_changed"; message: string };
 
 /**
  * Whose access a call on this Space runs with, decided per call (no cache, so
@@ -61,6 +62,16 @@ export async function delegationFor(
       mode: "off",
       reason: "tools_changed",
       message: "This Space's tools changed. The owner needs to confirm them again.",
+    };
+  }
+  // The owner's pinned account is gone, or is no longer the one that was
+  // pinned. Paused, never re-pointed at another account: the owner confirms
+  // again in the portal. (Always valid with MULTI_ACCOUNT_ENABLED off.)
+  if (!(await pinsValid(space))) {
+    return {
+      mode: "off",
+      reason: "account_changed",
+      message: "The account this Space runs as changed. The owner needs to confirm it again.",
     };
   }
   return { mode: "owner", runAs: space.ownerId };

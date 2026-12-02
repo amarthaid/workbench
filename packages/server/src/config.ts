@@ -50,6 +50,14 @@ export const configSchema = z.object({
     .enum(["true", "false", "1", "0"])
     .default("false")
     .transform((v) => v === "true" || v === "1"),
+  // More than one account per integration. Off: one connection row per user and
+  // integration, exactly as before. On: the boot migration swaps the unique key
+  // so a second row can exist. Turn it on only once every worker runs code that
+  // no longer upserts on (user_id, integration).
+  MULTI_ACCOUNT_ENABLED: z
+    .enum(["true", "false", "1", "0"])
+    .default("false")
+    .transform((v) => v === "true" || v === "1"),
   AUDIT_LOG_KAFKA_SASL_MECHANISM: z.enum(["plain", "scram-sha-256", "scram-sha-512"]).optional(),
   AUDIT_LOG_KAFKA_SASL_USERNAME: z.string().optional(),
   AUDIT_LOG_KAFKA_SASL_PASSWORD: z.string().optional(),

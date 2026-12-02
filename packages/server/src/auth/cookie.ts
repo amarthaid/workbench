@@ -2,6 +2,7 @@ import { rm } from "node:fs/promises";
 import WebSocket from "ws";
 import { db } from "../db";
 import { encrypt, decrypt } from "./encryption";
+import { upsertConnection } from "./tokens";
 import { activeProfiles, userProfileDir } from "./profile-chromium";
 import { CDP_ORIGIN } from "./cdp-origin";
 import { getReconnectState, updateReconnectState } from "./reconnect/state";
@@ -106,16 +107,12 @@ export async function resetBrowserProfile(userId: string): Promise<void> {
 }
 
 export async function storeCookies(userId: string, integration: string, data: CookieData): Promise<void> {
-  const now = Math.floor(Date.now() / 1000);
-  await db.run(
-    `INSERT INTO connections (user_id, integration, access_token, cookies, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(user_id, integration) DO UPDATE SET
-       access_token = excluded.access_token,
-       cookies = excluded.cookies,
-       updated_at = ?`,
-    [userId, integration, encrypt("cookie-auth"), encrypt(JSON.stringify(data)), now, now, now]
-  );
+  // Cookie integrations keep one row, the default one. Update-then-insert so it
+  // works before and after the unique-key swap.
+  await upsertConnection(userId, integration, {
+    access_token: encrypt("cookie-auth"),
+    cookies: encrypt(JSON.stringify(data)),
+  });
   // Fresh cookies (manual connect, import, or auto-reconnect) end a dead spell.
   // A recorded failure stays: it holds the cooldown, and import accepts an API
   // key, so clearing it here would let an agent loop import -> dead call ->
@@ -141,7 +138,7 @@ export async function clearReconnectFailure(userId: string, integration: string)
 
 export async function getCookies(userId: string, integration: string): Promise<CookieData | null> {
   const row = await db.get<{ cookies: Buffer }>(
-    "SELECT cookies FROM connections WHERE user_id = ? AND integration = ?",
+    "SELECT cookies FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
     [userId, integration]
   );
 

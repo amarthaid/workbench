@@ -1218,7 +1218,7 @@ describe("API routes", () => {
       expect(res.statusCode).toBe(200);
       expect(res.json().cookieCount).toBe(1);
       expect(storeCookies).toHaveBeenCalledWith("user-1", "legacy", expect.objectContaining({ cookies: [{ name: "x", value: "y" }] }));
-      expect(markConnected).toHaveBeenCalledWith("user-1", "legacy");
+      expect(markConnected).toHaveBeenCalledWith("user-1", "legacy", "c1");
     });
 
     it("POST /api/connect/capture 403s when the session is a different user", async () => {
@@ -1379,7 +1379,7 @@ describe("API routes", () => {
       });
       expect(res.statusCode).toBe(200);
       const conns = JSON.parse(res.body).connections;
-      expect(conns).toContainEqual({ name: "browser", connected: true });
+      expect(conns).toContainEqual({ name: "browser", connected: true, accounts: 0 });
     });
 
     it("returns connection status for oauth2 integrations", async () => {
@@ -1786,7 +1786,7 @@ describe("API routes", () => {
       expect(res.statusCode).toBe(200);
       expect(res.json().type).toBe("oauth2");
       expect(res.json().url).toBe("https://example.com/oauth?plugin=1");
-      expect(buildPluginAuthUrl).toHaveBeenCalledWith("user-1", "github", undefined, "test-binding");
+      expect(buildPluginAuthUrl).toHaveBeenCalledWith("user-1", "github", undefined, "test-binding", undefined, rec.connectionId);
     });
 
     it("does not build a provider URL when the redeemer is the wrong user", async () => {

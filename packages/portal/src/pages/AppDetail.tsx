@@ -28,6 +28,8 @@ import { AutoReconnectPanel } from "../components/AutoReconnectPanel";
 import { CustomAppHeadersEditor } from "../components/CustomAppHeadersEditor";
 import IntegrationLogo from "../components/IntegrationLogo";
 import { useConnectFlow } from "../hooks/useConnectFlow";
+import { useAuth } from "../context/AuthContext";
+import { AppAccounts } from "../components/AppAccounts";
 
 export default function AppDetail() {
   const { name = "" } = useParams();
@@ -56,11 +58,15 @@ export default function AppDetail() {
     }
   }
 
+  const { user } = useAuth();
+  const multiAccount = user?.multiAccountEnabled === true;
+
   const connectionRow = useMemo(() => {
-    const rows: { name: string; connected: boolean; autoReconnect?: ReconnectStatus }[] = connectionsData?.connections ?? [];
+    const rows: { name: string; connected: boolean; autoReconnect?: ReconnectStatus; accounts?: number }[] = connectionsData?.connections ?? [];
     return rows.find((c) => c.name === name);
   }, [connectionsData, name]);
   const connected = connectionRow?.connected === true;
+  const accountCount = connectionRow?.accounts ?? (connected ? 1 : 0);
 
   if (isLoading) {
     return (
@@ -90,6 +96,11 @@ export default function AppDetail() {
   const alwaysOn = data.authType === "none";
   // A headers app is connected by its stored headers: no OAuth to start or drop.
   const headersApp = data.custom === true && data.authType === "apikey";
+  // More than one account per app: only OAuth apps, and only when the server has it on.
+  const accountsOn = multiAccount && data.authType === "oauth2" && !data.custom && !headersApp;
+  // Past one account the Accounts box carries Reconnect and Disconnect per account,
+  // so the page-level ones would be ambiguous and are not shown.
+  const manyAccounts = accountsOn && accountCount >= 2;
 
   return (
     <>
@@ -101,13 +112,18 @@ export default function AppDetail() {
         actions={
           alwaysOn ? undefined : (
             <>
-              {!headersApp && (
+              {!headersApp && !manyAccounts && (
                 <Button variant="outline" onClick={() => flow.connect(data)}>
                   {connected ? "Reconnect" : "Connect"}
                 </Button>
               )}
+              {accountsOn && connected && (
+                <Button variant="ghost" onClick={() => void flow.connect(data, "add")}>
+                  Add account
+                </Button>
+              )}
               <RowActions>
-                {connected && !headersApp && (
+                {connected && !headersApp && !manyAccounts && (
                   <RowAction danger onClick={() => flow.disconnect(data.name)}>
                     Disconnect
                   </RowAction>
@@ -167,6 +183,8 @@ export default function AppDetail() {
             </BoxRow>
           )}
         </Box>
+
+        {accountsOn && connected && <AppAccounts integration={data} flow={flow} />}
 
         {headersApp && (
           <CustomAppHeaders id={data.name.replace(/^custom:/, "")} names={data.headerNames ?? []} />

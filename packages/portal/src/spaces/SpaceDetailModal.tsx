@@ -10,6 +10,7 @@ import { AudienceIndicator, Cover, DelegatedIndicator } from "./SpaceTile";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { EditableDescription, EditableTitle, useDetailsSave, type DetailsSaved } from "./InlineDetails";
 import { ToolsAccordion } from "../components/ToolsAccordion";
+import { RunsAsLines } from "./RunsAs";
 
 interface Props {
   space: SpaceSummary;
@@ -120,6 +121,7 @@ export function SpaceDetailModal({ space, onClose, onToggleFavorite, onDetailsSa
             {details.error}
           </p>
         )}
+        <RunsAsLines entries={space.mine ? detail.data?.delegatedAs ?? detail.data?.runsAs : detail.data?.runsAs} />
         <section className="space-detail-tools" aria-label="Tools">
           <h3 className="space-detail-subhead">Tools</h3>
           {detail.isLoading ? (

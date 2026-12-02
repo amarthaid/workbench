@@ -31,7 +31,7 @@ type ConfigRead =
 
 async function readConfig(userId: string, integration: string): Promise<ConfigRead> {
   const row = await db.get<{ config: string | null }>(
-    "SELECT config FROM connections WHERE user_id = ? AND integration = ?",
+    "SELECT config FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
     [userId, integration]
   );
   if (!row) return { kind: "none" };
@@ -76,7 +76,9 @@ export async function updateReconnectState(
   if (Object.keys(next).length) out.reconnect = next;
   else delete out.reconnect;
   await db.run(
-    "UPDATE connections SET config = ? WHERE user_id = ? AND integration = ?",
+    `UPDATE connections SET config = ? WHERE id = (
+       SELECT id FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1
+     )`,
     [Object.keys(out).length ? JSON.stringify(out) : null, userId, integration]
   );
 }

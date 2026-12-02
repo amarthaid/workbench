@@ -63,8 +63,20 @@ export type ApprovalMode = "auto" | "ask";
  * connected every integration the Space uses.
  */
 export interface DelegationOff {
-  reason: "turned_off" | "tools_changed" | "owner_not_connected";
+  reason: "turned_off" | "tools_changed" | "owner_not_connected" | "account_changed";
   message: string;
+}
+
+/**
+ * "Runs as <label>" for one integration. Present only where the person (or, for
+ * a delegated Space, the owner) has two or more accounts. `label` null: a
+ * delegated Space whose owner never named the account, shown as "the owner's
+ * <Integration> account".
+ */
+export interface RunsAsEntry {
+  integration: string;
+  integrationName: string;
+  label: string | null;
 }
 
 export interface SpaceDetail {
@@ -98,6 +110,10 @@ export interface SpaceDetail {
   tools_hash?: string;
   /** Owner only: an admin allowed this user to delegate access. */
   can_delegate?: boolean;
+  /** Which account each integration runs as, when there is a choice. Absent for single-account people. */
+  runsAs?: RunsAsEntry[];
+  /** Owner only: the accounts a delegated Space is pinned to. */
+  delegatedAs?: RunsAsEntry[];
   /** Set with consented false when the viewer had approved before: why they are asked again. */
   reconsent_reason?: "tools" | "approvals" | "page";
 }

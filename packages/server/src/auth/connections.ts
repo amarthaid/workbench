@@ -19,6 +19,11 @@ export interface PendingConnection {
    * connection actually completes.
    */
   redeemedAt?: number;
+  /** What completing this link does: 'add' an account or 'reconnect:<id>'. Absent: the legacy overwrite-the-default. */
+  intent?: string;
+  /** Set once CONNECTED, when known: the account the link ended up on. */
+  account?: string;
+  label?: string;
 }
 
 // Pending connections live in `pending_auth` under a sentinel `integration`,
@@ -48,6 +53,9 @@ interface StoredRecord {
   createdAt: number;
   expiresAt: number;
   redeemedAt?: number;
+  intent?: string;
+  account?: string;
+  label?: string;
 }
 
 interface Row {
@@ -81,6 +89,9 @@ function decode(row: Row): PendingConnection | undefined {
     createdAt: rec.createdAt,
     expiresAt: rec.expiresAt,
     ...(rec.redeemedAt !== undefined ? { redeemedAt: rec.redeemedAt } : {}),
+    ...(rec.intent !== undefined ? { intent: rec.intent } : {}),
+    ...(rec.account !== undefined ? { account: rec.account } : {}),
+    ...(rec.label !== undefined ? { label: rec.label } : {}),
   };
 }
 
@@ -92,6 +103,9 @@ function encode(rec: PendingConnection): string {
     createdAt: rec.createdAt,
     expiresAt: rec.expiresAt,
     ...(rec.redeemedAt !== undefined ? { redeemedAt: rec.redeemedAt } : {}),
+    ...(rec.intent !== undefined ? { intent: rec.intent } : {}),
+    ...(rec.account !== undefined ? { account: rec.account } : {}),
+    ...(rec.label !== undefined ? { label: rec.label } : {}),
   };
   return JSON.stringify(stored);
 }
@@ -122,6 +136,7 @@ export async function createPending(args: {
   integration: string;
   type: ConnectionType;
   ttlSeconds: number;
+  intent?: string;
 }): Promise<PendingConnection> {
   const createdAt = nowSec();
   const rec: PendingConnection = {
@@ -132,6 +147,7 @@ export async function createPending(args: {
     status: "PENDING",
     createdAt,
     expiresAt: createdAt + args.ttlSeconds,
+    ...(args.intent !== undefined ? { intent: args.intent } : {}),
   };
   await db.run(
     "INSERT INTO pending_auth (state, user_id, integration, expires_at, session_data) VALUES (?, ?, ?, ?, ?)",
@@ -166,16 +182,33 @@ export async function redeemPending(connectionId: string): Promise<PendingConnec
 }
 
 /**
- * Flip the newest PENDING record for (userId, integration) to CONNECTED.
- * Called from the cookie capture handler and the oauth callback handler.
+ * Flip a PENDING record to CONNECTED. Called from the cookie capture handler
+ * and the oauth callback handler.
  *
- * Resolution is by (userId, integration), NOT by connectionId, because the
- * capture/oauth-callback handlers don't carry the originating connectionId.
- * "Newest wins" is deliberate: on the rare same-user/same-integration
- * concurrent connect, the most recent attempt is the one marked CONNECTED.
- * Impact is benign (both records belong to the same user/target).
+ * With `connectId` (threaded from the redeemed link through the OAuth state)
+ * exactly that record is flipped, so two concurrent connects of one integration
+ * never complete each other's link. Without it (flows that carry no link id)
+ * the old rule stands: the newest PENDING record for (userId, integration).
+ * `result` records which account the link ended on, for wait_for_connection.
  */
-export async function markConnected(userId: string, integration: string): Promise<void> {
+export async function markConnected(
+  userId: string,
+  integration: string,
+  connectId?: string,
+  result?: { account?: string; label?: string | null }
+): Promise<void> {
+  const extra = {
+    ...(result?.account !== undefined ? { account: result.account } : {}),
+    ...(result?.label ? { label: result.label } : {}),
+  };
+  if (connectId) {
+    const row = await readRow(connectId);
+    if (!row || row.session_data === null || row.user_id !== userId) return;
+    const rec = decode(row);
+    if (!rec || rec.integration !== integration || rec.status !== "PENDING") return;
+    await swap(connectId, row.session_data, encode({ ...rec, status: "CONNECTED", ...extra }));
+    return;
+  }
   const rows = await db.all<Row>(
     "SELECT state, user_id, session_data FROM pending_auth WHERE integration = ? AND user_id = ?",
     [SENTINEL, userId]
@@ -187,7 +220,7 @@ export async function markConnected(userId: string, integration: string): Promis
     if (!newest || rec.createdAt >= newest.rec.createdAt) newest = { row, rec };
   }
   if (!newest || newest.row.session_data === null) return;
-  await swap(newest.rec.connectionId, newest.row.session_data, encode({ ...newest.rec, status: "CONNECTED" }));
+  await swap(newest.rec.connectionId, newest.row.session_data, encode({ ...newest.rec, status: "CONNECTED", ...extra }));
 }
 
 /**

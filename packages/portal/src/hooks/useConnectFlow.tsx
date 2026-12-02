@@ -2,7 +2,9 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   startIntegrationAuth,
+  startAccountAuth,
   disconnectIntegration,
+  type AccountIntent,
   type IntegrationSummary,
   type ApiKeyField,
 } from "../api";
@@ -34,7 +36,7 @@ export function useConnectFlow() {
 
   const [cookieAuth, setCookieAuth] = useState<CookieAuthState | null>(null);
   const [apiKeyAuth, setApiKeyAuth] = useState<ApiKeyAuthState | null>(null);
-  const [pendingInstance, setPendingInstance] = useState<IntegrationSummary | null>(null);
+  const [pendingInstance, setPendingInstance] = useState<{ integ: IntegrationSummary; intent?: AccountIntent } | null>(null);
   const [pendingDisconnect, setPendingDisconnect] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -45,7 +47,7 @@ export function useConnectFlow() {
   }
 
   /** Resolves true once the flow is handed off (redirect or auth dialog), false on failure. */
-  async function start(integ: IntegrationSummary, instanceUrl?: string): Promise<boolean> {
+  async function start(integ: IntegrationSummary, instanceUrl?: string, intent?: AccountIntent): Promise<boolean> {
     setError(null);
     setBusy(integ.name);
     // This connect started inside the portal, so the result page should offer a
@@ -53,7 +55,11 @@ export function useConnectFlow() {
     // an abandoned connect link earlier in the same tab would say otherwise.
     sessionStorage.removeItem("awb_connect_origin");
     try {
-      const result = await startIntegrationAuth(integ.name, instanceUrl);
+      // With an intent (add an account, or renew one) the server starts the flow
+      // for that account; without one this is the legacy connect, unchanged.
+      const result = intent
+        ? await startAccountAuth(integ.name, intent, instanceUrl)
+        : await startIntegrationAuth(integ.name, instanceUrl);
 
       if (result.type === "cookie") {
         // Cookie connect always returns login_required: open the live view so
@@ -85,13 +91,13 @@ export function useConnectFlow() {
     }
   }
 
-  function connect(integ: IntegrationSummary): Promise<boolean> {
+  function connect(integ: IntegrationSummary, intent?: AccountIntent): Promise<boolean> {
     setError(null);
     if (integ.instance) {
-      setPendingInstance(integ);
+      setPendingInstance({ integ, intent });
       return Promise.resolve(true);
     }
-    return start(integ);
+    return start(integ, undefined, intent);
   }
 
   function disconnect(name: string) {
@@ -116,15 +122,15 @@ export function useConnectFlow() {
 
   const dialogs = (
     <>
-      {pendingInstance?.instance && (
+      {pendingInstance?.integ.instance && (
         <InstanceUrlDialog
           open
-          config={pendingInstance.instance}
+          config={pendingInstance.integ.instance}
           onCancel={() => setPendingInstance(null)}
           onSubmit={(url) => {
-            const integ = pendingInstance;
+            const { integ, intent } = pendingInstance;
             setPendingInstance(null);
-            void start(integ, url);
+            void start(integ, url, intent);
           }}
         />
       )}
