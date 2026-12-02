@@ -68,9 +68,18 @@ silently wins a name collision. Prefix your own tools with your integration name
 | `bitbucket_merge_pr` | Merge into the destination branch — irreversible |
 | `bitbucket_decline_pr` | Close the PR without merging |
 | `bitbucket_get_file` | Raw file text at a ref |
+| `bitbucket_list_dir` | Directory listing at a ref |
+| `bitbucket_search_code` | Workspace code search with trimmed matching lines |
+| `bitbucket_list_commits` | Slim commit rows for a branch or path |
+| `bitbucket_get_commit` | One commit with diffstat, optional capped diff |
+| `bitbucket_list_branches` | Branches, optional name filter |
+| `bitbucket_list_tags` | Tags, optional name filter |
 | `bitbucket_list_pr_commits` | Slim commit rows for a PR |
 | `bitbucket_trigger_pipeline` | Start a Pipelines run on a branch |
 | `bitbucket_get_pipeline` | Poll one pipeline run |
+| `bitbucket_list_pipelines` | Recent pipeline runs, newest first |
+| `bitbucket_list_pipeline_steps` | Steps of one pipeline run |
+| `bitbucket_get_pipeline_step_log` | Capped tail of a step log |
 | `bitbucket_stop_pipeline` | Stop a running pipeline |
 | `bitbucket_get_clone_url` | Mint a token-embedded clone URL |
 | `bitbucket_list_default_reviewers` | Reviewers that auto-attach to new PRs |
