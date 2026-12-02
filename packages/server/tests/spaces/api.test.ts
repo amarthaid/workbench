@@ -54,6 +54,7 @@ import { deleteToken, storeToken } from "../../src/auth/tokens";
 import { storeCookies } from "../../src/auth/cookie";
 import { updateReconnectState } from "../../src/auth/reconnect/state";
 import { registry } from "../../src/plugins/registry";
+import { resetSettingsForTest, setSettingsForTest } from "../../src/settings/instance-settings";
 import { auditLogger } from "../../src/audit/logger";
 import { _resetRateLimitForTest, _setNowForTest as setRateNow, OWNER_RATE_CAPACITY, RATE_CAPACITY } from "../../src/spaces/rate-limit";
 import { handlers, registerFixtures } from "./fixtures";
@@ -144,6 +145,37 @@ afterEach(async () => {
   config.ADMIN_EMAILS = prevAdmins;
   vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("GET /api/spaces/embed-origins", () => {
+  const url = "/api/spaces/embed-origins";
+  const entry = (origin: string, uses: ("embed" | "media" | "code")[]) => ({ origin, uses, added_by: null, added_at: null });
+  afterEach(() => resetSettingsForTest());
+
+  it("needs a portal session", async () => {
+    expect((await app.inject({ method: "GET", url })).statusCode).toBe(401);
+    const { apiKey } = await setApiKey("u2");
+    expect((await app.inject({ method: "GET", url, headers: { "x-workbench-api-key": apiKey } })).statusCode).toBe(401);
+  });
+
+  it("answers an empty list when nothing is allowed", async () => {
+    const res = await app.inject({ method: "GET", url, headers: as("u2") });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toEqual({ origins: [] });
+    expect(res.headers["cache-control"]).toBe("private, max-age=30");
+  });
+
+  it("lists only entries with the embed use, path prefixes included", async () => {
+    setSettingsForTest({
+      space_origins: [
+        entry("https://www.youtube-nocookie.com", ["embed"]),
+        entry("https://cdn.example.com", ["media", "code"]),
+        entry("https://player.example.com/v/", ["media", "embed"]),
+      ],
+    });
+    const res = await app.inject({ method: "GET", url, headers: as("u2") });
+    expect(res.json()).toEqual({ origins: ["https://www.youtube-nocookie.com", "https://player.example.com/v/"] });
+  });
 });
 
 describe("spaces API auth", () => {

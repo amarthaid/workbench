@@ -63,6 +63,7 @@ import { mintSig } from "./sig";
 import { pinnedConnection, pinsValid, resolveOwnerPins, runsAsFor, viewerAccountFor } from "./pins";
 import { config } from "../config";
 import { takeOwnerToken, takeToken } from "./rate-limit";
+import { getSettings } from "../settings/instance-settings";
 
 // The portal API behind the Space shell. Portal session only: the shell is the
 // one place a human drives a Space, and an agent credential (API key, OAuth
@@ -265,6 +266,13 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const email = user?.email ?? session.email ?? null;
         viewers.set(request, { userId: session.userId, email: email ? email.toLowerCase() : null });
         noteRequestAuth(request, "session");
+      });
+
+      // The hosts a Space may ask the portal to play video from: the admin's
+      // trusted origins that carry the embed use. From the in-memory snapshot.
+      scope.get("/embed-origins", async (_request, reply) => {
+        reply.header("cache-control", "private, max-age=30");
+        return { origins: getSettings().space_origins.filter((e) => e.uses.includes("embed")).map((e) => e.origin) };
       });
 
       scope.get("/", async (request) => {

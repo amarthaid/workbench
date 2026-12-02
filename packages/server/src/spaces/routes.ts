@@ -42,7 +42,8 @@ export function spaceOrigins(): string[] {
 
 /**
  * The admin-trusted origins that open one use, minus any the policy already
- * lists. They are appended to the fixed sources of a directive. Every entry was
+ * lists. Only `media` and `code` reach the CSP: `embed` is played by the portal
+ * outside the sandbox, never framed by the Space. They are appended to the fixed sources of a directive. Every entry was
  * validated to header-safe characters on write and again when loaded.
  */
 function trusted(list: readonly SpaceOrigin[], use: SpaceOriginUse, already: readonly string[]): string {
@@ -53,7 +54,8 @@ function trusted(list: readonly SpaceOrigin[], use: SpaceOriginUse, already: rea
 /**
  * The exact Content-Security-Policy every Space file and the SDK carry. The
  * trusted origins default to the current in-memory settings snapshot (no query
- * per response). `connect-src`, `form-action`, `base-uri`, `default-src`,
+ * per response). `frame-src` is always 'none' (nested frames inherit the
+ * sandbox, so a player cannot run inside a Space). `connect-src`, `form-action`, `base-uri`, `default-src`,
  * `frame-ancestors` and `sandbox` are never configurable. See
  * docs/findings/2026-12-03-space-trusted-origins.md.
  */
@@ -62,7 +64,6 @@ export function spaceCsp(
   trustedOrigins: readonly SpaceOrigin[] = getSettings().space_origins
 ): string {
   const o = origins.join(" ");
-  const embed = trusted(trustedOrigins, "embed", origins);
   const media = trusted(trustedOrigins, "media", origins);
   const code = trusted(trustedOrigins, "code", origins);
   return [
@@ -75,7 +76,7 @@ export function spaceCsp(
     `media-src 'self' ${o} data: blob:${media}`,
     "connect-src 'none'",
     "form-action 'none'",
-    `frame-src ${embed.trim() || "'none'"}`,
+    "frame-src 'none'",
     "base-uri 'none'",
     `frame-ancestors ${o}`,
   ].join("; ");

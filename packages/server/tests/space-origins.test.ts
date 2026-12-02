@@ -266,9 +266,9 @@ describe("spaceCsp with trusted origins", () => {
     expect(spaceCsp()).toBe(baseCsp());
   });
 
-  it("embed opens frame-src only", () => {
+  it("embed adds nothing: the portal plays videos, so frame-src stays 'none'", () => {
     set([{ origin: "https://www.youtube-nocookie.com", uses: ["embed"] }]);
-    expect(spaceCsp()).toBe(baseCsp(BASE, { frame: "https://www.youtube-nocookie.com" }));
+    expect(spaceCsp()).toBe(baseCsp());
   });
 
   it("media opens img-src, media-src and font-src only", () => {
@@ -291,7 +291,6 @@ describe("spaceCsp with trusted origins", () => {
     ]);
     expect(spaceCsp()).toBe(
       baseCsp(BASE, {
-        frame: "https://a.example.com https://b.example.com",
         img: "https://a.example.com https://c.example.com/lib/",
         media: "https://a.example.com https://c.example.com/lib/",
         font: "https://a.example.com https://c.example.com/lib/",
@@ -304,6 +303,11 @@ describe("spaceCsp with trusted origins", () => {
   it("does not repeat an origin the policy already lists", () => {
     set([{ origin: "https://portal.example.com", uses: ["media", "code"] }]);
     expect(spaceCsp()).toBe(baseCsp());
+  });
+
+  it("frame-src is 'none' whatever the list holds", () => {
+    set([{ origin: "https://a.example.com", uses: ["embed", "media", "code"] }]);
+    expect(spaceCsp().split("; ")).toContain("frame-src 'none'");
   });
 
   it("never touches connect-src, form-action, base-uri, default-src, sandbox or frame-ancestors", () => {
@@ -365,7 +369,8 @@ describe("PUT /api/admin/space-origins", () => {
     expect(list[0].added_at).toBeGreaterThanOrEqual(before);
     // same process: the snapshot and the CSP see it immediately
     expect(getSettings().space_origins).toEqual(list);
-    expect(spaceCsp()).toContain("frame-src https://www.youtube-nocookie.com;");
+    const o = "https://cdn.example.com/lib@1.2.3/";
+    expect(spaceCsp()).toBe(baseCsp(BASE, { script: o, style: o, img: o, font: o, media: o }));
     // and so does GET, in the same shape
     const view = JSON.parse((await call("GET", "/api/admin/config")).body);
     expect(view.space_origins).toEqual(list);
@@ -378,7 +383,8 @@ describe("PUT /api/admin/space-origins", () => {
   });
 
   it("an empty list clears it and removes the hosts from the CSP", async () => {
-    await put([{ origin: "https://a.example.com", uses: ["embed"] }]);
+    await put([{ origin: "https://a.example.com", uses: ["media"] }]);
+    expect(spaceCsp()).toContain("img-src 'self' " + BASE + " data: blob: https://a.example.com");
     const res = await put([]);
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body).space_origins).toEqual([]);
