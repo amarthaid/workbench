@@ -41,8 +41,38 @@ export interface Space {
   // deploy that restores exactly the confirmed list resumes it without a new
   // confirm: that is the list the owner approved, so this is intended.
   delegatedToolsHash: string | null;
+  // The owner account each integration is pinned to while delegated (only with
+  // MULTI_ACCOUNT_ENABLED); null otherwise. See spaces/pins.ts.
+  delegateAccounts?: DelegatePins | null;
   createdAt: number;
   updatedAt: number;
+}
+
+/** integration -> the owner connection a delegated Space runs as, and the remote identity it had when pinned. */
+export type DelegatePins = Record<string, { connectionId: number; remoteId: string | null }>;
+
+/** The stored form: stable key order, so the compare-and-set sees the same text it wrote. */
+export function encodePins(pins: DelegatePins | null | undefined): string | null {
+  if (!pins || Object.keys(pins).length === 0) return null;
+  const out: DelegatePins = {};
+  for (const k of Object.keys(pins).sort()) out[k] = { connectionId: pins[k].connectionId, remoteId: pins[k].remoteId };
+  return JSON.stringify(out);
+}
+
+function decodePins(raw: string | null | undefined): DelegatePins | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as unknown;
+    if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+    const out: DelegatePins = {};
+    for (const [k, e] of Object.entries(v as Record<string, unknown>)) {
+      const o = e as { connectionId?: unknown; remoteId?: unknown };
+      if (typeof o?.connectionId === "number") out[k] = { connectionId: o.connectionId, remoteId: typeof o.remoteId === "string" ? o.remoteId : null };
+    }
+    return out;
+  } catch {
+    return null;
+  }
 }
 
 interface SpaceRow {
@@ -54,6 +84,7 @@ interface SpaceRow {
   visibility: string;
   access_mode: string | null;
   delegated_tools_hash: string | null;
+  delegate_accounts?: string | null;
   created_at: number | string;
   updated_at: number | string;
 }
@@ -100,6 +131,7 @@ function fromRow(r: SpaceRow): Space {
     // Anything unrecognised fails closed to the viewer's own access.
     accessMode: r.access_mode === "owner" ? "owner" : "viewer",
     delegatedToolsHash: r.delegated_tools_hash ?? null,
+    delegateAccounts: decodePins(r.delegate_accounts),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
@@ -107,6 +139,8 @@ function fromRow(r: SpaceRow): Space {
 
 const COLUMNS =
   "name, owner_id, title, description, tools, visibility, access_mode, delegated_tools_hash, created_at, updated_at";
+// What a read selects: COLUMNS plus the pin, which is never part of an insert.
+const SELECT_COLUMNS = `${COLUMNS}, delegate_accounts`;
 
 /** Delegation is on but the tool list changed since the owner confirmed it. */
 export function delegationSuspended(s: Space): boolean {
@@ -115,7 +149,7 @@ export function delegationSuspended(s: Space): boolean {
 
 export async function getSpace(name: string): Promise<Space | null> {
   if (!isValidSpaceName(name)) return null;
-  const row = await db.get<SpaceRow>(`SELECT ${COLUMNS} FROM spaces WHERE name = ?`, [name]);
+  const row = await db.get<SpaceRow>(`SELECT ${SELECT_COLUMNS} FROM spaces WHERE name = ?`, [name]);
   return row ? fromRow(row) : null;
 }
 
@@ -161,6 +195,7 @@ export async function upsertSpace(input: {
          visibility = excluded.visibility,
          access_mode = CASE WHEN ? = 1 THEN 'viewer' ELSE spaces.access_mode END,
          delegated_tools_hash = CASE WHEN ? = 1 THEN NULL ELSE spaces.delegated_tools_hash END,
+         delegate_accounts = CASE WHEN ? = 1 THEN NULL ELSE spaces.delegate_accounts END,
          updated_at = excluded.updated_at
        WHERE spaces.owner_id = excluded.owner_id
        RETURNING access_mode`,
@@ -175,6 +210,7 @@ export async function upsertSpace(input: {
         t, // created_at
         t, // updated_at
         // ON CONFLICT: the same flag for access_mode, then delegated_tools_hash
+        resetToViewer,
         resetToViewer,
         resetToViewer,
       ]
@@ -198,6 +234,9 @@ export interface SpaceMetaPatch {
   confirmDelegation?: boolean;
   // Required with confirmDelegation: toolsHash of the list the owner reviewed.
   expectedToolsHash?: string;
+  // With confirmDelegation: the owner accounts the Space is pinned to, written in
+  // the same compare-and-set as the tool-list pin. Undefined keeps the stored pin.
+  delegateAccounts?: DelegatePins | null;
 }
 
 export type SpaceMetaResult = { space: Space; modeReset: boolean } | "tools_changed" | "conflict" | null;
@@ -206,7 +245,7 @@ export type SpaceMetaResult = { space: Space; modeReset: boolean } | "tools_chan
 export type SpaceMetaSnapshot = Pick<
   SpaceRow,
   "title" | "description" | "tools" | "visibility" | "access_mode" | "delegated_tools_hash"
->;
+> & { delegate_accounts?: string | null };
 
 /**
  * Apply a partial metadata change as `ownerId`. Unset fields keep their value.
@@ -228,7 +267,7 @@ export type SpaceMetaSnapshot = Pick<
  */
 export async function updateSpaceMeta(name: string, ownerId: string, patch: SpaceMetaPatch): Promise<SpaceMetaResult> {
   if (!isValidSpaceName(name)) return null;
-  const row = await db.get<SpaceRow>(`SELECT ${COLUMNS} FROM spaces WHERE name = ?`, [name]);
+  const row = await db.get<SpaceRow>(`SELECT ${SELECT_COLUMNS} FROM spaces WHERE name = ?`, [name]);
   if (!row) return null;
   const cur = fromRow(row);
   if (cur.ownerId !== ownerId) return null;
@@ -250,12 +289,15 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
   if (next.visibility === "private") {
     next.accessMode = "viewer";
     next.delegatedToolsHash = null;
+    next.delegateAccounts = null;
   } else if (patch.accessMode === "owner" && patch.confirmDelegation) {
     next.accessMode = "owner";
     next.delegatedToolsHash = toolsHash(next.tools);
+    if (patch.delegateAccounts !== undefined) next.delegateAccounts = patch.delegateAccounts;
   } else if (patch.accessMode === "viewer") {
     next.accessMode = "viewer";
     next.delegatedToolsHash = null;
+    next.delegateAccounts = null;
   }
   if (!(await writeSpaceMetaIfUnchanged(next, row))) {
     // Still ours: someone changed it meanwhile. Gone or someone else's: null.
@@ -275,10 +317,10 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
 export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnapshot): Promise<boolean> {
   const { changes } = await db.run(
     `UPDATE spaces SET title = ?, description = ?, tools = ?, visibility = ?, access_mode = ?, delegated_tools_hash = ?,
-       updated_at = ?
+       delegate_accounts = ?, updated_at = ?
      WHERE name = ? AND owner_id = ?
        AND title = ? AND COALESCE(description, '') = ? AND tools = ? AND visibility = ?
-       AND access_mode = ? AND COALESCE(delegated_tools_hash, '') = ?`,
+       AND access_mode = ? AND COALESCE(delegated_tools_hash, '') = ? AND COALESCE(delegate_accounts, '') = ?`,
     [
       // SET
       next.title,
@@ -287,6 +329,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       next.visibility,
       next.accessMode,
       next.delegatedToolsHash,
+      encodePins(next.delegateAccounts),
       next.updatedAt,
       // WHERE: the row, then each field as read
       next.name,
@@ -297,6 +340,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       read.visibility,
       read.access_mode ?? "viewer",
       read.delegated_tools_hash ?? "",
+      read.delegate_accounts ?? "",
     ]
   );
   return changes === 1;
@@ -309,7 +353,7 @@ export async function touchSpace(name: string): Promise<void> {
 
 export async function listOwnedSpaces(ownerId: string): Promise<Space[]> {
   const rows = await db.all<SpaceRow>(
-    `SELECT ${COLUMNS} FROM spaces WHERE owner_id = ? ORDER BY updated_at DESC, name ASC`,
+    `SELECT ${SELECT_COLUMNS} FROM spaces WHERE owner_id = ? ORDER BY updated_at DESC, name ASC`,
     [ownerId]
   );
   return rows.map(fromRow);
@@ -326,7 +370,7 @@ export async function countDelegatedSpaces(ownerId: string): Promise<number> {
 
 export async function listAllSpaces(): Promise<Array<Space & { ownerEmail: string | null }>> {
   const rows = await db.all<SpaceRow & { owner_email: string | null }>(
-    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.visibility, s.access_mode, s.delegated_tools_hash,
+    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.visibility, s.access_mode, s.delegated_tools_hash, s.delegate_accounts,
             s.created_at, s.updated_at,
             u.email AS owner_email
        FROM spaces s LEFT JOIN users u ON u.id = s.owner_id

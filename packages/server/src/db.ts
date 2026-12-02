@@ -451,6 +451,8 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     "ALTER TABLE audit_log ADD COLUMN actor_email TEXT",
     "ALTER TABLE spaces ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'viewer'",
     "ALTER TABLE spaces ADD COLUMN delegated_tools_hash TEXT",
+    // JSON map integration -> { connectionId, remoteId }: the owner account a delegated Space is pinned to. Null until pinned.
+    "ALTER TABLE spaces ADD COLUMN delegate_accounts TEXT",
     "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
     "ALTER TABLE space_consents ADD COLUMN auto_tools TEXT",
     "ALTER TABLE space_consents ADD COLUMN space_updated_at INTEGER",
@@ -524,6 +526,7 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS actor_email TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS access_mode TEXT NOT NULL DEFAULT 'viewer';
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegated_tools_hash TEXT;
+    ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS auto_tools TEXT;
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS space_updated_at BIGINT;
