@@ -149,3 +149,34 @@ describe("curl proxy audit context", () => {
     expect(seenCtx).toEqual({ source_ip: "127.0.0.1", user_agent: "curl/8.5.0", auth_method: "curl_token", client_id: undefined });
   });
 });
+
+describe("curl proxy request bodies", () => {
+  async function post(contentType: string, payload: string) {
+    const app = Fastify();
+    // Other route groups register parsers on the app (OAuth's form parser); the
+    // proxy scope inherits them, as in the real boot.
+    app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_r, body, done) => done(null, {}));
+    await registerCurlProxy(app);
+    return app.inject({
+      method: "POST",
+      url: "/c/acme/things",
+      headers: { authorization: "Bearer curl-jwt", "content-type": contentType },
+      payload,
+    });
+  }
+
+  it.each([
+    ["application/json", '{"a":1,"b":[true]}'],
+    ["application/json; charset=utf-8", '{"name":"x"}'],
+    ["text/plain", '{"a":1}'],
+    ["application/x-www-form-urlencoded", "a=1&b=2"],
+    ["application/octet-stream", "raw-bytes"],
+  ])("forwards the exact body sent as %s", async (type, body) => {
+    http.mockResolvedValue(new Response("ok", { status: 200 }));
+    const res = await post(type, body);
+    expect(res.statusCode).toBe(200);
+    const init = http.mock.calls[0][1] as { body?: Buffer };
+    expect(init.body).toBeDefined();
+    expect(Buffer.from(init.body as Buffer).toString()).toBe(body);
+  });
+});
