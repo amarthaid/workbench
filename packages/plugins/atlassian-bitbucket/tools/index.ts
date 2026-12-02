@@ -431,7 +431,7 @@ export const declinePR = {
 export const getFile = {
   name: "bitbucket_get_file",
   description:
-    "Read a file's raw text content from a repository at a specific ref. `ref` is required and must be a real branch name or commit hash (e.g. \"main\" or a 40-char SHA — \"HEAD\" is NOT valid on this API). Useful for seeing surrounding code that a PR diff doesn't show. Returns the file contents as plain text. To browse a directory instead, use bitbucket_list_dir.",
+    "Read a file's raw text content from a repository at a specific ref. `ref` is required and must be a real branch name or commit hash (e.g. \"main\" or a 40-char SHA; \"HEAD\" is NOT valid on this API). Useful for seeing surrounding code that a PR diff doesn't show. Returns the file contents as plain text. To browse a directory instead, use bitbucket_list_dir.",
   integration: "atlassian-bitbucket",
   effect: "read",
   inputSchema: z.object({
