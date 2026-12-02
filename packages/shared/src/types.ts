@@ -33,6 +33,14 @@ export interface Integration {
    * account just has no identity.
    */
   identify?: (ctx: IdentifyContext, info: IdentifyInfo) => Promise<IntegrationIdentity | null>;
+  /**
+   * false: a person can only ever use one account of this integration at a time.
+   * The `account` argument is ignored and the default connection is always
+   * used, however many rows exist. For plugins that write their own
+   * credentials from a tool handler (clevertap) and so must never run against
+   * a multi-account row. Omitted means true.
+   */
+  multiAccount?: boolean;
   // Optional presentation metadata (portal + agent UX). All backward-compatible.
   displayName?: string;
   description?: string;
@@ -252,6 +260,8 @@ export interface AuditEvent {
    */
   actor_user_id?: string;
   actor_email?: string | null;
+  /** Which account (alias) of the integration the call ran as, when one was resolved. */
+  account?: string;
   /** AUDIT_PAYLOAD: sanitised JSON text of the arguments the agent sent, capped. */
   args?: string;
   args_truncated?: boolean;
