@@ -386,7 +386,9 @@ function SpaceRunner({
         title={space.title}
         src={src}
         sandbox="allow-scripts allow-forms"
-        allow=""
+        // A nested embed an admin has allowed (such as a video player) needs fullscreen
+        // and playback. Nothing else is delegated: no camera, microphone or location.
+        allow="fullscreen; autoplay; encrypted-media; picture-in-picture"
         referrerPolicy="no-referrer"
       />
 
