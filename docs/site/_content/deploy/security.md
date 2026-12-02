@@ -142,6 +142,12 @@ operation. A plugin's `ctx.http` carries the user's live credentials for its own
 integration, and on the OAuth branch it chooses the destination. Mount
 `PLUGINS_DIR` read-only and review what goes in it.
 
+## Spaces and outside hosts
+
+Space pages run in a sandboxed frame under a fixed Content-Security-Policy: `connect-src 'none'`, no framing of other sites, and assets only from the server and portal origins. An admin can widen that, instance-wide, with an allowlist of https origins on the Admin Config page. Each host is trusted for embeds (`frame-src`), for images, media and fonts, or for styles and scripts. The last one is a code grant: the host can run script in every Space, so allow only vetted CDNs, pinned to a path prefix where you can.
+
+What an allowed host can and cannot do: it can serve content to every viewer and see their IP address. It cannot receive data a Space chooses to send, because `connect-src` is never configurable and a fetch host would sidestep the bridge's per-call rules. Entries are validated on write and again on load, so a stored value cannot inject a header. Changes are audited, and removing a host takes effect on the next load. See [Spaces](../integrations/spaces.md) for the full list of rules.
+
 ## Logging
 
 Fastify's logger redacts `Authorization`, `x-workbench-api-key`, `?token=`, and

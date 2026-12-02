@@ -167,7 +167,25 @@ Referrer-Policy: no-referrer
 Cache-Control: private, no-store
 ```
 
-`<origins>` is the origin of `SERVER_PUBLIC_URL` plus the origin of `PORTAL_URL` when it differs (the portal frames the page, and in dev or a split deployment the files and SDK are fetched through it). No remote host is allowed anywhere and `connect-src` is `'none'`, so a Space cannot `fetch` anything: its data comes through the SDK only, and every asset must be bundled or inlined.
+`<origins>` is the origin of `SERVER_PUBLIC_URL` plus the origin of `PORTAL_URL` when it differs (the portal frames the page, and in dev or a split deployment the files and SDK are fetched through it). Out of the box no remote host is allowed anywhere, and `connect-src` is `'none'` always, so a Space cannot `fetch` anything: its data comes through the SDK only. An admin can open specific hosts for every Space, as described next.
+
+### Trusted origins
+
+An admin can allow hosts instance-wide on the Admin Config page (or with `PUT /api/admin/space-origins`). The list applies to every Space and there is no per-Space choice: a Space author does not have to judge whether a host is safe, and a viewer is not exposed to a risk the author chose. Each entry is an https origin, or an origin plus a path prefix such as `https://cdn.example.com/chart.js@4.4.1/`, and the uses it is trusted for:
+
+| Use | Opens | Typical host |
+|-----|-------|--------------|
+| Embeds | `frame-src` | `https://www.youtube-nocookie.com` |
+| Images, media and fonts | `img-src`, `media-src`, `font-src` | `https://cdn.example.com` |
+| Styles and scripts | `style-src`, `script-src` | a vetted CDN path such as `https://cdn.example.com/lib@1.2.3/` |
+
+The allowed hosts are appended to the directives above; with an empty list the header is byte for byte what is shown. `frame-src` is `'none'` until a host is allowed for embeds. Nothing else changes: `connect-src`, `form-action`, `base-uri`, `default-src`, `frame-ancestors` and the `sandbox` directive can never be configured, and the existing `'unsafe-inline'` and `'unsafe-eval'` rules are unchanged.
+
+- **Styles and scripts is a code grant.** A host allowed for it can run script and restyle every Space that can reach the bridge, so list only a vetted CDN, pinned to a path prefix when the host serves other people's files too. A path that ends in `/` is a prefix; a path without it matches that one file. A bare `/` path is not kept, because CSP would then match only the host's root document.
+- **Entries are strict.** https only, no credentials, query, fragment or wildcard, no IP address, `localhost` or single-label host, at most 200 characters per entry and 100 entries, at least one use, no duplicates. Internationalised hosts are entered as punycode. Anything that could end a CSP source (a space, `;`, `,`, a quote, a control character) is refused.
+- **Removal takes effect on the next load.** Space files are `private, no-store`, and other workers pick the change up within `INSTANCE_SETTINGS_POLL_SECONDS`. A Space that is already open keeps what it loaded until it is reopened.
+- **Audited.** Each add, removal and change of uses is one audit row (`SPACE_ORIGIN_ADD`, `SPACE_ORIGIN_REMOVE`, `SPACE_ORIGIN_UPDATE`) with the origin and its uses.
+- **Viewers.** A Space can load content from the hosts the admin allowed, and those hosts can see the viewer's IP address. Adding or removing a host does not ask anyone to approve again, because it is not a property of the Space.
 
 > [!WARNING] Exfiltration-resistant, not exfiltration-proof
 > A sandboxed frame can still navigate itself to an outside URL and put data in it. The shell stops a Space that navigates (and a navigated document never gets the bridge port), but whatever was in the URL has left. DNS prefetch is not governed by CSP either. Mitigations: authors are signed-in members, consent lists every tool, every call is audited, and admins can delete any Space.
