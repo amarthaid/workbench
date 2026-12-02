@@ -94,7 +94,7 @@ interface ErrorBody {
   tool?: string;
   retryAfterMs?: number;
   // The account a call will run as, when the person (or the owner) has several.
-  runsAs?: Array<{ integration: string; integrationName: string; label: string }>;
+  runsAs?: Array<{ integration: string; integrationName: string; label: string | null }>;
   // DELEGATION_OFF: why ("turned_off" | "tools_changed"); OWNER_NOT_CONNECTED
   // on a call: "owner_not_connected", the same reason the detail shows.
   reason?: string;

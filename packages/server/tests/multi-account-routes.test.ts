@@ -138,6 +138,9 @@ describe("flag on", () => {
     expect((await put("x".repeat(61))).statusCode).toBe(400);
     expect((await put(5)).statusCode).toBe(400);
     expect((await put("  ")).json().label).toBeNull();
+    expect((await put("Mine")).statusCode).toBe(200);
+    const list = await app.inject({ method: "GET", url: base, headers: auth });
+    expect(list.json().accounts.find((a: { id: number }) => a.id === work.id)).toMatchObject({ label: "Mine", labelCustom: true });
   });
 
   it("deletes one account and promotes the last", async () => {
@@ -186,6 +189,7 @@ describe("two concurrent connects of one integration", () => {
     const b = await app.inject({ method: "GET", url: `/api/auth/plugin/fakeoauth/callback?code=c&state=${stateOf(startB)}`, headers: { cookie: both } });
     expect(a.headers.location).toContain("status=ok");
     expect(b.headers.location).toContain("status=ok");
+    expect(a.headers.location).toMatch(/account=[^&]+&existing=0/);
     expect((await getPending(linkA.connectionId))?.status).toBe("CONNECTED");
     expect((await getPending(linkB.connectionId))?.status).toBe("CONNECTED");
     expect((await getPending(linkA.connectionId))?.account).toBeTruthy();
@@ -222,5 +226,15 @@ describe("flag off", () => {
     await storeToken(USER, "fakeoauth", { accessToken: "a", scopes: "" });
     const c = (await app.inject({ method: "GET", url: "/api/connections", headers: auth })).json().connections[0];
     expect(c).toEqual({ name: "fakeoauth", connected: true, accounts: 1 });
+  });
+});
+
+describe("GET /api/auth/me", () => {
+  it("reports whether multiple accounts are on", async () => {
+    await adapter.run("INSERT INTO users (id, email) VALUES (?, ?) ON CONFLICT DO NOTHING", [USER, "dev@example.com"]);
+    flag.MULTI_ACCOUNT_ENABLED = true;
+    expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().multiAccountEnabled).toBe(true);
+    flag.MULTI_ACCOUNT_ENABLED = false;
+    expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().multiAccountEnabled).toBe(false);
   });
 });

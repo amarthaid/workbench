@@ -32,7 +32,7 @@ import { signSession } from "../../src/auth/session";
 import { registerSpaceApiRoutes } from "../../src/spaces/api";
 import { getSpace, setShares, toolsHash, updateSpaceMeta, upsertSpace } from "../../src/spaces/store";
 import { setPermission } from "../../src/permissions/store";
-import { storeToken, listAccounts, setDefaultAccount, deleteToken } from "../../src/auth/tokens";
+import { storeToken, listAccounts, setDefaultAccount, deleteToken, renameAccountLabel } from "../../src/auth/tokens";
 import { registry } from "../../src/plugins/registry";
 import { _resetRateLimitForTest } from "../../src/spaces/rate-limit";
 import { backfillDelegationPins, pauseSpacesPinnedTo, wireAccountPauses } from "../../src/spaces/pins";
@@ -329,17 +329,28 @@ describe("runsAs", () => {
     expect((await detail("u2")).runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Only" }]);
   });
 
-  it("delegated: the owner's pinned label, never the remote id or login; absent for a single-account owner", async () => {
-    await add("u1", "only", "Only", { remoteId: "secret-remote-id" });
+  it("delegated: a label the owner never typed is withheld from viewers (null), a typed one is shown", async () => {
+    await add("u1", "only", "owner@example.com", { remoteId: "secret-remote-id" });
     await enable();
     expect(await detail("u2")).not.toHaveProperty("runsAs");
-    await add("u1", "home", "Home", { remoteId: "owner@example.com" });
+    await add("u1", "home", "Home", { remoteId: "owner2@example.com" });
     const seen = await detail("u2");
-    expect(seen.runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Only" }]);
-    expect(JSON.stringify(seen)).not.toMatch(/secret-remote-id|owner@example\.com|tok-u1/);
-    // The owner also sees what is pinned, and still a runsAs for their own calls.
-    const mine = await detail("u1");
-    expect(mine.delegatedAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Only" }]);
+    // Provider-derived label: a viewer never sees it.
+    expect(seen.runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: null }]);
+    expect(JSON.stringify(seen)).not.toMatch(/owner@example\.com|owner2@example\.com|secret-remote-id|tok-u1/);
+    // The owner sees what is pinned, with the real label.
+    expect((await detail("u1")).delegatedAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: null }]);
+    // Once the owner names it in the portal the name is shared.
+    const only = (await listAccounts("u1", "acmew")).find((a) => a.account === "only")!;
+    await renameAccountLabel("u1", "acmew", only.id, "Team workspace");
+    expect((await detail("u2")).runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Team workspace" }]);
+    expect((await detail("u1")).delegatedAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Team workspace" }]);
+  });
+
+  it("viewer mode: a person's own accounts show whatever their label is", async () => {
+    await add("u2", "work", "me@example.com");
+    await add("u2", "home", "Home");
+    expect((await detail("u2")).runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "me@example.com" }]);
   });
 
   it("the Ask first prompt carries it for its integration", async () => {

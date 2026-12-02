@@ -32,6 +32,8 @@ export interface AccountInfo {
   id: number;
   account: string;
   label: string | null;
+  /** The person named it (portal). False: the label is what the provider reported, so it may be an email or login. */
+  labelCustom: boolean;
   remoteId: string | null;
   isDefault: boolean;
   /** True when the row holds credentials (a token or cookies). */
@@ -358,6 +360,7 @@ interface AccountRow {
   id: number;
   account: string;
   label: string | null;
+  label_custom: number | boolean;
   remote_id: string | null;
   is_default: number | boolean;
   access_token: unknown;
@@ -371,7 +374,7 @@ interface AccountRow {
 /** Every account of an integration, default first. No secrets leave this function. */
 export async function listAccounts(userId: string, integration: string): Promise<AccountInfo[]> {
   const rows = await db.all<AccountRow>(
-    `SELECT id, account, label, remote_id, is_default, access_token, cookies, expires_at, scopes, created_at, updated_at
+    `SELECT id, account, label, label_custom, remote_id, is_default, access_token, cookies, expires_at, scopes, created_at, updated_at
        FROM connections WHERE user_id = ? AND integration = ?
       ORDER BY is_default DESC, id ASC`,
     [userId, integration]
@@ -380,6 +383,7 @@ export async function listAccounts(userId: string, integration: string): Promise
     id: r.id,
     account: r.account,
     label: r.label,
+    labelCustom: r.label_custom === true || r.label_custom === 1,
     remoteId: r.remote_id,
     isDefault: r.is_default === true || r.is_default === 1,
     connected: r.access_token != null || r.cookies != null,
@@ -423,9 +427,11 @@ export async function renameAccountLabel(
   connectionId: number,
   label: string | null
 ): Promise<boolean> {
+  // Naming an account in the portal makes the label the person's own (and so
+  // fit to show others); clearing it hands it back to the provider's.
   const { changes } = await db.run(
-    "UPDATE connections SET label = ? WHERE id = ? AND user_id = ? AND integration = ?",
-    [label, connectionId, userId, integration]
+    "UPDATE connections SET label = ?, label_custom = ? WHERE id = ? AND user_id = ? AND integration = ?",
+    [label, label !== null, connectionId, userId, integration]
   );
   return changes > 0;
 }

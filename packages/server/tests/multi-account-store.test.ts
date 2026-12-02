@@ -175,6 +175,19 @@ for (const backend of backends) {
         expect(await setDefaultAccount("u2", "slack", home.id)).toBe(false);
       });
 
+      it("label_custom: false for a provider label, true once a person names it, false again when cleared", async () => {
+        await storeToken("u1", "slack", tok("a"), { account: "work", label: "Provider Name" });
+        const [a] = await listAccounts("u1", "slack");
+        expect(a.labelCustom).toBe(false);
+        await renameAccountLabel("u1", "slack", a.id, "Team");
+        expect((await listAccounts("u1", "slack"))[0]).toMatchObject({ label: "Team", labelCustom: true });
+        // A reconnect that re-reports the provider label never makes it custom or overwrites it.
+        await storeToken("u1", "slack", tok("b"), { connectionId: a.id });
+        expect((await listAccounts("u1", "slack"))[0]).toMatchObject({ label: "Team", labelCustom: true });
+        await renameAccountLabel("u1", "slack", a.id, null);
+        expect((await listAccounts("u1", "slack"))[0]).toMatchObject({ label: null, labelCustom: false });
+      });
+
       it("renames a label", async () => {
         await storeToken("u1", "slack", tok("a"), { account: "work" });
         const [a] = await listAccounts("u1", "slack");

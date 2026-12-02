@@ -107,7 +107,8 @@ export async function viewerAccountFor(userId: string, integration: string): Pro
 export interface RunsAs {
   integration: string;
   integrationName: string;
-  label: string;
+  /** null: a delegated Space whose owner never named the account; the portal says "the owner's <Integration> account". */
+  label: string | null;
 }
 
 /**
@@ -128,7 +129,10 @@ export async function runsAsFor(space: Space, viewerId: string, only?: string): 
       if (!pin) continue;
       const rows = await listAccounts(space.ownerId, integration);
       const row = rows.find((r) => r.id === pin.connectionId);
-      if (rows.length >= 2 && row?.label) out.push({ integration, integrationName: name, label: row.label });
+      if (rows.length < 2 || !row) continue;
+      // Shown to viewers: only a label the owner typed. A provider-derived one
+      // can be an email or a login, which is the owner's identity, not theirs to share.
+      out.push({ integration, integrationName: name, label: row.labelCustom && row.label ? row.label : null });
     } else {
       const v = await viewerAccountFor(viewerId, integration);
       if (v.kind === "default") out.push({ integration, integrationName: name, label: v.label ?? v.account });

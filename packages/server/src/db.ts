@@ -462,6 +462,8 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     "ALTER TABLE connections ADD COLUMN label TEXT",
     "ALTER TABLE connections ADD COLUMN remote_id TEXT",
     "ALTER TABLE connections ADD COLUMN is_default INTEGER NOT NULL DEFAULT 1",
+    // True once a person named the account in the portal; false while the label is whatever the provider reported.
+    "ALTER TABLE connections ADD COLUMN label_custom INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE audit_log ADD COLUMN account TEXT",
     // What a connect flow is for ('add' or 'reconnect:<id>') and which pending
     // connect-link record it completes. Null on every legacy flow.
@@ -538,6 +540,7 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS label TEXT;
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS remote_id TEXT;
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS label_custom BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS account TEXT;
     ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS intent TEXT;
     ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS connect_id TEXT;
@@ -561,6 +564,7 @@ const CONNECTIONS_COLUMNS = [
   "label",
   "remote_id",
   "is_default",
+  "label_custom",
 ] as const;
 
 /**
@@ -606,10 +610,11 @@ async function swapSqliteConnectionsKey(target: DbAdapter): Promise<void> {
       label TEXT,
       remote_id TEXT,
       is_default INTEGER NOT NULL DEFAULT 1,
+      label_custom INTEGER NOT NULL DEFAULT 0,
       UNIQUE(user_id, integration, account)
     )`);
     const cols = CONNECTIONS_COLUMNS.join(", ");
-    const sel = CONNECTIONS_COLUMNS.map((c) => (have.includes(c) ? c : "NULL")).join(", ");
+    const sel = CONNECTIONS_COLUMNS.map((c) => (have.includes(c) ? c : c === "label_custom" ? "0" : "NULL")).join(", ");
     await tx.run(`INSERT INTO connections_new (${cols}) SELECT ${sel} FROM connections`);
     await tx.run("DROP TABLE connections");
     await tx.run("ALTER TABLE connections_new RENAME TO connections");

@@ -386,6 +386,8 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       email: profile.email,
       isAdmin: isAdminEmail(profile.email),
       canCreateCustomApps: await can(profile.id, "custom_apps.create"),
+      // Additive: lets the portal show account management only when it is on.
+      multiAccountEnabled: config.MULTI_ACCOUNT_ENABLED,
     };
   });
 
@@ -698,10 +700,18 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     // code, never a message. The provider's `error` and any exception text are
     // attacker-influenced and this URL is shown to a human — they go to the log
     // instead, where an operator can still read them.
-    const result = (status: "ok" | "denied" | "expired" | "failed") => {
+    const result = (
+      status: "ok" | "denied" | "expired" | "failed" | "mismatch",
+      done?: { account: string; existing: boolean }
+    ) => {
       const url = new URL(config.PORTAL_URL);
       url.pathname = `${url.pathname.replace(/\/$/, "")}/connected/${encodeURIComponent(integration)}`;
       url.searchParams.set("status", status);
+      // Which account the flow ended on, so the portal can ask the person to name it.
+      if (done && config.MULTI_ACCOUNT_ENABLED) {
+        url.searchParams.set("account", done.account);
+        url.searchParams.set("existing", done.existing ? "1" : "0");
+      }
       return reply.redirect(url.toString());
     };
 
@@ -724,11 +734,12 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
           request.log.warn({ integration, err: e instanceof Error ? e.message : String(e) }, "pausing delegated Spaces failed")
         );
       }
-      return result("ok");
+      return result("ok", { account: done.account, existing: done.existing });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (err instanceof AccountMismatchError) {
         request.log.warn({ integration, connectionId: err.connectionId }, "plugin oauth callback: reconnect came back as a different account");
+        return result("mismatch");
       }
       request.log.warn({ integration, err: message }, "plugin oauth callback failed");
       // handlePluginCallback throws this exact string when the pending_auth row
@@ -1071,6 +1082,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     id: a.id,
     account: a.account,
     label: a.label,
+    labelCustom: a.labelCustom,
     remoteId: a.remoteId,
     isDefault: a.isDefault,
     connected: a.connected,
