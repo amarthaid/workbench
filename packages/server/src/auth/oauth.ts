@@ -16,12 +16,23 @@ export async function createAuthState(
   integration: string,
   codeVerifier?: string,
   config?: string,
-  nonce?: string
+  nonce?: string,
+  flow?: { intent?: string; connectId?: string }
 ): Promise<string> {
   const state = crypto.randomBytes(32).toString("hex");
   await db.run(
-    "INSERT INTO pending_auth (state, user_id, integration, expires_at, code_verifier, config, nonce) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    [state, userId, integration, Math.floor(Date.now() / 1000) + 600, codeVerifier ?? null, config ?? null, nonce ?? null]
+    "INSERT INTO pending_auth (state, user_id, integration, expires_at, code_verifier, config, nonce, intent, connect_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    [
+      state,
+      userId,
+      integration,
+      Math.floor(Date.now() / 1000) + 600,
+      codeVerifier ?? null,
+      config ?? null,
+      nonce ?? null,
+      flow?.intent ?? null,
+      flow?.connectId ?? null,
+    ]
   );
   await db.run("DELETE FROM pending_auth WHERE expires_at < ?", [Math.floor(Date.now() / 1000)]);
   return state;
@@ -32,18 +43,28 @@ const VAULT_OTL_SENTINEL = "__vault_otl__";
 
 export async function verifyAuthState(
   state: string
-): Promise<{ userId: string; integration: string; codeVerifier?: string; config?: string; nonce?: string } | null> {
+): Promise<{
+  userId: string;
+  integration: string;
+  codeVerifier?: string;
+  config?: string;
+  nonce?: string;
+  intent?: string;
+  connectId?: string;
+} | null> {
   const row = await db.get<{
     user_id: string;
     integration: string;
     code_verifier: string | null;
     config: string | null;
     nonce: string | null;
+    intent: string | null;
+    connect_id: string | null;
   }>(
     // pending_auth is the shared short-TTL handshake table. A vault one-time
     // link row (`__vault_otl__`) carries encrypted secret material, and its
     // token has the same 32-hex shape as an OAuth state: never spend one here.
-    "SELECT user_id, integration, code_verifier, config, nonce FROM pending_auth WHERE state = ? AND integration != ? AND expires_at > ?",
+    "SELECT user_id, integration, code_verifier, config, nonce, intent, connect_id FROM pending_auth WHERE state = ? AND integration != ? AND expires_at > ?",
     [state, VAULT_OTL_SENTINEL, Math.floor(Date.now() / 1000)]
   );
 
@@ -56,6 +77,8 @@ export async function verifyAuthState(
     codeVerifier: row.code_verifier ?? undefined,
     config: row.config ?? undefined,
     nonce: row.nonce ?? undefined,
+    intent: row.intent ?? undefined,
+    connectId: row.connect_id ?? undefined,
   };
 }
 
@@ -82,6 +105,7 @@ export interface TokenResponse {
   // Slack-specific: ok/error envelope, user token nested under authed_user
   ok?: boolean;
   error?: string;
+  team?: { id?: string; name?: string };
   authed_user?: {
     id?: string;
     access_token?: string;

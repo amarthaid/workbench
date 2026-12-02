@@ -1,7 +1,38 @@
+/**
+ * Who the remote account is, as the provider reports it. `remoteId` is the
+ * stable identity used to recognise the same account again (it must not change
+ * when the person renames or re-authorises); `label` is display text only.
+ */
+export interface IntegrationIdentity {
+  remoteId: string;
+  label: string;
+}
+
+/** The slice of the tool context an `identify` hook gets: the fresh token and nothing else. */
+export interface IdentifyContext {
+  userId: string;
+  getToken(): Promise<string>;
+  /** fetch with the fresh token as a Bearer header. */
+  http(url: string, init?: RequestInit): Promise<Response>;
+  getConfig(): Record<string, unknown>;
+}
+
+/** Extra facts from the token exchange (the provider's raw token response). */
+export interface IdentifyInfo {
+  tokenResponse: Record<string, unknown>;
+}
+
 export interface Integration {
   name: string;
   version: string;
   auth: OAuthConfig | ApiKeyConfig | CookieConfig | NoneConfig;
+  /**
+   * Optional. Runs right after a successful OAuth token exchange, before the
+   * credential is stored, and says which remote account just connected. Return
+   * null (or throw) when it cannot tell: the connect still succeeds, the
+   * account just has no identity.
+   */
+  identify?: (ctx: IdentifyContext, info: IdentifyInfo) => Promise<IntegrationIdentity | null>;
   // Optional presentation metadata (portal + agent UX). All backward-compatible.
   displayName?: string;
   description?: string;

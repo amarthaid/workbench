@@ -461,6 +461,10 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     "ALTER TABLE connections ADD COLUMN remote_id TEXT",
     "ALTER TABLE connections ADD COLUMN is_default INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE audit_log ADD COLUMN account TEXT",
+    // What a connect flow is for ('add' or 'reconnect:<id>') and which pending
+    // connect-link record it completes. Null on every legacy flow.
+    "ALTER TABLE pending_auth ADD COLUMN intent TEXT",
+    "ALTER TABLE pending_auth ADD COLUMN connect_id TEXT",
   ]) {
     try {
       await db.exec(stmt);
@@ -532,6 +536,8 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS remote_id TEXT;
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS account TEXT;
+    ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS intent TEXT;
+    ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS connect_id TEXT;
   `);
 }
 

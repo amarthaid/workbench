@@ -30,5 +30,28 @@ export default {
       "search:read",
     ],
   },
+  // Who just connected: workspace + user. The token response already names
+  // both; auth.test only adds display names, so its failure is not fatal.
+  async identify(ctx: any, info: any) {
+    const t = info?.tokenResponse ?? {};
+    let teamId = t.team?.id as string | undefined;
+    let teamName = t.team?.name as string | undefined;
+    let userId = t.authed_user?.id as string | undefined;
+    let userName: string | undefined;
+    try {
+      const res = await ctx.http("https://slack.com/api/auth.test", { method: "POST" });
+      const j: any = await res.json();
+      if (j?.ok) {
+        teamId ??= j.team_id;
+        teamName ??= j.team;
+        userId ??= j.user_id;
+        userName = j.user;
+      }
+    } catch {
+      /* names are optional */
+    }
+    if (!teamId || !userId) return null;
+    return { remoteId: `${teamId}:${userId}`, label: `${teamName ?? teamId} / ${userName ?? userId}` };
+  },
   proxy: { baseUrl: "https://slack.com/api" },
 };
