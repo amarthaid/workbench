@@ -112,7 +112,16 @@ export async function registerCurlProxy(app: FastifyInstance): Promise<void> {
   await app.register(async (scope) => {
     // Parse every content-type as a raw buffer so the proxy can forward the
     // exact bytes without re-serialising. Scoped to this plugin only.
-    scope.addContentTypeParser(/.*/, { parseAs: "buffer" }, (_req, body, done) => {
+    //
+    // Fastify's exact-match parsers beat any regex one, and this scope inherits
+    // every parser registered on the app: the built-in application/json (which
+    // turns the body into an object, leaving no bytes to forward, so the request
+    // went upstream with an empty body) and OAuth's form parser. Only text/plain
+    // happened to survive. Remove them all before the catch-all can win — same
+    // trap as the workspace and REST routes
+    // (docs/findings/2026-09-15-workspace-inherited-form-parser.md).
+    scope.removeAllContentTypeParsers();
+    scope.addContentTypeParser("*", { parseAs: "buffer" }, (_req, body, done) => {
       done(null, body);
     });
 

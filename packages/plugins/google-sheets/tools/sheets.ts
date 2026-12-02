@@ -96,6 +96,51 @@ export const createSpreadsheet = {
   },
 };
 
+export const addSheet = {
+  name: "google_sheets_add_sheet",
+  description:
+    "Add a new tab (sheet) to an EXISTING spreadsheet. To start a new spreadsheet file use google_sheets_create instead. `title` must not match an existing tab. Optionally set `index` (0 = first tab; default is the end) and the grid size (`rowCount` / `columnCount`, default 1000 x 26). Returns { sheetId, title, index, rowCount, columnCount }; use the title in ranges such as \"Tab name!A1:C10\" for google_sheets_read / write / append.",
+  integration: "google-sheets",
+  effect: "write",
+  inputSchema: z.object({
+    spreadsheetId: z.string(),
+    title: z.string().min(1).max(100),
+    index: z.number().int().min(0).optional(),
+    rowCount: z.number().int().min(1).max(1_000_000).optional(),
+    columnCount: z.number().int().min(1).max(18_278).optional(),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const properties: Record<string, unknown> = { title: args.title };
+    if (args.index !== undefined) properties.index = args.index;
+    const grid: Record<string, number> = {};
+    if (args.rowCount !== undefined) grid.rowCount = args.rowCount;
+    if (args.columnCount !== undefined) grid.columnCount = args.columnCount;
+    if (Object.keys(grid).length) properties.gridProperties = grid;
+
+    const res = await ctx.http(
+      `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(args.spreadsheetId)}:batchUpdate`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requests: [{ addSheet: { properties } }] }),
+      }
+    );
+    const data = await res.json();
+    const added = data?.replies?.[0]?.addSheet?.properties;
+    if (!added) {
+      // Sheets answers errors as { error: { message } } (a duplicate title is a 400).
+      throw new Error(`Could not add the sheet: ${data?.error?.message ?? "no sheet in the response"}`);
+    }
+    return {
+      sheetId: added.sheetId,
+      title: added.title,
+      index: added.index,
+      rowCount: added.gridProperties?.rowCount,
+      columnCount: added.gridProperties?.columnCount,
+    };
+  },
+};
+
 export const searchSheets = {
   name: "google_sheets_search",
   description:

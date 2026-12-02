@@ -93,6 +93,7 @@ Read with `google_docs_get_plaintext` unless you need the structure — the full
 | `google_sheets_write` | Overwrite an exact range (PUT semantics) |
 | `google_sheets_append` | Append rows to the end of a table or log |
 | `google_sheets_create` | Create an empty spreadsheet, optionally with named tabs |
+| `google_sheets_add_sheet` | Add a tab to an existing spreadsheet |
 
 > [!WARNING] `google_sheets_write` replaces, it does not add
 > Writing to `Sheet1!A1:C10` overwrites whatever is in those cells. To add rows to a log or table without touching existing data, use `google_sheets_append` with a column range such as `Sheet1!A:C`. Sheets finds the table and inserts after it.
