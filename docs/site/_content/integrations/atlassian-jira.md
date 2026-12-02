@@ -11,7 +11,7 @@ The Jira integration gives an agent the issue lifecycle. It can discover project
 |---|---|
 | Plugin id | `atlassian-jira` |
 | Auth | OAuth 2.0 (3LO) |
-| Tools | 13 |
+| Tools | 18 |
 | Authorization URL | `https://auth.atlassian.com/authorize` |
 | Token URL | `https://auth.atlassian.com/oauth/token` |
 | Proxy base | `https://api.atlassian.com/ex/jira/cloud-id` |
@@ -113,6 +113,11 @@ Open the returned `url` to consent. The pending connection expires after `CONNEC
 | `jira_get_boards` | List agile boards, optionally filtered by project key |
 | `jira_project_types` | List the site's project types with icons stripped |
 | `jira_get_create_meta` | List the fields (required and optional) for creating an issue in a project; filter by issue type |
+| `jira_get_changelog` | Change history of an issue: author, time and per-field `from` / `to` strings; pages with `startAt` |
+| `jira_list_link_types` | The issue link type names this site allows, with inward and outward wording |
+| `jira_link_issues` | Link two issues by link type name (write); optional plain-text comment |
+| `jira_get_attachment_content` | Download an attachment by id as base64 with mimetype and size; files over 5 MB are refused |
+| `jira_get_dev_status` | Pull requests, branches or commits a dev tool (`bitbucket`, `github`, `stash`) linked to an issue; takes the issue key |
 
 ## Custom fields
 
@@ -162,6 +167,10 @@ jira_update_issue({
 ```
 
 ## Notes and gotchas
+
+`jira_get_dev_status` calls `/rest/dev-status/latest/issue/detail`, an endpoint Atlassian does not document as part of the public REST API. It goes through the same cloud-id base as the other tools, but it can return an error or an empty list if the development tool is not linked to the site or the app lacks access. The tool resolves the issue key to the numeric id first.
+
+`jira_get_attachment_content` returns bytes in the result, so it refuses anything over 5 MB. To find an attachment id, call `jira_get_issue` with `fields: ["attachment"]`.
 
 Transition ids are not stable identifiers. They vary per workflow *and* per the issue's current status, so `jira_get_transitions` must be called against the same issue immediately before `jira_transition_issue`.
 
