@@ -339,7 +339,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const tools = await buildToolList(space, viewer.userId, connectedAs, rows, delegation.mode === "owner");
         const consent = await checkConsent(space, viewer.userId, rows);
         const runsAs = await runsAsFor(space, viewer.userId);
-        const delegatedAs = mine && space.accessMode === "owner" ? await runsAsFor(space, "") : [];
+        const delegatedAs = mine && space.accessMode === "owner" ? await runsAsFor(space, "", undefined, true) : [];
 
         return {
           name: space.name,

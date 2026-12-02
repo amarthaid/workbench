@@ -338,8 +338,8 @@ describe("runsAs", () => {
     // Provider-derived label: a viewer never sees it.
     expect(seen.runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: null }]);
     expect(JSON.stringify(seen)).not.toMatch(/owner@example\.com|owner2@example\.com|secret-remote-id|tok-u1/);
-    // The owner sees what is pinned, with the real label.
-    expect((await detail("u1")).delegatedAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: null }]);
+    // The owner sees what is pinned, with the label as stored.
+    expect((await detail("u1")).delegatedAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "owner@example.com" }]);
     // Once the owner names it in the portal the name is shared.
     const only = (await listAccounts("u1", "acmew")).find((a) => a.account === "only")!;
     await renameAccountLabel("u1", "acmew", only.id, "Team workspace");

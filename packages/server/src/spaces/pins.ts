@@ -115,9 +115,11 @@ export interface RunsAs {
  * "Runs as <label>" for the consent screen and the Ask-first prompt. Only for
  * integrations where the person (viewer mode) or the owner (delegated) has two
  * or more accounts: a single account looks like it always did. The label is the
- * account's display text, never the remote id or login behind it.
+ * account's display text, never the remote id or login behind it. `ownerView`:
+ * the owner looking at their own pins sees the label as stored; everyone else
+ * only a label the owner typed.
  */
-export async function runsAsFor(space: Space, viewerId: string, only?: string): Promise<RunsAs[]> {
+export async function runsAsFor(space: Space, viewerId: string, only?: string, ownerView = false): Promise<RunsAs[]> {
   if (!config.MULTI_ACCOUNT_ENABLED) return [];
   const delegated = space.accessMode === "owner" && viewerId !== space.ownerId;
   const out: RunsAs[] = [];
@@ -132,7 +134,7 @@ export async function runsAsFor(space: Space, viewerId: string, only?: string): 
       if (rows.length < 2 || !row) continue;
       // Shown to viewers: only a label the owner typed. A provider-derived one
       // can be an email or a login, which is the owner's identity, not theirs to share.
-      out.push({ integration, integrationName: name, label: row.labelCustom && row.label ? row.label : null });
+      out.push({ integration, integrationName: name, label: ownerView ? (row.label ?? null) : row.labelCustom && row.label ? row.label : null });
     } else {
       const v = await viewerAccountFor(viewerId, integration);
       if (v.kind === "default") out.push({ integration, integrationName: name, label: v.label ?? v.account });
