@@ -5,15 +5,29 @@ import { FastifyInstance, FastifyReply } from "fastify";
 import { Integration, effectOf } from "@a-workbench/shared";
 import { registry } from "../plugins/registry";
 import { createAuthState, makeBinding } from "../auth/oauth";
-import { buildPluginAuthUrl, handlePluginCallback, getPluginOAuthCreds } from "../auth/plugin-oauth";
-import { setConnectBindingCookie, clearConnectBindingCookie, readConnectBindingCookie } from "../auth/connect-cookie";
+import { buildPluginAuthUrl, handlePluginCallback, getPluginOAuthCreds, AccountMismatchError, parseConnectIntent } from "../auth/plugin-oauth";
+import {
+  setConnectBindingCookie,
+  clearConnectBindingCookie,
+  readConnectBindingCookie,
+  readConnectBindingForState,
+  clearConnectBindingForState,
+  stateBindingKey,
+} from "../auth/connect-cookie";
 import { verifyApiKey, getUserById, setApiKey, clearApiKey, hasApiKey, getApiKey } from "../auth/users";
 import { buildAuthUrl, handleCallback } from "../auth/google";
 import { buildAuthUrl as buildKeycloakAuthUrl, handleCallback as handleKeycloakCallback, isKeycloakConfigured } from "../auth/keycloak";
 import { signSession, verifySession } from "../auth/session";
 import { isAdminEmail } from "../auth/admin";
 import { config } from "../config";
-import { getToken, deleteToken, storeToken } from "../auth/tokens";
+import {
+  getToken,
+  deleteToken,
+  storeToken,
+  listAccounts,
+  setDefaultAccount,
+  renameAccountLabel,
+} from "../auth/tokens";
 import {
   storeCookies,
   clearReconnectFailure,
@@ -161,6 +175,24 @@ async function clearFailureIfPortal(
   integration: string
 ): Promise<void> {
   if (await isPortalSessionFor(request, userId)) await clearReconnectFailure(userId, integration);
+}
+
+/**
+ * Build the provider consent URL for a plugin OAuth flow and pin the browser
+ * binding to this flow's own state (not the integration), so two flows for one
+ * integration never overwrite each other's cookie.
+ */
+async function startPluginOAuth(
+  reply: FastifyReply,
+  userId: string,
+  integration: string,
+  opts: { instanceUrl?: string; intent?: string; connectId?: string } = {}
+): Promise<string> {
+  const binding = makeBinding();
+  const url = await buildPluginAuthUrl(userId, integration, opts.instanceUrl, binding, opts.intent, opts.connectId);
+  const state = new URL(url).searchParams.get("state") ?? "";
+  setConnectBindingCookie(reply, stateBindingKey(state), binding, `/api/auth/plugin/${integration}/callback`);
+  return url;
 }
 
 function recipeOf(name: string) {
@@ -575,9 +607,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     if (integ.auth.type === "oauth2") {
       try {
         const { instanceUrl } = request.query as { instanceUrl?: string };
-        const binding = makeBinding();
-        const url = await buildPluginAuthUrl(user.userId, integration, instanceUrl, binding);
-        setConnectBindingCookie(reply, integration, binding, `/api/auth/plugin/${integration}/callback`);
+        const url = await startPluginOAuth(reply, user.userId, integration, { instanceUrl });
         return { type: "oauth2", url };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -657,9 +687,11 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     const { integration } = request.params as { integration: string };
     const { code, state, error } = request.query as Record<string, string>;
     const callbackPath = `/api/auth/plugin/${integration}/callback`;
-    const binding = readConnectBindingCookie(request, integration);
+    // Keyed by this flow's state, with the old per-integration cookie accepted
+    // for a flow a not-yet-updated worker started.
+    const binding = readConnectBindingForState(request, (request.query as Record<string, string>).state, integration);
     // One-time: clear it on every exit so it can't be replayed.
-    clearConnectBindingCookie(reply, integration, callbackPath);
+    clearConnectBindingForState(reply, (request.query as Record<string, string>).state, integration, callbackPath);
 
     // Every exit is a redirect to the portal's result page carrying a status
     // code, never a message. The provider's `error` and any exception text are
@@ -682,11 +714,14 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     try {
-      const { userId } = await handlePluginCallback(integration, code, state, binding);
-      await markConnected(userId, integration);
+      const done = await handlePluginCallback(integration, code, state, binding);
+      await markConnected(done.userId, integration, done.connectId, { account: done.account, label: done.label });
       return result("ok");
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof AccountMismatchError) {
+        request.log.warn({ integration, connectionId: err.connectionId }, "plugin oauth callback: reconnect came back as a different account");
+      }
       request.log.warn({ integration, err: message }, "plugin oauth callback failed");
       // handlePluginCallback throws this exact string when the pending_auth row
       // is missing or names another integration — the expired-link case, which
@@ -921,9 +956,10 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
 
     if (integ.auth.type === "oauth2") {
       try {
-        const binding = makeBinding();
-        const url = await buildPluginAuthUrl(user.userId, payload.integration, undefined, binding);
-        setConnectBindingCookie(reply, payload.integration, binding, `/api/auth/plugin/${payload.integration}/callback`);
+        const url = await startPluginOAuth(reply, user.userId, payload.integration, {
+          intent: rec.intent,
+          connectId: payload.connectionId,
+        });
         return { type: "oauth2", url };
       } catch (err) {
         return reply.status(503).send({ error: err instanceof Error ? err.message : String(err) });
@@ -964,7 +1000,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       }
       await storeCookies(user.userId, payload.integration, data);
       await clearFailureIfPortal(request, user.userId, payload.integration);
-      await markConnected(user.userId, payload.integration);
+      await markConnected(user.userId, payload.integration, payload.connectionId);
       markConnectEnded(user.userId);
       return { success: true, cookieCount: data.cookies.length };
     } catch (err) {
@@ -981,17 +1017,33 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const integrations = registry.listIntegrations();
+    // Accounts per integration, additive: one account (or none) is 0 or 1 and
+    // nothing else about an entry changes.
+    const accountRows = await db.all<{ integration: string; label: string | null; account: string; is_default: unknown }>(
+      "SELECT integration, label, account, is_default FROM connections WHERE user_id = ? ORDER BY is_default DESC, id ASC",
+      [user.userId]
+    );
+    const byIntegration = new Map<string, typeof accountRows>();
+    for (const r of accountRows) byIntegration.set(r.integration, [...(byIntegration.get(r.integration) ?? []), r]);
     const connections = await Promise.all(
-      integrations.map(async (i) => ({
-        name: i.name,
-        connected:
-          i.auth.type === "none"
-            ? true
-            : i.auth.type === "cookie"
-              ? await hasValidCookies(user.userId, i.name)
-              : !!(await getToken(user.userId, i.name)),
-        autoReconnect: i.auth.type === "cookie" ? await autoReconnectStatus(user.userId, i.name) : undefined,
-      }))
+      integrations.map(async (i) => {
+        const rows = byIntegration.get(i.name) ?? [];
+        const isDef = (v: unknown) => v === true || v === 1;
+        const def = rows.find((r) => isDef(r.is_default));
+        return {
+          name: i.name,
+          connected:
+            i.auth.type === "none"
+              ? true
+              : i.auth.type === "cookie"
+                ? await hasValidCookies(user.userId, i.name)
+                : // With several accounts and no default, getToken has no single answer: any account counts.
+                  !!(await getToken(user.userId, i.name)) || (config.MULTI_ACCOUNT_ENABLED && rows.length > 1),
+          autoReconnect: i.auth.type === "cookie" ? await autoReconnectStatus(user.userId, i.name) : undefined,
+          accounts: rows.length,
+          ...(rows.length > 1 ? { defaultLabel: def ? (def.label ?? def.account) : null } : {}),
+        };
+      })
     );
     const customApps = await listCustomApps(user.userId);
     const customConnections = await Promise.all(
@@ -1002,6 +1054,100 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     );
     return { connections: [...connections, ...customConnections] };
   });
+
+  // Accounts of one integration. Portal session only: choosing which account an
+  // agent acts as, or removing one, is a human decision, so an API key or OAuth
+  // bearer (the agent's credential) is refused. Management routes answer 404 until
+  // MULTI_ACCOUNT_ENABLED; the list stays available (it shows the one row).
+  const accountView = (a: Awaited<ReturnType<typeof listAccounts>>[number]) => ({
+    id: a.id,
+    account: a.account,
+    label: a.label,
+    remoteId: a.remoteId,
+    isDefault: a.isDefault,
+    connected: a.connected,
+    expiresAt: a.expiresAt,
+    createdAt: a.createdAt,
+    updatedAt: a.updatedAt,
+  });
+
+  app.get<{ Params: { integration: string } }>("/api/connections/:integration/accounts", async (request, reply) => {
+    const userId = await authenticatePortal(request, reply, "Accounts are managed from the portal only.");
+    if (!userId) return;
+    const accounts = await listAccounts(userId, request.params.integration);
+    return { accounts: accounts.map(accountView) };
+  });
+
+  const ownedAccountId = (raw: string): number | null => (/^\d{1,12}$/.test(raw) ? Number(raw) : null);
+
+  app.put<{ Params: { integration: string; id: string } }>(
+    "/api/connections/:integration/accounts/:id/default",
+    async (request, reply) => {
+      const userId = await authenticatePortal(request, reply, "Accounts are managed from the portal only.");
+      if (!userId) return;
+      if (!config.MULTI_ACCOUNT_ENABLED) return reply.status(404).send({ error: "Not found" });
+      const id = ownedAccountId(request.params.id);
+      if (id === null || !(await setDefaultAccount(userId, request.params.integration, id))) {
+        return reply.status(404).send({ error: "Account not found" });
+      }
+      return { success: true };
+    }
+  );
+
+  app.put<{ Params: { integration: string; id: string }; Body: { label?: unknown } }>(
+    "/api/connections/:integration/accounts/:id",
+    async (request, reply) => {
+      const userId = await authenticatePortal(request, reply, "Accounts are managed from the portal only.");
+      if (!userId) return;
+      if (!config.MULTI_ACCOUNT_ENABLED) return reply.status(404).send({ error: "Not found" });
+      const raw = request.body?.label;
+      if (typeof raw !== "string") return reply.status(400).send({ error: "label must be a string" });
+      // Display text only: no control characters, at most 60 characters. Empty clears it.
+      const label = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
+      if (label.length > 60) return reply.status(400).send({ error: "label must be 60 characters or fewer" });
+      const id = ownedAccountId(request.params.id);
+      if (id === null || !(await renameAccountLabel(userId, request.params.integration, id, label || null))) {
+        return reply.status(404).send({ error: "Account not found" });
+      }
+      return { success: true, label: label || null };
+    }
+  );
+
+  app.delete<{ Params: { integration: string; id: string } }>(
+    "/api/connections/:integration/accounts/:id",
+    async (request, reply) => {
+      const userId = await authenticatePortal(request, reply, "Accounts are managed from the portal only.");
+      if (!userId) return;
+      if (!config.MULTI_ACCOUNT_ENABLED) return reply.status(404).send({ error: "Not found" });
+      const id = ownedAccountId(request.params.id);
+      const owned = id === null ? [] : (await listAccounts(userId, request.params.integration)).filter((a) => a.id === id);
+      if (id === null || owned.length === 0) return reply.status(404).send({ error: "Account not found" });
+      await deleteToken(userId, request.params.integration, { connectionId: id });
+      return { success: true };
+    }
+  );
+
+  // Start the provider OAuth flow for adding or reconnecting one account. The
+  // legacy GET /api/auth/:integration stays the one-account path.
+  app.post<{ Params: { integration: string }; Querystring: { intent?: string; instanceUrl?: string } }>(
+    "/api/auth/plugin/:integration/start",
+    async (request, reply) => {
+      const userId = await authenticatePortal(request, reply, "Accounts are connected from the portal only.");
+      if (!userId) return;
+      if (!config.MULTI_ACCOUNT_ENABLED) return reply.status(404).send({ error: "Not found" });
+      const { integration } = request.params;
+      const integ = registry.getIntegration(integration);
+      if (!integ || integ.auth.type !== "oauth2") return reply.status(404).send({ error: "OAuth integration not found" });
+      const intent = request.query.intent;
+      if (!parseConnectIntent(intent)) return reply.status(400).send({ error: "intent must be add or reconnect:<id>" });
+      try {
+        const url = await startPluginOAuth(reply, userId, integration, { instanceUrl: request.query.instanceUrl, intent });
+        return { type: "oauth2", url };
+      } catch (err) {
+        return reply.status(503).send({ error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+  );
 
   // Bind vault entries to a recipe's credential slots. Portal session only:
   // which vault secret gets typed into a login form is a credential-routing
