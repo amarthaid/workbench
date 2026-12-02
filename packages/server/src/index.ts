@@ -35,7 +35,7 @@ import cluster from "node:cluster";
 import { availableParallelism } from "node:os";
 import { db } from "./db.js";
 import "./telemetry/tracing";
-import { httpRequestsTotal, httpRequestDuration } from "./telemetry/metrics";
+import { recordHttpRequest } from "./telemetry/http-metrics";
 import { registerMetricsRoute, startMetricsListener } from "./telemetry/metrics-route";
 import { flushAuditDestinations } from "./audit/destinations";
 import { installAuditContext } from "./audit/context";
@@ -93,19 +93,7 @@ async function main() {
   app.addHook("onResponse", async (request, reply) => {
     const start = (request as { _metricStart?: number })._metricStart;
     if (!start) return;
-    // routerPath was removed in Fastify 5; the matched route pattern now
-    // lives on routeOptions. An unmatched request has no pattern, and its raw
-    // URL must not stand in: every id would become its own label, and a path
-    // can carry a credential (an audio capability).
-    const route = request.routeOptions?.url ?? "unmatched";
-    if (route === "/metrics") return;
-    const labels = {
-      method: request.method,
-      route,
-      status: String(reply.statusCode),
-    };
-    httpRequestsTotal.inc(labels);
-    httpRequestDuration.observe(labels, (Date.now() - start) / 1000);
+    recordHttpRequest(request, reply.statusCode, (Date.now() - start) / 1000);
   });
 
   registerMetricsRoute(app);

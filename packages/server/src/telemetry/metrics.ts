@@ -7,14 +7,14 @@ collectDefaultMetrics({ register: metricsRegistry });
 export const httpRequestsTotal = new Counter({
   name: "workbench_http_requests_total",
   help: "Total HTTP requests handled",
-  labelNames: ["method", "route", "status"] as const,
+  labelNames: ["method", "route", "status", "integration"] as const,
   registers: [metricsRegistry],
 });
 
 export const httpRequestDuration = new Histogram({
   name: "workbench_http_request_duration_seconds",
   help: "HTTP request duration in seconds",
-  labelNames: ["method", "route", "status"] as const,
+  labelNames: ["method", "route", "status", "integration"] as const,
   buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5],
   registers: [metricsRegistry],
 });
