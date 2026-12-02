@@ -80,7 +80,10 @@ export async function resolveConnectionId(
   );
   if (rows.length === 0) return null;
   if (rows[0].is_default === true || rows[0].is_default === 1) return rows[0].id;
-  return rows.length === 1 ? rows[0].id : null;
+  // No default. With the flag on and several accounts that means "ask" (null).
+  // With it off (including after it was turned back off) there is nothing to ask
+  // with: use the oldest row rather than answering "not connected".
+  return rows.length === 1 || !multiAccountOn() ? rows[0].id : null;
 }
 
 const MAX_WRITE_ATTEMPTS = 4;
@@ -153,8 +156,21 @@ export async function upsertConnection(
     }
 
     if (id !== null) {
-      const { changes } = await db.run(`UPDATE connections SET ${setSql} WHERE id = ?`, [
-        ...cols.map((c) => fields[c]),
+      // A label the person typed is theirs: a provider label never replaces it.
+      let useCols = cols;
+      let useSet = setSql;
+      if (cols.includes("label")) {
+        const cur = await db.get<{ label_custom: number | boolean }>("SELECT label_custom FROM connections WHERE id = ?", [id]);
+        if (cur && (cur.label_custom === true || cur.label_custom === 1)) {
+          useCols = cols.filter((c) => c !== "label");
+          useSet = useCols
+            .map((c) => (keep.includes(c) ? `${c} = COALESCE(?, ${c})` : `${c} = ?`))
+            .concat("updated_at = ?")
+            .join(", ");
+        }
+      }
+      const { changes } = await db.run(`UPDATE connections SET ${useSet} WHERE id = ?`, [
+        ...useCols.map((c) => fields[c]),
         now,
         id,
       ]);
@@ -437,15 +453,18 @@ export async function renameAccountLabel(
 }
 
 /**
- * Disconnect. Flag off: every row of the integration goes, as before (there is
- * one). Flag on: just the selected account (the default when none is named; an
+ * Disconnect. Flag off: the default row (else the oldest) goes, as before when
+ * there was one. Flag on: just the selected account (the default when none is named; an
  * ambiguous no-default selection removes nothing). Removing the default promotes
  * the remaining account when exactly one is left; with two or more left there
  * is no default until the person picks one.
  */
 export async function deleteToken(userId: string, integration: string, sel?: AccountSel): Promise<void> {
   if (!multiAccountOn() && sel?.connectionId === undefined) {
-    await db.run("DELETE FROM connections WHERE user_id = ? AND integration = ?", [userId, integration]);
+    // One row, as always. If more exist (the flag was turned back off), only the
+    // default (else the oldest) goes: never every account at once.
+    const id = await resolveConnectionId(userId, integration);
+    if (id !== null) await db.run("DELETE FROM connections WHERE id = ?", [id]);
     return;
   }
   await db.transaction(async (tx) => {

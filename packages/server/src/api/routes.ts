@@ -169,6 +169,30 @@ async function isPortalSessionFor(request: { headers: { authorization?: string }
   }
 }
 
+/**
+ * With more than one account for an integration, what an agent credential may
+ * change is limited: removing or re-keying one would move the default or
+ * replace a credential a person chose in the portal. So once a second row
+ * exists, only a portal session may delete or overwrite. With one account (or
+ * the flag off) nothing changes: any credential that worked before still does.
+ * Answers true when it already replied 403.
+ */
+async function refusedWithoutPortal(
+  request: { headers: { authorization?: string } },
+  reply: FastifyReply,
+  userId: string,
+  integration: string
+): Promise<boolean> {
+  if (!config.MULTI_ACCOUNT_ENABLED) return false;
+  if ((await listAccounts(userId, integration)).length < 2) return false;
+  if (await isPortalSessionFor(request, userId)) return false;
+  reply.status(403).send({
+    error: "PORTAL_SESSION_REQUIRED",
+    message: "This integration has several accounts. Change them from the portal.",
+  });
+  return true;
+}
+
 /** After a cookie write: a manual reconnect by a human ends the cooldown; an agent's never does. */
 async function clearFailureIfPortal(
   request: { headers: { authorization?: string } },
@@ -192,7 +216,11 @@ async function startPluginOAuth(
   const binding = makeBinding();
   const url = await buildPluginAuthUrl(userId, integration, opts.instanceUrl, binding, opts.intent, opts.connectId);
   const state = new URL(url).searchParams.get("state") ?? "";
-  setConnectBindingCookie(reply, stateBindingKey(state), binding, `/api/auth/plugin/${integration}/callback`);
+  const callbackPath = `/api/auth/plugin/${integration}/callback`;
+  setConnectBindingCookie(reply, stateBindingKey(state), binding, callbackPath);
+  // And the old per-integration cookie, for this release: a flow started here can
+  // be finished by a worker that has not been updated yet (rolling deploy).
+  setConnectBindingCookie(reply, integration, binding, callbackPath);
   return url;
 }
 
@@ -643,6 +671,9 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         return reply.status(404).send({ error: "API-key integration not found" });
       }
 
+      // With several accounts this would overwrite the default's key in place.
+      if (await refusedWithoutPortal(request, reply, user.userId, integration)) return reply;
+
       const values = request.body?.values ?? {};
       const secretField = integ.auth.fields.find((f) => f.secret);
       if (!secretField) {
@@ -672,11 +703,17 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         configFields[f.key] = v;
       }
 
-      await storeToken(user.userId, integration, {
+      const keyedId = await storeToken(user.userId, integration, {
         accessToken: secret,
         scopes: "",
         config: Object.keys(configFields).length ? JSON.stringify(configFields) : undefined,
       });
+      // The credential behind a pinned account was replaced in place, and an API
+      // key carries no identity to check: delegated Spaces pinned to it pause
+      // until the owner confirms them again.
+      await pauseSpacesPinnedTo(user.userId, integration, keyedId, "its API key was replaced").catch((e) =>
+        request.log.warn({ integration, err: e instanceof Error ? e.message : String(e) }, "pausing delegated Spaces failed")
+      );
       // No markConnected(): apikey connect is synchronous (no PENDING record to
       // flip). The stored token alone makes /api/connections report connected.
       return { success: true };
@@ -760,6 +797,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       return reply.status(404).send({ error: "Cookie integration not found" });
     }
 
+    if (await refusedWithoutPortal(request, reply, user.userId, integration)) return reply;
     try {
       const data = await captureLiveCookies(user.userId, integ.auth.targetDomain, integ.auth.cookieDomains);
       if (data.cookies.length === 0) {
@@ -812,6 +850,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       if (!integ || integ.auth.type !== "cookie") {
         return reply.status(404).send({ error: "Cookie integration not found" });
       }
+      if (await refusedWithoutPortal(request, reply, user.userId, integration)) return reply;
       // Accept a bare cookie array (no { cookies } wrapper) at either the body
       // root or under `session`, and normalize it into a CookieData bundle.
       const body = request.body;
@@ -1252,6 +1291,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       if (integ.auth.type === "none") {
         return reply.status(400).send({ error: "Built-in integration cannot be disconnected" });
       }
+      if (await refusedWithoutPortal(request, reply, user.userId, integration)) return reply;
       // Both delete the same connections row; branch by auth type for clarity.
       if (integ.auth.type === "cookie") {
         // The row carries the reconnect cooldown, and import takes an API key:

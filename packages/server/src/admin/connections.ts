@@ -23,8 +23,8 @@ export async function getConnectionStats(
   }>(
     `SELECT integration,
             COUNT(DISTINCT user_id) AS connected,
-            SUM(CASE WHEN expires_at IS NOT NULL AND expires_at < ? AND refresh_token IS NULL
-                     THEN 1 ELSE 0 END) AS needs_reconnect
+            COUNT(DISTINCT CASE WHEN expires_at IS NOT NULL AND expires_at < ? AND refresh_token IS NULL
+                     THEN user_id END) AS needs_reconnect
        FROM connections
       WHERE integration NOT LIKE ?
       GROUP BY integration

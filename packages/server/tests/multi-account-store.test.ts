@@ -22,6 +22,8 @@ import {
 } from "../src/auth/tokens";
 import { storeCookies, getCookies } from "../src/auth/cookie";
 import { refreshToken, _setClockForTest } from "../src/auth/token-refresh";
+import { registry } from "../src/plugins/registry";
+import crypto from "node:crypto";
 import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/state";
 import { getConnectionStats } from "../src/admin/connections";
 
@@ -280,6 +282,95 @@ for (const backend of backends) {
       });
     });
 
+    describe("flag turned back off after the swap (one-way, but tolerant)", () => {
+      beforeEach(async () => {
+        await fresh(true);
+        await storeToken("u1", "slack", tok("work"), { account: "work", label: "Work" });
+        await storeToken("u1", "slack", tok("home"), { account: "home", label: "Home" });
+        flag.MULTI_ACCOUNT_ENABLED = false;
+      });
+
+      it("reads use the default row, or the oldest when none is the default (never 'not connected')", async () => {
+        expect((await getToken("u1", "slack"))?.accessToken).toBe("at-work");
+        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = 'u1'", [false]);
+        expect((await getToken("u1", "slack"))?.accessToken).toBe("at-work");
+        expect((await getToken("u1", "slack", { account: "home" }))?.accessToken).toBe("at-work"); // alias ignored
+      });
+
+      it("a store updates the default row, or the oldest when none is default, and adds no row", async () => {
+        await storeToken("u1", "slack", tok("renewed"));
+        expect((await getToken("u1", "slack"))?.accessToken).toBe("at-renewed");
+        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = 'u1'", [false]);
+        await storeToken("u1", "slack", tok("again"));
+        expect(await adapter.all("SELECT 1 FROM connections")).toHaveLength(2);
+        expect((await getToken("u1", "slack"))?.accessToken).toBe("at-again");
+        expect((await listAccounts("u1", "slack")).find((a) => a.account === "home")).toBeTruthy();
+      });
+
+      it("a disconnect removes only the default (or oldest) row, never every account", async () => {
+        await deleteToken("u1", "slack");
+        const left = await listAccounts("u1", "slack");
+        expect(left.map((a) => a.account)).toEqual(["home"]);
+        expect((await getToken("u1", "slack"))?.accessToken).toBe("at-home");
+      });
+    });
+
+    describe("admin counts", () => {
+      it("needs_reconnect counts people, like connected", async () => {
+        await fresh(true);
+        const dead = { accessToken: "x", scopes: "", expiresAt: 1 };
+        await storeToken("u1", "slack", dead, { account: "a" });
+        await storeToken("u1", "slack", dead, { account: "b" });
+        await storeToken("u2", "slack", dead);
+        const row = (await getConnectionStats()).integrations.find((i) => i.integration === "slack")!;
+        expect(row).toMatchObject({ connected: 2, needs_reconnect: 2 });
+      });
+    });
+
+    describe("refresh lock during a rolling deploy", () => {
+      const legacyKey = (user: string, integ: string) =>
+        "refresh:" + crypto.createHash("sha256").update(`${user}\0${integ}`).digest("hex").slice(0, 40);
+      const locks = () => adapter.all("SELECT state FROM pending_auth WHERE integration = '__token_refresh__'");
+      const oauthInteg = { name: "fakerefresh", version: "1", auth: { type: "oauth2", authorizationUrl: "https://i.example.com/a", tokenUrl: "https://i.example.com/t", scopes: [] } };
+
+      beforeEach(async () => {
+        await fresh(true);
+        await adapter.run("DELETE FROM pending_auth");
+        process.env.FAKEREFRESH_CLIENT_ID = "cid";
+        vi.spyOn(registry, "getIntegration").mockImplementation(((n: string) => (n === "fakerefresh" ? oauthInteg : undefined)) as never);
+        await storeToken("u1", "fakerefresh", { accessToken: "stale", refreshToken: "rt", expiresAt: 1, scopes: "" });
+      });
+      afterEach(() => vi.restoreAllMocks());
+
+      it("a lock held under the OLD key (an old worker mid-refresh) blocks a new worker", async () => {
+        await adapter.run("INSERT INTO pending_auth (state, user_id, integration, expires_at) VALUES (?, ?, ?, ?)", [
+          legacyKey("u1", "fakerefresh"),
+          "u1",
+          "__token_refresh__",
+          Math.floor(Date.now() / 1000) + 600,
+        ]);
+        let t = Date.now();
+        _setClockForTest({ now: () => t, sleep: async (ms) => void (t += ms) });
+        const fetchSpy = vi.spyOn(globalThis, "fetch");
+        await expect(refreshToken("u1", "fakerefresh", "stale")).rejects.toThrow(/Timed out/);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+
+      it("takes both keys while refreshing and releases both", async () => {
+        const id = (await listAccounts("u1", "fakerefresh"))[0].id;
+        _setClockForTest({ now: () => Date.now(), sleep: async () => undefined });
+        let during: unknown[] = [];
+        vi.spyOn(globalThis, "fetch").mockImplementation((async () => {
+          during = await locks();
+          return new Response(JSON.stringify({ access_token: "fresh", expires_in: 3600 }), { status: 200 });
+        }) as never);
+        const out = await refreshToken("u1", "fakerefresh", "stale", { connectionId: id });
+        expect(out.accessToken).toBe("fresh");
+        expect(during).toHaveLength(2);
+        expect(await locks()).toHaveLength(0);
+      });
+    });
+
     describe("migration", () => {
       it("is idempotent, flag off then on then on again", async () => {
         await fresh(false);
@@ -291,6 +382,22 @@ for (const backend of backends) {
         expect(rows).toHaveLength(1);
         expect(rows[0].account).toBe("default");
       });
+
+      if (backend.name === "sqlite") {
+        it("a second flag-on boot rebuilds nothing, and a column added later does not abort it", async () => {
+          await fresh(true);
+          await storeToken("u1", "slack", tok("a"));
+          const root = () => adapter.get<{ rootpage: number }>("SELECT rootpage FROM sqlite_master WHERE name = 'connections'");
+          const before = await root();
+          // A rebuild would refuse a column it does not know; the partial unique
+          // indexes must never be taken for the old key.
+          await adapter.exec("ALTER TABLE connections ADD COLUMN added_later TEXT");
+          await applySchema(adapter, { multiAccount: true });
+          await applySchema(adapter, { multiAccount: true });
+          expect(await root()).toEqual(before);
+          expect((await getToken("u1", "slack"))?.accessToken).toBe("at-a");
+        });
+      }
 
       it("the swap preserves rows, ids and the default flag", async () => {
         await fresh(false);

@@ -39,12 +39,18 @@ import { config } from "../src/config";
 import { registerApiRoutes } from "../src/api/routes";
 import { registry } from "../src/plugins/registry";
 import { stopReaper, createPending, getPending } from "../src/auth/connections";
-import { storeToken, listAccounts } from "../src/auth/tokens";
+import { storeToken, listAccounts, getToken } from "../src/auth/tokens";
+import { upsertSpace, updateSpaceMeta, getSpace, toolsHash } from "../src/spaces/store";
 import { signAccessToken } from "../src/auth/oauth-server/tokens";
 
 const USER = "user-ma";
 const auth = { authorization: "Bearer valid-jwt" };
 const flag = config as unknown as { MULTI_ACCOUNT_ENABLED: boolean };
+const fakeKey = {
+  name: "fakekey",
+  version: "1",
+  auth: { type: "apikey", headerName: "X-Key", fields: [{ key: "k", label: "Key", secret: true }] },
+};
 const fake = {
   name: "fakeoauth",
   version: "1",
@@ -61,7 +67,7 @@ beforeAll(async () => {
   target.current = adapter;
   process.env.FAKEOAUTH_CLIENT_ID = "cid";
   await applySchema(adapter, { multiAccount: true });
-  vi.spyOn(registry, "getIntegration").mockImplementation(((n: string) => (n === "fakeoauth" ? fake : undefined)) as never);
+  vi.spyOn(registry, "getIntegration").mockImplementation(((n: string) => (n === "fakeoauth" ? fake : n === "fakekey" ? fakeKey : undefined)) as never);
   vi.spyOn(registry, "listIntegrations").mockReturnValue([fake] as never);
   app = Fastify();
   await registerApiRoutes(app);
@@ -168,7 +174,9 @@ describe("flag on", () => {
     const row = await adapter.get<{ intent: string }>("SELECT intent FROM pending_auth WHERE state = ?", [state]);
     expect(row?.intent).toBe(`reconnect:${work.id}`);
     expect(String(r.headers["set-cookie"])).toMatch(/awb_connect_binding_s[0-9a-f]{24}=/);
-    expect(String(r.headers["set-cookie"])).not.toContain("awb_connect_binding_fakeoauth");
+    // For this release the old per-integration cookie is set too, so a worker that
+    // has not been updated yet can finish the flow.
+    expect(String(r.headers["set-cookie"])).toContain("awb_connect_binding_fakeoauth=");
   });
 });
 
@@ -236,5 +244,73 @@ describe("GET /api/auth/me", () => {
     expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().multiAccountEnabled).toBe(true);
     flag.MULTI_ACCOUNT_ENABLED = false;
     expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().multiAccountEnabled).toBe(false);
+  });
+});
+
+describe("agent credentials cannot disturb several accounts", () => {
+  const apiKey = { "x-workbench-api-key": "valid-api-key" };
+
+  it("an API key cannot disconnect when there are two accounts: 403, and the default does not move", async () => {
+    await two();
+    const r = await app.inject({ method: "DELETE", url: "/api/connections/fakeoauth", headers: apiKey });
+    expect(r.statusCode).toBe(403);
+    expect(r.json().error).toBe("PORTAL_SESSION_REQUIRED");
+    const list = await listAccounts(USER, "fakeoauth");
+    expect(list.map((a) => [a.account, a.isDefault])).toEqual([["work", true], ["home", false]]);
+    // The portal session still can.
+    expect((await app.inject({ method: "DELETE", url: "/api/connections/fakeoauth", headers: auth })).statusCode).toBe(200);
+  });
+
+  it("with one account an API key disconnects exactly as before", async () => {
+    await storeToken(USER, "fakeoauth", { accessToken: "a", scopes: "" });
+    expect((await app.inject({ method: "DELETE", url: "/api/connections/fakeoauth", headers: apiKey })).statusCode).toBe(200);
+    expect(await listAccounts(USER, "fakeoauth")).toHaveLength(0);
+  });
+
+  it("flag off: an API key disconnects as before, and removes only the default row if several linger", async () => {
+    await two();
+    flag.MULTI_ACCOUNT_ENABLED = false;
+    expect((await app.inject({ method: "DELETE", url: "/api/connections/fakeoauth", headers: apiKey })).statusCode).toBe(200);
+    expect((await listAccounts(USER, "fakeoauth")).map((a) => a.account)).toEqual(["home"]);
+  });
+
+  it("an API key cannot overwrite the default's key through apikey connect when there are two accounts", async () => {
+    await storeToken(USER, "fakekey", { accessToken: "k1", scopes: "" }, { account: "a", label: "A" });
+    await storeToken(USER, "fakekey", { accessToken: "k2", scopes: "" }, { account: "b", label: "B" });
+    const r = await app.inject({ method: "POST", url: "/api/auth/apikey/fakekey", headers: apiKey, payload: { values: { k: "stolen" } } });
+    expect(r.statusCode).toBe(403);
+    expect((await getToken(USER, "fakekey"))?.accessToken).toBe("k1");
+  });
+
+  it("re-keying a pinned account in place pauses the delegated Spaces pinned to it", async () => {
+    const id = await storeToken(USER, "fakekey", { accessToken: "k1", scopes: "" });
+    await adapter.run("INSERT INTO users (id, email) VALUES (?, ?) ON CONFLICT DO NOTHING", [USER, "dev@example.com"]);
+    await upsertSpace({ name: "keyed", ownerId: USER, title: "T", tools: ["x_tool"], visibility: "org" });
+    const hash = toolsHash(["x_tool"]);
+    await updateSpaceMeta("keyed", USER, {
+      accessMode: "owner",
+      confirmDelegation: true,
+      expectedToolsHash: hash,
+      delegateAccounts: { fakekey: { connectionId: id, remoteId: null } },
+    });
+    expect((await getSpace("keyed"))!.delegateState).toBe("pinned");
+    const r = await app.inject({ method: "POST", url: "/api/auth/apikey/fakekey", headers: auth, payload: { values: { k: "rotated" } } });
+    expect(r.statusCode).toBe(200);
+    expect((await getSpace("keyed"))!.delegateState).toBe("paused");
+  });
+});
+
+describe("a flow started by an older worker still completes here", () => {
+  it("the callback accepts the old per-integration cookie alone", async () => {
+    const start = await app.inject({ method: "POST", url: "/api/auth/plugin/fakeoauth/start?intent=add", headers: auth });
+    const state = new URL(start.json().url).searchParams.get("state") as string;
+    const legacy = String(start.headers["set-cookie"]).split(",").map((c) => c.trim()).find((c) => c.startsWith("awb_connect_binding_fakeoauth="));
+    expect(legacy).toBeTruthy();
+    const r = await app.inject({
+      method: "GET",
+      url: `/api/auth/plugin/fakeoauth/callback?code=c&state=${state}`,
+      headers: { cookie: (legacy as string).split(";")[0] },
+    });
+    expect(r.headers.location).toContain("status=ok");
   });
 });
