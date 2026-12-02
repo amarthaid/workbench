@@ -11,7 +11,7 @@ The Asana integration covers the task loop. It can find a project, list or creat
 |---|---|
 | Plugin id | `asana` |
 | Auth | OAuth 2.0 |
-| Tools | 10 |
+| Tools | 12 |
 | Authorization URL | `https://app.asana.com/-/oauth_authorize` |
 | Token URL | `https://app.asana.com/-/oauth_token` |
 | Proxy base | `https://app.asana.com/api/1.0` |
@@ -89,6 +89,8 @@ wait_for_connection({ connectionId })
 | `asana_add_comment` | Add a plain-text comment (story) to a task |
 | `asana_list_teams` | Teams in an organization as `{ gid, name }` rows |
 | `asana_search_users` | Resolve users to gids for assignment |
+| `asana_list_attachments` | Attachments on a task or project as `{ gid, name, resource_subtype, size, created_at, download_url, permanent_url, host }` rows; pages with `offset` |
+| `asana_get_attachment` | One attachment by gid, with content type, creator and parent. `download_url` is short-lived, so fetch it right away |
 
 ## Custom fields, sections and dates
 

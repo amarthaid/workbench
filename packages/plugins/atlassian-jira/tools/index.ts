@@ -424,3 +424,193 @@ export const getCreateMeta = {
     return results;
   },
 };
+
+const SITE = "https://api.atlassian.com/ex/jira/cloud-id";
+const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
+/** Throw a readable error for a failed Jira response (non-2xx). */
+async function jiraFail(res: any, label: string): Promise<never> {
+  let detail = "";
+  try {
+    const body = await res.json();
+    detail = body?.errorMessages?.[0] ?? Object.values(body?.errors ?? {})[0] ?? "";
+  } catch {
+    // empty or non-JSON body
+  }
+  throw new Error(`${label}: ${res.status}${detail ? ` ${detail}` : ""}`);
+}
+
+export const getChangelog = {
+  name: "jira_get_changelog",
+  description:
+    "Read the change history of a Jira issue as { entries: [{ author, created, items: [{ field, from, to }] }], startAt, total, isLast }, oldest first. from and to are readable strings (for example status names), null when empty. Page with startAt (maxResults defaults to 25). Use it to answer who changed a field and when; use jira_get_comments for the discussion.",
+  integration: "atlassian-jira",
+  effect: "read",
+  inputSchema: z.object({
+    issueKey: z.string(),
+    maxResults: z.number().default(25),
+    startAt: z.number().default(0),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const params = new URLSearchParams();
+    params.set("maxResults", String(args.maxResults));
+    params.set("startAt", String(args.startAt));
+    const res = await ctx.http(`${BASE}/issue/${encodeURIComponent(args.issueKey)}/changelog?${params}`);
+    if (res.status >= 400) await jiraFail(res, "jira_get_changelog");
+    const data = await res.json();
+    return {
+      entries: (data.values ?? []).map((h: any) => ({
+        author: h.author?.displayName,
+        created: h.created,
+        items: (h.items ?? []).map((i: any) => ({
+          field: i.field,
+          from: i.fromString ?? null,
+          to: i.toString ?? null,
+        })),
+      })),
+      startAt: data.startAt,
+      total: data.total,
+      isLast: data.isLast,
+    };
+  },
+};
+
+export const listLinkTypes = {
+  name: "jira_list_link_types",
+  description:
+    "List the issue link types this Jira site allows as [{ name, inward, outward }], for example { name: \"Blocks\", inward: \"is blocked by\", outward: \"blocks\" }. Call this first to get a valid linkType name for jira_link_issues.",
+  integration: "atlassian-jira",
+  effect: "read",
+  inputSchema: z.object({}),
+  handler: async (ctx: any, _args: any) => {
+    const res = await ctx.http(`${BASE}/issueLinkType`);
+    if (res.status >= 400) await jiraFail(res, "jira_list_link_types");
+    const data = await res.json();
+    return (data.issueLinkTypes ?? []).map((t: any) => ({
+      name: t.name,
+      inward: t.inward,
+      outward: t.outward,
+    }));
+  },
+};
+
+export const linkIssues = {
+  name: "jira_link_issues",
+  description:
+    "Link two Jira issues; returns { success: true }. linkType is a link type name from jira_list_link_types (for example \"Blocks\"). Direction: outwardIssue is the one that reads the type's outward text, so with Blocks, outwardIssue blocks inwardIssue. Optional comment (plain text) is added to the link. Both issues are given by key (for example PROJ-1).",
+  integration: "atlassian-jira",
+  effect: "write",
+  inputSchema: z.object({
+    linkType: z.string(),
+    inwardIssue: z.string(),
+    outwardIssue: z.string(),
+    comment: z.string().optional(),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const body: any = {
+      type: { name: args.linkType },
+      inwardIssue: { key: args.inwardIssue },
+      outwardIssue: { key: args.outwardIssue },
+    };
+    if (args.comment) body.comment = { body: textToAdf(args.comment) };
+    const res = await ctx.http(`${BASE}/issueLink`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res.status >= 400) await jiraFail(res, "jira_link_issues");
+    return { success: true };
+  },
+};
+
+export const getAttachmentContent = {
+  name: "jira_get_attachment_content",
+  description:
+    "Download a Jira attachment by its id and return { id, mimetype, size, base64 } with the raw bytes base64-encoded. Files over 5 MB are refused with an error. Get attachment ids by calling jira_get_issue with fields [\"attachment\"] (each entry has an id). Use it for small files such as screenshots, logs and documents.",
+  integration: "atlassian-jira",
+  effect: "read",
+  inputSchema: z.object({
+    attachmentId: z.string(),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const res = await ctx.http(`${BASE}/attachment/content/${encodeURIComponent(args.attachmentId)}`);
+    if (!res.ok) throw new Error(`jira_get_attachment_content: download failed with ${res.status}`);
+    const tooBig = (n: number) =>
+      new Error(
+        `jira_get_attachment_content: attachment is ${n} bytes, over the 5 MB limit. Open it in Jira instead.`
+      );
+    const declared = Number(res.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > MAX_ATTACHMENT_BYTES) throw tooBig(declared);
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > MAX_ATTACHMENT_BYTES) throw tooBig(buf.byteLength);
+    return {
+      id: args.attachmentId,
+      mimetype: res.headers.get("content-type") || undefined,
+      size: buf.byteLength,
+      base64: buf.toString("base64"),
+    };
+  },
+};
+
+export const getDevStatus = {
+  name: "jira_get_dev_status",
+  description:
+    "Get the pull requests, branches or commits linked to a Jira issue by its development tool. issueKey is the usual key (resolved to the numeric id for you). applicationType is the connected tool: bitbucket, github or stash (Bitbucket Server). dataType picks the result: pullrequest returns { pullRequests: [{ id, title, status, url, author, sourceBranch, destinationBranch, lastUpdate }] }, branch returns { branches: [{ name, url, repository }] }, repository returns { repositories: [{ name, url, commits: [{ id, message, author, timestamp, url }] }] }. Uses Jira's dev-status endpoint, which is not part of the documented REST API, so it can return errors or empty results if the dev tool is not linked to the site.",
+  integration: "atlassian-jira",
+  effect: "read",
+  inputSchema: z.object({
+    issueKey: z.string(),
+    applicationType: z.enum(["bitbucket", "github", "stash"]),
+    dataType: z.enum(["pullrequest", "branch", "repository"]).default("pullrequest"),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const issueRes = await ctx.http(`${BASE}/issue/${encodeURIComponent(args.issueKey)}?fields=summary`);
+    const issue: any = issueRes.status >= 400 ? {} : await issueRes.json();
+    if (!issue.id) throw new Error(`jira_get_dev_status: could not resolve issue ${args.issueKey}`);
+    const params = new URLSearchParams();
+    params.set("issueId", String(issue.id));
+    params.set("applicationType", args.applicationType);
+    params.set("dataType", args.dataType);
+    const res = await ctx.http(`${SITE}/rest/dev-status/latest/issue/detail?${params}`);
+    if (res.status >= 400) await jiraFail(res, "jira_get_dev_status");
+    const data = await res.json();
+    if (Array.isArray(data.errors) && data.errors.length > 0) {
+      throw new Error(`jira_get_dev_status: ${data.errors[0]}`);
+    }
+    const detail: any[] = data.detail ?? [];
+    const out: any = { issueKey: args.issueKey, issueId: String(issue.id) };
+    if (args.dataType === "pullrequest") {
+      out.pullRequests = detail
+        .flatMap((d) => d.pullRequests ?? [])
+        .map((p: any) => ({
+          id: p.id,
+          title: p.name,
+          status: p.status,
+          url: p.url,
+          author: p.author?.name,
+          sourceBranch: p.source?.branch,
+          destinationBranch: p.destination?.branch,
+          lastUpdate: p.lastUpdate,
+        }));
+    } else if (args.dataType === "branch") {
+      out.branches = detail
+        .flatMap((d) => d.branches ?? [])
+        .map((b: any) => ({ name: b.name, url: b.url, repository: b.repository?.name }));
+    } else {
+      out.repositories = detail
+        .flatMap((d) => d.repositories ?? [])
+        .map((r: any) => ({
+          name: r.name,
+          url: r.url,
+          commits: (r.commits ?? []).map((c: any) => ({
+            id: c.displayId ?? c.id,
+            message: c.message,
+            author: c.author?.name,
+            timestamp: c.authorTimestamp,
+            url: c.url,
+          })),
+        }));
+    }
+    return out;
+  },
+};

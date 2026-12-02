@@ -12,10 +12,10 @@ arguments with `get_tool_schema`, and run it with `execute_tools`.
 
 | Integration | Auth | Curl proxy | Tools |
 |---|---|---|---|
-| [`asana`](../integrations/asana.md) | oauth2 | yes | 10 |
+| [`asana`](../integrations/asana.md) | oauth2 | yes | 12 |
 | [`atlassian-bitbucket`](../integrations/atlassian-bitbucket.md) | oauth2 | yes | 20 |
 | [`atlassian-confluence`](../integrations/atlassian-confluence.md) | oauth2 | yes | 6 |
-| [`atlassian-jira`](../integrations/atlassian-jira.md) | oauth2 | yes | 12 |
+| [`atlassian-jira`](../integrations/atlassian-jira.md) | oauth2 | yes | 18 |
 | [`github`](../integrations/github.md) | oauth2 | yes | 28 |
 | [`gitlab`](../integrations/gitlab.md) | oauth2 + instance | yes | 31 |
 | `google-calendar` | oauth2 | yes | 7 |
@@ -48,6 +48,8 @@ silently wins a name collision. Prefix your own tools with your integration name
 | `asana_list_projects` | Slim project rows |
 | `asana_list_teams` | Slim team rows for an organization |
 | `asana_search_users` | Resolve user gids for assignment |
+| `asana_list_attachments` | Attachments on a task or project, slimmed, with short-lived download URLs |
+| `asana_get_attachment` | One attachment by gid, with a fresh download URL |
 
 ## atlassian-bitbucket
 
@@ -101,6 +103,12 @@ silently wins a name collision. Prefix your own tools with your integration name
 | `jira_add_comment` | Comment on an issue |
 | `jira_get_comments` | Comments, converted from ADF to plain text |
 | `jira_list_projects` | List projects |
+| `jira_get_create_meta` | Fields required and allowed when creating an issue |
+| `jira_get_changelog` | Who changed which field and when, as readable from/to strings; paged |
+| `jira_list_link_types` | Issue link type names with their inward and outward text |
+| `jira_link_issues` | Link two issues by type name, with an optional comment |
+| `jira_get_attachment_content` | Attachment bytes as base64, capped at 5 MB |
+| `jira_get_dev_status` | Pull requests, branches or commits linked from a dev tool, by issue key |
 
 ## github
 
