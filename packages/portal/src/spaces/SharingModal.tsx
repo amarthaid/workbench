@@ -15,6 +15,7 @@ import {
 } from "../spaces-api";
 import { SpaceToolList } from "./ToolList";
 import { OpenRequests } from "./SpaceRequestList";
+import { RunsAsLines } from "./RunsAs";
 
 /** Tools a viewer's call would run without asking: delegable, not a read, set to Always allow. */
 function runsWithoutAsking(tools: SpaceDetail["tools"]): number {
@@ -159,6 +160,8 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
   const draftRef = useRef<HTMLInputElement>(null);
   const [inputError, setInputError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  // Where to go to fix a refused save (choosing a default account), when there is such a place.
+  const [saveFix, setSaveFix] = useState<{ href: string; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [delegate, setDelegate] = useState(wasOn);
   // The tool list the owner is reviewing: the Space as opened, or a fresh copy
@@ -252,6 +255,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
     };
     setBusy(true);
     setSaveError(null);
+    setSaveFix(null);
     try {
       const saved = await updateSpaceSharing(space.name, change);
       onSaved(saved);
@@ -267,6 +271,12 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
           setSaveError("The tool list changed. Close and open Sharing again to review it.");
         }
         setStep("edit");
+      } else if (e instanceof SpaceApiError && e.code === "ACCOUNT_REQUIRED") {
+        // The owner has several accounts for an app the Space uses and none is the default.
+        const integration = e.integration ?? "";
+        const appName = latest.tools.find((t) => t.integration === integration)?.integrationName || integration || "";
+        setSaveError(`Choose a default ${appName ? `${appName} ` : ""}account first`.replace("  ", " "));
+        if (integration) setSaveFix({ href: `/apps/${encodeURIComponent(integration)}`, text: "Open app settings" });
       } else {
         setSaveError(saveErrorMessage(e, choice));
       }
@@ -326,7 +336,17 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
           <p className="space-muted">
             Every call is logged under both names. Changing the tool list pauses delegation until you confirm again.
           </p>
-          {saveError && <div className="ui-form-error">{saveError}</div>}
+          {saveError && (
+            <div className="ui-form-error">
+              {saveError}
+              {saveFix && (
+                <>
+                  {" "}
+                  <a href={saveFix.href} target="_blank" rel="noopener">{saveFix.text}</a>
+                </>
+              )}
+            </div>
+          )}
         </div>
       </Modal>
     );
@@ -381,7 +401,17 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
         <PeopleTab m={model} />
       </div>
 
-      {saveError && <div className="ui-form-error">{saveError}</div>}
+      {saveError && (
+            <div className="ui-form-error">
+              {saveError}
+              {saveFix && (
+                <>
+                  {" "}
+                  <a href={saveFix.href} target="_blank" rel="noopener">{saveFix.text}</a>
+                </>
+              )}
+            </div>
+          )}
     </Modal>
   );
 }
@@ -537,6 +567,7 @@ function AccessTab({ m }: { m: FormModel }) {
             <Badge variant="green">Active</Badge>
             <span>{audience} can use your access</span>
           </div>
+          <RunsAsLines entries={latest.delegatedAs} />
           <div className="space-share-note">
             <span className="space-share-choice-label">
               Lends {count} {count === 1 ? "tool" : "tools"} across {apps} {apps === 1 ? "app" : "apps"}, with any input
@@ -553,7 +584,11 @@ function AccessTab({ m }: { m: FormModel }) {
             <span>Viewers cannot use this Space until you confirm</span>
           </div>
           <div className="space-warn-box" role="note">
-            <p className="space-warn-title">The tool list changed. Review and confirm to resume.</p>
+            <p className="space-warn-title">
+              {latest.delegation_off?.reason === "account_changed"
+                ? "The account this Space runs as changed. Review and confirm to resume."
+                : "The tool list changed. Review and confirm to resume."}
+            </p>
             {m.notice && <p className="space-warn-text"><strong>{m.notice}</strong></p>}
             <p className="space-warn-text">Delegation is paused. {LENT}</p>
             {widening && <p className="space-warn-text"><strong>{WIDEN}</strong></p>}

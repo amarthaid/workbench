@@ -74,6 +74,11 @@ export default function Home() {
     return new Set(rows.filter((c) => c.connected).map((c) => c.name));
   }, [connectionsData]);
 
+  const accountCounts = useMemo(() => {
+    const rows: { name: string; accounts?: number }[] = connectionsData?.connections ?? [];
+    return new Map(rows.map((c) => [c.name, c.accounts ?? 0] as [string, number]));
+  }, [connectionsData]);
+
   // Connectable apps lead, then custom apps, built-in tools last, so the few tiles shown are the useful ones.
   const connectedApps = integrations.filter((i) => connectedNames.has(i.name)).sort(compareApps);
   const appsError = registryIsError || connectionsIsError;
@@ -153,6 +158,7 @@ export default function Home() {
                     key={i.name}
                     integration={i}
                     connected
+                    accounts={accountCounts.get(i.name)}
                     busy={false}
                     onOpen={() => navigate(`/apps/${i.name}`)}
                     onConnect={() => {}}

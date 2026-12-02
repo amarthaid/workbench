@@ -9,6 +9,8 @@ interface AuthUser {
   isAdmin?: boolean;
   /** False when an admin's custom-app policy excludes this user. */
   canCreateCustomApps?: boolean;
+  /** More than one account per integration is on. Absent (older server) means off. */
+  multiAccountEnabled?: boolean;
 }
 
 interface AuthContextType {

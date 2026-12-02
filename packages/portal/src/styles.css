@@ -2287,3 +2287,10 @@ button.wb-app-cell-link:focus-visible { outline: none; }
   .waiting-step[data-status="declined"] .waiting-line { background: repeating-linear-gradient(180deg, var(--border-strong) 0 4px, transparent 4px 8px); }
 }
 @keyframes waiting-drift-v { to { background-position: 0 8px; } }
+
+/* --- Accounts (more than one account per app) --- */
+.wb-accounts-note { padding: var(--s-8) var(--s-16) 0; margin: 0; }
+.wb-accounts-error { padding: var(--s-8) var(--s-16) 0; }
+.wb-account-choices { border: 0; margin: var(--s-12) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--s-8); }
+.wb-account-choice { display: flex; align-items: center; gap: var(--s-8); font-size: 14px; color: var(--text); cursor: pointer; }
+.space-runs-as { margin: 0; }

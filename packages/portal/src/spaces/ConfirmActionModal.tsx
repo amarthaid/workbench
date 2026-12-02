@@ -65,6 +65,7 @@ export function ConfirmActionModal({
               behalf.
             </p>
           )}
+          {request.account && <p className="space-muted">Runs as {request.account}</p>}
           {request.description && <p className="space-muted">{request.description}</p>}
           {entries && entries.length > 0 ? (
             <dl className="space-confirm-args">

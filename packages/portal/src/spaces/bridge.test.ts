@@ -481,6 +481,28 @@ describe("delegated access", () => {
     expect((await space.send("me").reply).ok).toBe(true);
   });
 
+  it("ACCOUNT_REQUIRED raises a banner for the integration and keeps the bridge running", async () => {
+    const onAccountRequired = vi.fn();
+    const { space, api } = started({ onAccountRequired });
+    api.call.mockRejectedValueOnce(
+      new SpaceApiError(409, { code: "ACCOUNT_REQUIRED", message: "Choose a default account in Settings.", integration: "github" })
+    );
+    const r = await space.send("call", { integration: "github", tool: "list_prs" }).reply;
+    expect(r.error).toMatchObject({ code: "ACCOUNT_REQUIRED", message: "Choose a default account in Settings." });
+    expect(onAccountRequired).toHaveBeenCalledWith("github", "Choose a default account in Settings.");
+    expect((await space.send("me").reply).ok).toBe(true);
+  });
+
+  it("a confirmation names the account when the person has a choice", async () => {
+    const confirm = vi.fn(async (_r: ConfirmRequest) => true);
+    const { space } = started({
+      confirm,
+      getSpace: () => ({ ...SPACE, runsAs: [{ integration: "github", integrationName: "GitHub", label: "Work" }] }),
+    });
+    await space.send("call", { integration: "github", tool: "merge_pr" }).reply;
+    expect(confirm.mock.calls[0][0].account).toBe("Work");
+  });
+
   it("a delegated NOT_CONNECTED names the owner, with no connect banner", async () => {
     const onOwnerNotConnected = vi.fn();
     const { space, api, opts } = started({ getSpace: () => DELEGATED, onOwnerNotConnected });

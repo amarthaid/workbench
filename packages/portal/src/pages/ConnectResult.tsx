@@ -6,7 +6,7 @@ import IntegrationLogo from "../components/IntegrationLogo";
 import { ConnectPair } from "../components/ConnectPair";
 import { BrandLockup } from "../components/BrandMark";
 
-type Status = "ok" | "denied" | "expired" | "failed";
+type Status = "ok" | "denied" | "expired" | "failed" | "mismatch";
 
 const COPY: Record<Status, { title: string; detail: string }> = {
   ok: {
@@ -21,6 +21,11 @@ const COPY: Record<Status, { title: string; detail: string }> = {
     title: "Connect link expired",
     detail: "A connect link works once, and not for long. Ask your agent for a new one.",
   },
+  mismatch: {
+    title: "Different account",
+    detail:
+      "The account you signed in with is a different one than the one you are reconnecting. Nothing was changed. Sign in with the same account, or add this one as a new account instead.",
+  },
   failed: {
     title: "Connection failed",
     detail: "Something went wrong finishing the handshake. Try again, or check the workbench logs.",
@@ -31,13 +36,24 @@ const COPY: Record<Status, { title: string; detail: string }> = {
 // would let a truncated or hand-edited URL claim success the server never
 // reported.
 function readStatus(raw: string | null): Status {
-  return raw === "ok" || raw === "denied" || raw === "expired" ? raw : "failed";
+  return raw === "ok" || raw === "denied" || raw === "expired" || raw === "mismatch" ? raw : "failed";
 }
 
 export default function ConnectResult() {
   const { integration = "" } = useParams();
   const [search] = useSearchParams();
   const status = readStatus(search.get("status"));
+  // Only sent when more than one account per app is on: which account the flow
+  // ended on, and whether it was already connected. The app page asks the
+  // person to name a newly added account.
+  const account = search.get("account");
+  const existing = search.get("existing");
+  const backQuery =
+    status === "ok" && account
+      ? existing === "1"
+        ? "?refreshed=1"
+        : `?added=${encodeURIComponent(account)}`
+      : "";
 
   // Read once, on mount, and clear: the marker describes how this tab arrived,
   // and leaving it set would mislabel a later visit made from inside the portal.
@@ -80,7 +96,7 @@ export default function ConnectResult() {
         {fromLink ? (
           <p className="connect-result-cta">You can close this tab and return to your agent.</p>
         ) : (
-          <Link className="ui-button ui-button-outline ui-button-md" to={`/apps/${integration}`}>
+          <Link className="ui-button ui-button-outline ui-button-md" to={`/apps/${integration}${backQuery}`}>
             Back to {label}
           </Link>
         )}

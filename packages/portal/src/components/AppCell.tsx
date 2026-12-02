@@ -7,12 +7,15 @@ import IntegrationLogo from "./IntegrationLogo";
 export function AppCell({
   integration: i,
   connected,
+  accounts,
   busy,
   onOpen,
   onConnect,
 }: {
   integration: IntegrationSummary;
   connected: boolean;
+  /** How many accounts are connected. Only a count above one changes the chip. */
+  accounts?: number;
   busy: boolean;
   onOpen: () => void;
   onConnect: () => void;
@@ -40,7 +43,7 @@ export function AppCell({
     i.authType === "none" ? (
       <Badge variant="neutral">Built-in</Badge>
     ) : connected ? (
-      <Badge variant="green">Connected</Badge>
+      <Badge variant="green">{accounts !== undefined && accounts > 1 ? `Connected (${accounts})` : "Connected"}</Badge>
     ) : configured ? (
       <Button size="xs" variant="outline" disabled={busy} aria-label={`Connect ${label}`} onClick={onConnect}>
         {busy ? "…" : "Connect"}
