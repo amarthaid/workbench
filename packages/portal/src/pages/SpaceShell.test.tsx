@@ -236,8 +236,8 @@ describe("SpaceShell", () => {
       const iframe = await frame();
       expect(grantSpaceConsent).toHaveBeenCalledWith("pr-timeline", "h1");
       expect(iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
-      // Only what an allowed embed (a video player) needs; never camera, microphone or location.
-      expect(iframe.getAttribute("allow")).toBe("fullscreen; autoplay; encrypted-media; picture-in-picture");
+      // Nothing nested loads inside a Space (video plays in the portal player), so nothing is delegated.
+      expect(iframe.getAttribute("allow")).toBe("");
       expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
       expect(iframe.getAttribute("src")).toBe("/s/pr-timeline/app/sig-abc/");
     });
