@@ -255,6 +255,8 @@ async function identifyAccount(
   tokenData: TokenData,
   tokenResponse: Record<string, unknown>
 ): Promise<IntegrationIdentity | null> {
+  // No identity, and so no extra provider call, while multiple accounts are off.
+  if (!config.MULTI_ACCOUNT_ENABLED) return null;
   const integ = registry.getIntegration(integration);
   if (!integ?.identify) return null;
   let parsedConfig: Record<string, unknown> = {};

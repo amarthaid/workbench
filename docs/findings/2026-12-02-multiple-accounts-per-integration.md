@@ -26,8 +26,11 @@ advisory lock, adds the new key, then drops the old one by looking it up.
 - Refresh writes with an UPDATE by id. An upsert let a disconnect during a refresh
   recreate the removed account.
 - Identity: a plugin `identify` hook (Slack, the seven Google integrations, GitHub)
-  returns `{ remoteId, label }` after the token exchange. Slack is team plus user, so
-  two people in one workspace are two accounts. A reconnect that returns a different
+  returns `{ remoteId, label }` after the token exchange, and only runs with the flag on
+  (off: no extra provider call, nothing recorded). The identity is something that
+  cannot be reassigned: Slack is team plus user (two people in one workspace are two
+  accounts), GitHub is the numeric account id, Google is the OIDC `sub`; the login or
+  email is only the label. No subject, no identity. A reconnect that returns a different
   `remoteId` is refused; one that cannot be verified succeeds and pauses the delegated
   Spaces pinned to it. Google gets `select_account` when the person already has one.
 - `account` is a literal sibling of `tool` and `args` (a query parameter or header on
@@ -44,6 +47,40 @@ advisory lock, adds the new key, then drops the old one by looking it up.
   pauses the Space, and changing the owner's default never changes a pin. Viewers are
   shown a label only when the owner typed it (`label_custom`), never an identity-derived
   one such as an email.
+
+## Hardening from the independent review
+
+- **A pause is durable.** Pausing a delegated Space (a reconnect that came back as
+  another account or could not be verified, or an API key replaced in place) sets
+  `spaces.delegate_accounts_state = 'paused'`. The startup backfill only touches Spaces
+  whose state is null (never pinned), so a restart cannot quietly re-pin a paused
+  Space; only the owner's confirm in the portal re-pins it and sets the state to
+  `pinned`. A pin created without an identity pauses once the row later gains one.
+- **Several accounts are portal-only to change.** With the flag on and two or more
+  accounts for an integration, deleting the connection, the API-key connect route and
+  the cookie capture and import routes answer 403 `PORTAL_SESSION_REQUIRED` to an API
+  key or OAuth bearer. With one account, or the flag off, every credential that worked
+  before still does, so an agent can never move the default or remove an account.
+- **A label the person typed is never overwritten** by the provider's (adding an
+  account whose identity already exists refreshes the credential only), so an email
+  cannot reach viewers of a delegated Space through a re-add.
+- **Rolling deploy.** For this release a flow sets both the state-keyed and the old
+  per-integration binding cookie, and a token refresh takes both the old
+  `(user, integration)` lock key and the new connection key, so old and new workers
+  still contend for one grant. Drop both once no old worker can run.
+- **The swap runs once.** The SQLite rebuild only treats a real, non-partial UNIQUE
+  constraint on exactly `(user_id, integration)` as the old key; the partial indexes it
+  adds are not mistaken for it, so later boots rebuild nothing and a column added
+  afterwards does not abort startup.
+
+## Turning it on is one-way
+
+After the key swap, rolling the code back breaks old workers (their upsert names a
+constraint that no longer exists). Turning the flag off again with the new code is
+tolerated but not a supported way back: reads use the default row, or the oldest when
+none is the default; a connect or reconnect updates that row and adds none; a
+disconnect removes only that row; `account`, pins and `runsAs` are ignored. Extra
+accounts stay in the table, and delegated Space pins are not consulted while it is off.
 
 ## Not in this release
 

@@ -116,14 +116,16 @@ for (const backend of backends) {
     describe("flag off", () => {
       beforeEach(() => fresh(false));
 
-      it("overwrites the one row, recording identity when identify answers", async () => {
+      it("overwrites the one row and never calls identify or records an identity", async () => {
+        const spy = vi.fn(async () => ID_A);
+        identify = spy;
         const r1 = await (await flow("u1")).done();
-        expect(r1).toMatchObject({ account: "default", isDefault: true, existing: false, label: ID_A.label });
-        identify = async () => ID_B;
+        expect(r1).toMatchObject({ account: "default", isDefault: true, existing: false, label: null });
         await (await flow("u1")).done();
         const rows = await listAccounts("u1", "fakeoauth");
         expect(rows).toHaveLength(1);
-        expect(rows[0].remoteId).toBe(ID_B.remoteId);
+        expect(rows[0]).toMatchObject({ remoteId: null, label: null });
+        expect(spy).not.toHaveBeenCalled();
       });
 
       it("ignores intent entirely (no intent stored, no second row)", async () => {
@@ -265,6 +267,21 @@ for (const backend of backends) {
         const [a, b] = await Promise.all([flow("u1", { intent: "add" }), flow("u1", { intent: "add" })]);
         await Promise.all([a.done(), b.done()]);
         expect(await listAccounts("u1", "fakeoauth")).toHaveLength(1);
+      });
+    });
+
+    describe("flag turned back off with several accounts", () => {
+      it("a connect or reconnect updates the default row and adds none", async () => {
+        await fresh(true);
+        await (await flow("u1", { intent: "add" })).done();
+        identify = async () => ID_B;
+        await (await flow("u1", { intent: "add" })).done();
+        flag.MULTI_ACCOUNT_ENABLED = false;
+        const before = await listAccounts("u1", "fakeoauth");
+        const def = before.find((a) => a.isDefault)!;
+        const r = await (await flow("u1")).done();
+        expect(r.connectionId).toBe(def.id);
+        expect(await listAccounts("u1", "fakeoauth")).toHaveLength(2);
       });
     });
 

@@ -69,6 +69,14 @@ function lockKey(connectionId: number): string {
   return "refresh:" + crypto.createHash("sha256").update(`conn\0${connectionId}`).digest("hex").slice(0, 40);
 }
 
+// The key the previous release used, per (user, integration). For this release a
+// refresh takes BOTH, so a worker on the old code and one on the new code still
+// contend for the same grant during a rolling deploy. Drop it once no old worker
+// can be running.
+function legacyLockKey(userId: string, integration: string): string {
+  return "refresh:" + crypto.createHash("sha256").update(`${userId}\0${integration}`).digest("hex").slice(0, 40);
+}
+
 async function tryLock(key: string, userId: string): Promise<boolean> {
   const nowSec = Math.floor(nowMs() / 1000);
   // Take over a lock whose holder died without releasing it.
@@ -86,6 +94,14 @@ async function tryLock(key: string, userId: string): Promise<boolean> {
 
 async function unlock(key: string): Promise<void> {
   await db.run("DELETE FROM pending_auth WHERE state = ? AND integration = ?", [key, LOCK_SENTINEL]);
+}
+
+/** Old key first, then the connection key; if the second is taken, give the first back. */
+async function tryLockBoth(legacy: string, key: string, userId: string): Promise<boolean> {
+  if (!(await tryLock(legacy, userId))) return false;
+  if (await tryLock(key, userId)) return true;
+  await unlock(legacy);
+  return false;
 }
 
 async function callTokenEndpoint(connectionId: number, integration: string, data: TokenData): Promise<TokenData> {
@@ -163,6 +179,7 @@ export async function refreshToken(
   const connectionId = await resolveConnectionId(userId, integration, sel);
   if (connectionId === null) throw new TokenRefreshError(integration, "Not connected");
   const key = lockKey(connectionId);
+  const legacy = legacyLockKey(userId, integration);
   const running = inflight.get(key);
   if (running) return running;
 
@@ -175,7 +192,7 @@ export async function refreshToken(
       if (!current) throw new TokenRefreshError(integration, "Not connected");
       if (current.accessToken !== staleAccessToken && !isExpiring(current)) return current;
 
-      if (await tryLock(key, userId)) {
+      if (await tryLockBoth(legacy, key, userId)) {
         try {
           // Re-read under the lock: the previous holder may have finished
           // between our read and our insert.
@@ -184,6 +201,7 @@ export async function refreshToken(
           return await callTokenEndpoint(connectionId, integration, latest);
         } finally {
           await unlock(key);
+          await unlock(legacy);
         }
       }
 

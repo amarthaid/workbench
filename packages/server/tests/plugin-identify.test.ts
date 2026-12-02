@@ -39,8 +39,16 @@ describe("slack identify", () => {
 });
 
 describe("github identify", () => {
-  it("uses the lowercased login", async () => {
-    expect(await github.identify(ctx(json({ login: "Octo-Cat" })))).toEqual({ remoteId: "octo-cat", label: "Octo-Cat" });
+  it("uses the numeric account id as the identity and the login only as the label", async () => {
+    expect(await github.identify(ctx(json({ login: "Octo-Cat", id: 583231 })))).toEqual({ remoteId: "583231", label: "Octo-Cat" });
+  });
+  it("a renamed login keeps the same identity", async () => {
+    const a = await github.identify(ctx(json({ login: "old-name", id: 7 })));
+    const b = await github.identify(ctx(json({ login: "new-name", id: 7 })));
+    expect(a?.remoteId).toBe(b?.remoteId);
+  });
+  it("answers null without an id", async () => {
+    expect(await github.identify(ctx(json({ login: "octo" })))).toBeNull();
   });
   it("answers null on an error response", async () => {
     expect(await github.identify(ctx(json({}, 401)))).toBeNull();
@@ -49,12 +57,14 @@ describe("github identify", () => {
 
 describe("google identify (all seven integrations)", () => {
   for (const [name, m] of Object.entries({ gmail, drive, calendar, docs, sheets, slides, gemini })) {
-    it(`${name}: email, lowercased`, async () => {
-      expect(await m.identify(ctx(json({ email: "Dev@Example.com" })))).toEqual({ remoteId: "dev@example.com", label: "Dev@Example.com" });
+    it(`${name}: the subject is the identity, the email only the label`, async () => {
+      expect(await m.identify(ctx(json({ sub: "1098765", email: "Dev@Example.com" })))).toEqual({ remoteId: "1098765", label: "Dev@Example.com" });
     });
   }
   it("null without an email (grant lacks the scope)", async () => {
     expect(await gmail.identify(ctx(json({ error: "forbidden" }, 403)))).toBeNull();
     expect(await gmail.identify(ctx(json({})))).toBeNull();
+    // An email with no subject is no identity: addresses can be reassigned.
+    expect(await gmail.identify(ctx(json({ email: "dev@example.com" })))).toBeNull();
   });
 });
