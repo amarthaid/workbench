@@ -11,6 +11,8 @@ import { consume } from "./pending";
 import { getSpace, isValidSpaceName, spaceDir, touchSpace, walkFiles } from "./store";
 import { verifySig } from "./sig";
 import { SDK_SOURCE } from "./sdk";
+import { getSettings } from "../settings/instance-settings";
+import type { SpaceOrigin, SpaceOriginUse } from "../settings/space-origins";
 
 // The three path patterns the server owns under /s/. Everything else there,
 // including /s/<name> and /s/<name>/, belongs to the portal SPA (the shell).
@@ -38,20 +40,42 @@ export function spaceOrigins(): string[] {
   return out;
 }
 
-/** The exact Content-Security-Policy every Space file and the SDK carry. */
-export function spaceCsp(origins: readonly string[] = spaceOrigins()): string {
+/**
+ * The admin-trusted origins that open one use, minus any the policy already
+ * lists. They are appended to the fixed sources of a directive. Every entry was
+ * validated to header-safe characters on write and again when loaded.
+ */
+function trusted(list: readonly SpaceOrigin[], use: SpaceOriginUse, already: readonly string[]): string {
+  const out = list.filter((e) => e.uses.includes(use) && !already.includes(e.origin)).map((e) => e.origin);
+  return out.length ? ` ${out.join(" ")}` : "";
+}
+
+/**
+ * The exact Content-Security-Policy every Space file and the SDK carry. The
+ * trusted origins default to the current in-memory settings snapshot (no query
+ * per response). `connect-src`, `form-action`, `base-uri`, `default-src`,
+ * `frame-ancestors` and `sandbox` are never configurable. See
+ * docs/findings/2026-12-03-space-trusted-origins.md.
+ */
+export function spaceCsp(
+  origins: readonly string[] = spaceOrigins(),
+  trustedOrigins: readonly SpaceOrigin[] = getSettings().space_origins
+): string {
   const o = origins.join(" ");
+  const embed = trusted(trustedOrigins, "embed", origins);
+  const media = trusted(trustedOrigins, "media", origins);
+  const code = trusted(trustedOrigins, "code", origins);
   return [
     "sandbox allow-scripts allow-forms",
     "default-src 'none'",
-    `script-src 'self' ${o} 'unsafe-inline' 'unsafe-eval'`,
-    `style-src 'self' ${o} 'unsafe-inline'`,
-    `img-src 'self' ${o} data: blob:`,
-    `font-src 'self' ${o} data:`,
-    `media-src 'self' ${o} data: blob:`,
+    `script-src 'self' ${o} 'unsafe-inline' 'unsafe-eval'${code}`,
+    `style-src 'self' ${o} 'unsafe-inline'${code}`,
+    `img-src 'self' ${o} data: blob:${media}`,
+    `font-src 'self' ${o} data:${media}`,
+    `media-src 'self' ${o} data: blob:${media}`,
     "connect-src 'none'",
     "form-action 'none'",
-    "frame-src 'none'",
+    `frame-src ${embed.trim() || "'none'"}`,
     "base-uri 'none'",
     `frame-ancestors ${o}`,
   ].join("; ");

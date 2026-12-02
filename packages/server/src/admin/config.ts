@@ -7,12 +7,18 @@ import {
   saveSetting,
 } from "../settings/instance-settings";
 import { MAX_BLOCKED_DOMAINS, normaliseBlockedDomain } from "../settings/browser-blocklist";
+import {
+  normaliseSpaceOriginsInput,
+  type SpaceOrigin,
+  type SpaceOriginUse,
+} from "../settings/space-origins";
 import type { AdminActor } from "../api/admin-scope";
 
 export interface ConfigView {
   integrations: { name: string; display_name: string; enabled: boolean }[];
   browser_blocked_domains: string[];
   browser_allowed_domains: string[];
+  space_origins: SpaceOrigin[];
 }
 
 export type ConfigResult =
@@ -32,6 +38,7 @@ export function getConfigView(): ConfigView {
       .sort((a, b) => a.name.localeCompare(b.name)),
     browser_blocked_domains: getSettings().browser_blocked_domains,
     browser_allowed_domains: getSettings().browser_allowed_domains,
+    space_origins: getSettings().space_origins,
   };
 }
 
@@ -104,4 +111,63 @@ export async function setBrowserBlockedDomains(actor: AdminActor, body: unknown)
     success: true,
   });
   return { ok: true };
+}
+
+export type SpaceOriginsResult =
+  | { ok: true; space_origins: SpaceOrigin[] }
+  | { ok: false; status: 400; error: "invalid_body" | "invalid_origins"; message: string };
+
+const usesText = (uses: readonly SpaceOriginUse[]) => uses.join(",");
+
+/**
+ * Replace the whole list of Space trusted origins. Origins already stored keep
+ * their added_by and added_at (also when only their uses change); new ones are
+ * stamped with this admin and the time. One audit row per add, removal and
+ * change of uses. The whole list is sent, so this is not a read-modify-write of
+ * a shared value, but the stored list is re-read first so the stamps come from
+ * what is really stored, not from a snapshot up to a poll interval stale.
+ */
+export async function setSpaceOrigins(actor: AdminActor, body: unknown): Promise<SpaceOriginsResult> {
+  const input = (body as { origins?: unknown } | null | undefined)?.origins;
+  const parsed = normaliseSpaceOriginsInput(input);
+  if (!parsed.ok) return { ok: false, status: 400, error: parsed.error, message: parsed.message };
+
+  await loadSettings();
+  const current = new Map(getSettings().space_origins.map((e) => [e.origin, e]));
+  const now = Math.floor(Date.now() / 1000);
+  const next: SpaceOrigin[] = parsed.entries.map((e) => {
+    const prev = current.get(e.origin);
+    return prev
+      ? { origin: e.origin, uses: e.uses, added_by: prev.added_by, added_at: prev.added_at }
+      : { origin: e.origin, uses: e.uses, added_by: actor.email, added_at: now };
+  });
+
+  await saveSetting("space_origins", next, actor.userId);
+
+  const audit = (action: "SPACE_ORIGIN_ADD" | "SPACE_ORIGIN_REMOVE" | "SPACE_ORIGIN_UPDATE", tool: string, args: object) =>
+    auditLogger.log({ user_id: actor.userId, action, tool, args, success: true });
+  const kept = new Set(next.map((e) => e.origin));
+  for (const e of next) {
+    const prev = current.get(e.origin);
+    if (!prev) {
+      await audit("SPACE_ORIGIN_ADD", `admin.space-origins.add ${e.origin} uses=${usesText(e.uses)}`, {
+        origin: e.origin,
+        uses: e.uses,
+      });
+    } else if (usesText(prev.uses) !== usesText(e.uses)) {
+      await audit(
+        "SPACE_ORIGIN_UPDATE",
+        `admin.space-origins.update ${e.origin} uses=${usesText(e.uses)} was=${usesText(prev.uses)}`,
+        { origin: e.origin, uses: e.uses, previous_uses: prev.uses }
+      );
+    }
+  }
+  for (const [origin, prev] of current) {
+    if (kept.has(origin)) continue;
+    await audit("SPACE_ORIGIN_REMOVE", `admin.space-origins.remove ${origin} uses=${usesText(prev.uses)}`, {
+      origin,
+      uses: prev.uses,
+    });
+  }
+  return { ok: true, space_origins: getSettings().space_origins };
 }
