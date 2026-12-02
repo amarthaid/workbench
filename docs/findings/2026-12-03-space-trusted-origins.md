@@ -1,9 +1,9 @@
-# Space trusted origins: instance-wide, never connect-src, header-safe by construction
+# Space trusted origins: instance-wide, never connect-src, embeds played by the portal
 
 **Date:** 2026-12-03
 
 Spaces run under a fixed CSP (see [the bridge findings](2026-11-07-spaces-bridge.md)).
-Admins can now allow hosts through the `space_origins` instance setting. Four
+Admins can now allow hosts through the `space_origins` instance setting. Five
 decisions were not obvious.
 
 ## 1. Instance-wide, not per Space
@@ -20,7 +20,7 @@ viewer to approve again for something that is not a property of the Space.
 A host in `connect-src` lets a Space send a viewer's data anywhere the author likes
 and sidesteps the bridge, where every call is permissioned, rate limited and audited.
 The same reasoning keeps `form-action`, `base-uri`, `default-src`, `frame-ancestors`
-and `sandbox` fixed. The three uses map to `frame-src` (embed), `img-src`, `media-src`
+and `sandbox` fixed. The uses map to the portal's video player (embed, see 5), `img-src`, `media-src`
 and `font-src` (media), and `style-src` and `script-src` (code). Code is the dangerous
 one: a listed host runs script in every Space that can reach the bridge, so the admin
 UI warns, and path prefixes (`https://cdn.example.com/lib@1.2.3/`) let it be pinned.
@@ -47,3 +47,20 @@ settings snapshot, never the database. The admin write reloads the writer's snap
 at once; other workers pick it up on their next poll. Space files are
 `private, no-store`, so a removal applies on the next load. A Space that is already
 open keeps what it loaded.
+
+## 5. Embeds are not CSP: the portal plays them
+
+The first design mapped the `embed` use to `frame-src`. It does not work. A Space
+document is sandboxed without `allow-same-origin`, and every frame nested in it
+inherits those sandbox flags. Measured with a real YouTube player: with
+`allow-scripts allow-forms` the player never initialised, and it only did with
+`allow-same-origin`, which a Space must never have (it would give the page its
+real origin and break the isolation the bridge depends on). CSP was not the
+blocker, so widening `frame-src` cannot help.
+
+So `frame-src` is always `'none'`, and the `embed` use means something else: a Space
+calls `workbench.video.open(url)`, the bridge forwards `video.open`, and the portal
+shows the video in its own overlay, outside the sandbox, only for origins on the list
+with the `embed` use (`GET /api/spaces/embed-origins`, from the same snapshot). The
+viewer's browser contacts the host only after they press Play. A refused host rejects
+with `EMBED_NOT_ALLOWED`.
