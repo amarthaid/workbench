@@ -19,10 +19,12 @@ import {
   type SpaceDetail,
   type SpaceSharing,
   type SpaceTool,
+  fetchSpaceEmbedOrigins,
 } from "../spaces-api";
 import { createSpaceBridge, runsAsOwner, type ConfirmRequest } from "../spaces/bridge";
 import { RunsAsLines } from "../spaces/RunsAs";
 import { SpaceToolList } from "../spaces/ToolList";
+import { VideoPlayerModal, type PlayerVideo } from "../spaces/VideoPlayerModal";
 import { ConfirmActionModal } from "../spaces/ConfirmActionModal";
 import { SharingModal } from "../spaces/SharingModal";
 import { AskAccess } from "../spaces/AskAccess";
@@ -206,6 +208,8 @@ function SpaceRunner({
   const [menuOpen, setMenuOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [sharingOpen, setSharingOpen] = useState(false);
+  // One player at a time: a newer request replaces the open one.
+  const [video, setVideo] = useState<PlayerVideo | null>(null);
 
   // The Space is on screen: tell the server, which keeps my order in the gallery
   // and, for the owner, how many people have used it. Once per mount; it is
@@ -239,6 +243,8 @@ function SpaceRunner({
         kvDelete: (key) => deleteSpaceKv(name, key),
       },
       me: async () => ({ email: emailRef.current }),
+      embedOrigins: () => queryClient.fetchQuery({ queryKey: ["space-embed-origins"], queryFn: fetchSpaceEmbedOrigins, staleTime: 60_000 }),
+      openVideo: (v) => setVideo({ ...v }),
       confirm: (request) =>
         new Promise<boolean>((resolve) => {
           const p = { request, resolve };
@@ -390,6 +396,14 @@ function SpaceRunner({
         // player, outside this frame. So no browser feature is delegated to it.
         allow=""
         referrerPolicy="no-referrer"
+      />
+
+      <VideoPlayerModal
+        video={video}
+        onClose={() => {
+          setVideo(null);
+          frameRef.current?.focus();
+        }}
       />
 
       <ConfirmActionModal request={pending?.request ?? null} onAllow={() => settle(true)} onDeny={() => settle(false)} />
