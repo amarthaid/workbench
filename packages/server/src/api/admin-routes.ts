@@ -7,7 +7,7 @@ import { registerAdminApprovalRoutes } from "../approvals/routes";
 import { listUsers, disableUser, enableUser, revokeUserKey } from "../admin/users";
 import { searchAdminSpaces, listAdminSpaces } from "../admin/spaces";
 import { getUserPermissions, grantPermission, resetPermission } from "../admin/permissions";
-import { getConfigView, setIntegrationEnabled, setBrowserBlockedDomains } from "../admin/config";
+import { getConfigView, setIntegrationEnabled, setBrowserBlockedDomains, setSpaceOrigins } from "../admin/config";
 import { getInstanceInfo } from "../admin/instance";
 import { adminActivity, adminActivityPayload } from "../admin/activity";
 import { getConnectionStats } from "../admin/connections";
@@ -93,6 +93,11 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
       const result = await setBrowserBlockedDomains(adminActor(request), request.body);
       if (!result.ok) return reply.status(result.status).send({ error: result.error, invalid: result.invalid });
       return { ok: true };
+    });
+    scope.put<{ Body: unknown }>("/space-origins", async (request, reply) => {
+      const result = await setSpaceOrigins(adminActor(request), request.body);
+      if (!result.ok) return reply.status(result.status).send({ error: result.error, message: result.message });
+      return { space_origins: result.space_origins };
     });
     scope.get("/overview/stats", async () => getUsageStats());
     scope.get("/overview/top-tools", async () => getTopTools());

@@ -57,11 +57,14 @@ workbench.store.get(key): Promise<unknown | undefined>
 workbench.store.set(key, value): Promise<void>
 workbench.store.delete(key): Promise<void>
 workbench.store.keys(): Promise<string[]>
+workbench.video.open(url): Promise<{ opened: true }>
 ```
 
 `tool` is the fully-qualified name (`github_list_prs`) or its bare suffix (`list_prs`). The store is per viewer and per Space: at most 64 KiB per value and 256 KiB in total.
 
-Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
+`video.open` asks the portal to play a video over the page (YouTube, Vimeo, Google Drive, Loom, or any https host an admin allowed for video and embeds); it rejects with `EMBED_NOT_ALLOWED` for a host that is not allowed. Use an image with a click handler as the thumbnail.
+
+Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
 
 ## Example: a PR timeline
 

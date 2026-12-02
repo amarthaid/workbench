@@ -158,10 +158,22 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     },
   });
 
+  var video = Object.freeze({
+    // Asks the portal to play a video over the Space. Resolves { opened: true }
+    // once the viewer has the player open; the portal checks the host.
+    open: function (url) {
+      if (typeof url !== "string" || url.length < 1 || url.length > 2048 || url.indexOf("https://") !== 0) {
+        return invalid("url must be an https:// URL of at most 2048 characters");
+      }
+      return request("video.open", { url: url });
+    },
+  });
+
   var workbench = Object.freeze({
     call: call,
     me: function () { return request("me", {}); },
     store: store,
+    video: video,
     WorkbenchError: WorkbenchError,
   });
 

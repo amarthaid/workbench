@@ -1,6 +1,7 @@
 import { config } from "../config";
 import { db } from "../db";
 import { isHostBlockedBy, normaliseBlockedDomain } from "./browser-blocklist";
+import { parseSpaceOrigins, type SpaceOrigin } from "./space-origins";
 
 export interface InstanceSettings {
   disabled_integrations: string[];
@@ -8,12 +9,15 @@ export interface InstanceSettings {
   browser_blocked_domains: string[];
   /** Exceptions to the blocklist: the more specific entry wins, allow wins a tie. */
   browser_allowed_domains: string[];
+  /** Hosts every Space may load from, by use. Feeds the Space CSP. */
+  space_origins: SpaceOrigin[];
 }
 
 const DEFAULTS: InstanceSettings = {
   disabled_integrations: [],
   browser_blocked_domains: [],
   browser_allowed_domains: [],
+  space_origins: [],
 };
 
 // The registry and the request path read these synchronously, so they read a
@@ -70,11 +74,12 @@ export async function loadSettings(): Promise<void> {
     disabled_integrations: parseDisabled(byKey.get("disabled_integrations")),
     browser_blocked_domains: parseBlockedDomains(byKey.get("browser_blocked_domains")),
     browser_allowed_domains: parseBlockedDomains(byKey.get("browser_allowed_domains")),
+    space_origins: parseSpaceOrigins(parseJson(byKey.get("space_origins"))),
   };
 }
 
 export async function saveSetting(
-  key: "disabled_integrations" | "browser_blocked_domains" | "browser_allowed_domains",
+  key: "disabled_integrations" | "browser_blocked_domains" | "browser_allowed_domains" | "space_origins",
   value: unknown,
   updatedBy: string
 ): Promise<void> {

@@ -114,6 +114,36 @@ describe("Space SDK", () => {
     ]);
   });
 
+  it("video.open sends one video.open request and resolves with the answer", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell(() => ({ ok: true, result: { opened: true } }));
+    dispatch(handshake(parent, s.port2));
+    expect(typeof win.workbench.video.open).toBe("function");
+    expect(await win.workbench.video.open("https://www.youtube.com/watch?v=abc")).toEqual({ opened: true });
+    expect(s.seen.map((m) => [m.type, m.payload])).toEqual([["video.open", { url: "https://www.youtube.com/watch?v=abc" }]]);
+  });
+
+  it("video.open rejects with the bridge error", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell(() => ({ ok: false, error: { code: "EMBED_NOT_ALLOWED", message: "host not allowed" } }));
+    dispatch(handshake(parent, s.port2));
+    await expect(win.workbench.video.open("https://nope.example.com/v")).rejects.toMatchObject({
+      code: "EMBED_NOT_ALLOWED",
+      message: "host not allowed",
+    });
+  });
+
+  it("video.open validates locally, with no round trip", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell(() => ({ ok: true, result: { opened: true } }));
+    dispatch(handshake(parent, s.port2));
+    for (const bad of [undefined, null, 5, {}, "", "http://a.example.com/v", "javascript:alert(1)", "//a.example.com/v", "https:/x", "https://a.example.com/" + "x".repeat(2048)]) {
+      await expect(win.workbench.video.open(bad)).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    }
+    await win.workbench.video.open("https://a.example.com/" + "x".repeat(2048 - 22));
+    expect(s.seen).toHaveLength(1);
+  });
+
   it("rejects bad input locally with INVALID_ARGS", async () => {
     const { win } = load();
     await expect(win.workbench.call("", "x")).rejects.toMatchObject({ code: "INVALID_ARGS" });

@@ -28,6 +28,7 @@ describe("instance settings", () => {
       disabled_integrations: [],
       browser_blocked_domains: [],
       browser_allowed_domains: [],
+      space_origins: [],
     });
     expect(isIntegrationDisabled("acme")).toBe(false);
   });
