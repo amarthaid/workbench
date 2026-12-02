@@ -1,0 +1,24 @@
+/* Admin Config: trusted origins for Spaces. Shared tokens only, no shadows. */
+.origins-stack { display: grid; gap: var(--s-16); width: 100%; min-width: 0; }
+.origins-intro { margin: 0; color: var(--text-2); font-size: 13px; max-width: 72ch; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-8); }
+.origins-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.origins-entry { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4) var(--s-12); padding: var(--s-8) var(--s-12); min-height: 40px; }
+.origins-entry + .origins-entry { border-top: 1px solid var(--border); }
+.origins-entry-origin { font-family: var(--font-mono, ui-monospace, monospace); font-size: 13px; overflow-wrap: anywhere; flex: 1 1 220px; min-width: 0; }
+.origins-entry-meta { font-size: 12px; color: var(--text-3); }
+.origins-empty { margin: 0; padding: var(--s-12); border: 1px dashed var(--border-strong); border-radius: var(--radius); font-size: 13px; color: var(--text-3); }
+.origins-uses { display: flex; flex-wrap: wrap; gap: var(--s-4); }
+.origins-chip { appearance: none; font: inherit; font-size: 12px; padding: 2px var(--s-8); border: 1px solid var(--border); border-radius: var(--radius);
+  background: transparent; color: var(--text-3); cursor: pointer; }
+.origins-chip:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text-2); }
+.origins-chip:disabled { opacity: 0.6; cursor: default; }
+.origins-chip.is-on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.origins-chip.is-on.is-risk { background: var(--warn-soft); border-color: var(--warn-line); color: var(--warn); }
+.origins-chip:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.origins-add { display: grid; gap: var(--s-8); }
+.origins-add-row { display: flex; flex-wrap: wrap; gap: var(--s-8); }
+.origins-add-row .ui-input { flex: 1 1 280px; width: auto; min-width: 0; font-family: var(--font-mono, ui-monospace, monospace); font-size: 13px; }
+.origins-warn { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-8); font-size: 13px; color: var(--text-2); }
+.origins-error { margin: 0; font-size: 12px; color: var(--danger); }
+
+.origins-help { margin: 0; font-size: 12px; color: var(--text-3); }

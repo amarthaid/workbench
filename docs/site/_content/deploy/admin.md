@@ -98,10 +98,16 @@ can approve. Turning the setting on does not change existing accounts.
 
 ## Instance config
 
-The **Config** tab holds two instance-wide settings:
+The **Config** tab holds three instance-wide settings:
 
 - **Integrations:** turn an integration off for every user. It disappears from tool search, schema lookup and execution, the REST endpoint and the connect flow. Existing connections are kept, and turning it back on restores everything.
 - **Browser blocked domains:** domains that agent browser tabs may not load, one per line. A plain entry also blocks its subdomains; a `*.example.com` entry blocks only the subdomains, not `example.com` itself. A second list holds **exceptions**: hosts to allow even though a block entry matches. The more specific entry wins and an exception wins a tie, so block `*.prod.example.com` plus exception `x.prod.example.com` allows only `x.prod.example.com` (and its subdomains) among the prod hosts. Entries in both lists are normalised (lowercased, a trailing dot dropped, a pasted URL reduced to its host, international names to punycode), and an entry that is not a hostname or IP rejects the save and is named in the error. Every HTTP(S) request is checked, not just navigations; WebSocket connections are not. See [Browser](../integrations/browser.md).
+- **Space trusted origins:** the outside hosts that Spaces may load from. A Space page normally loads nothing from outside the workbench; this list is the one place an admin opens a host, for every Space at once. Each host is an https origin, or an origin with a path prefix such as `https://cdn.example.com/chart.js@4.4.1/`; wildcards, credentials, query strings and fragments are rejected. Mark what each host is allowed for:
+  - **Video and embeds** lets a Space show a video from that host. The Space asks the portal to play a link (for example a YouTube, Vimeo, Google Drive or Loom link), and the portal plays it in its own player, outside the Space, only when the host is on this list. The viewer sees the host name and presses Play first, so nothing loads from the host until they do. Nothing from these hosts ever loads inside the Space itself.
+  - **Images, media, fonts** lets a Space load pictures, audio, video and fonts from that host.
+  - **Styles and scripts** lets that host run code and apply styles inside every Space. Allow it only for a vetted CDN, pinned to a versioned path. Adding a host with this use, and turning it on for an existing host, asks for a confirmation.
+
+  Every change saves at once, and each add, removal and change of use is recorded in the audit log. Removing a host (which also asks for a confirmation) takes effect on each Space's next load; a Space that is already open keeps what it loaded until it is reopened. A listed host can see the IP address of anyone who opens a Space that loads from it. Network requests from a Space (fetch, XHR, WebSocket) are never allowed, whatever the list says.
 
 Changes apply at once in the process that handled the request. Other workers and pods pick them up within `INSTANCE_SETTINGS_POLL_SECONDS` (default 5), so allow that long before assuming a change is everywhere. OAuth client secrets are not editable here; they stay in environment variables.
 

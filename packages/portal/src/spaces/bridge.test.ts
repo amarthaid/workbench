@@ -59,6 +59,8 @@ function setup(overrides: Partial<BridgeOptions> = {}) {
     api,
     me: vi.fn(async () => ({ email: "dev@example.com" })),
     confirm: vi.fn(async () => true),
+    embedOrigins: vi.fn(async () => ["https://www.youtube-nocookie.com"]),
+    openVideo: vi.fn(),
     onNotConnected: vi.fn(),
     onConsentRequired: vi.fn(),
     onPaused: vi.fn(),
@@ -544,3 +546,67 @@ describe("delegated access", () => {
   });
 });
 
+
+describe("video.open", () => {
+  const YT = "https://www.youtube.com/watch?v=dQw4w9WgXcQ";
+
+  it("maps the link, checks the admin list and opens the player", async () => {
+    const { space, opts } = started();
+    const r = await space.send("video.open", { url: YT }).reply;
+    expect(r).toMatchObject({ ok: true, result: { opened: true } });
+    expect(opts.openVideo).toHaveBeenCalledWith({
+      url: "https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ",
+      provider: "youtube",
+      host: "www.youtube-nocookie.com",
+    });
+  });
+
+  it("refuses a host the admin has not allowed, naming it", async () => {
+    const { space, opts } = started({ embedOrigins: vi.fn(async () => []) });
+    const r = await space.send("video.open", { url: "https://vimeo.com/76979871" }).reply;
+    expect(r).toMatchObject({
+      ok: false,
+      error: { code: "EMBED_NOT_ALLOWED", message: "An admin has not allowed videos from player.vimeo.com." },
+    });
+    expect(opts.openVideo).not.toHaveBeenCalled();
+  });
+
+  it("accepts a generic https link only when its origin is listed", async () => {
+    const { space, opts } = started({ embedOrigins: vi.fn(async () => ["https://media.example.com/videos/"]) });
+    const ok = await space.send("video.open", { url: "https://media.example.com/videos/a.mp4" }).reply;
+    expect(ok).toMatchObject({ ok: true });
+    const no = await space.send("video.open", { url: "https://media.example.com/other/a.mp4" }).reply;
+    expect(no).toMatchObject({ ok: false, error: { code: "EMBED_NOT_ALLOWED" } });
+    expect(opts.openVideo).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([[undefined], [null], ["https://x.example"], [{ url: 5 }], [{}], [{ url: "http://www.youtube.com/watch?v=dQw4w9WgXcQ" }], [{ url: "javascript:alert(1)" }]])(
+    "rejects payload %j as INVALID_ARGS",
+    async (payload) => {
+      const { space, opts } = started();
+      const r = await space.send("video.open", payload).reply;
+      expect(r).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
+      expect(opts.openVideo).not.toHaveBeenCalled();
+    }
+  );
+
+  it("says the link is not one the player can show", async () => {
+    const { space } = started();
+    const r = await space.send("video.open", { url: "https://www.youtube.com/" }).reply;
+    expect(r).toMatchObject({ ok: false, error: { code: "INVALID_ARGS", message: "Not a link the player can show" } });
+  });
+
+  it("rejects an over-long link", async () => {
+    const { space } = started();
+    const r = await space.send("video.open", { url: "https://media.example.com/" + "a".repeat(2100) }).reply;
+    expect(r).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
+  });
+
+  it("is not a confirmation and does not count towards the pause limit", async () => {
+    const { space, opts } = started();
+    for (let i = 0; i < MAX_CONFIRMATIONS + 2; i++) await space.send("video.open", { url: YT }).reply;
+    expect(opts.confirm).not.toHaveBeenCalled();
+    expect(opts.onPaused).not.toHaveBeenCalled();
+    expect(opts.openVideo).toHaveBeenCalledTimes(MAX_CONFIRMATIONS + 2);
+  });
+});

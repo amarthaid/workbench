@@ -10,6 +10,7 @@
 // load is treated as a navigation and stops the bridge.
 
 import { runsAsText } from "./RunsAs";
+import { isAllowedEmbed, toEmbedUrl } from "./video";
 import { SpaceApiError, type DelegationOff, type SpaceCallBody, type SpaceDetail, type SpaceErrorBody, type SpaceTool } from "../spaces-api";
 
 export interface FrameLike {
@@ -53,6 +54,10 @@ export interface BridgeOptions {
   me(): Promise<{ email: string }>;
   /** Show the confirm modal. Called one at a time; resolves true on Allow. */
   confirm(request: ConfirmRequest): Promise<boolean>;
+  /** Origins the admin has allowed for embeds (the `embed` use). */
+  embedOrigins(): Promise<string[]>;
+  /** Show the portal's own player for an allowed video. A newer request replaces an open player. */
+  openVideo(video: { url: string; provider: string; host: string }): void;
   onNotConnected?(integration: string, integrationName: string): void;
   /**
    * NOT_CONNECTED on a delegated call: the owner's connection is missing.
@@ -256,12 +261,31 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     return payload.key;
   }
 
+  const MAX_VIDEO_URL = 2048;
+
+  async function runVideoOpen(payload: unknown): Promise<{ opened: true }> {
+    if (!isObject(payload) || typeof payload.url !== "string" || payload.url.length < 1 || payload.url.length > MAX_VIDEO_URL) {
+      fail("INVALID_ARGS", "video.open needs { url } (an https link, up to 2048 characters)");
+    }
+    const target = toEmbedUrl(payload.url);
+    if (!target) fail("INVALID_ARGS", "Not a link the player can show");
+    const host = new URL(target.url).hostname.toLowerCase();
+    const allowed = await opts.embedOrigins().catch(() => [] as string[]);
+    if (!isAllowedEmbed(target.url, allowed)) {
+      fail("EMBED_NOT_ALLOWED", `An admin has not allowed videos from ${host}.`);
+    }
+    opts.openVideo({ url: target.url, provider: target.provider, host });
+    return { opened: true };
+  }
+
   async function dispatch(type: string, payload: unknown): Promise<unknown> {
     switch (type) {
       case "call":
         return runCall(payload);
       case "me":
         return opts.me();
+      case "video.open":
+        return runVideoOpen(payload);
       case "kv.get":
         return opts.api.kvGet(keyOf(payload));
       case "kv.set": {

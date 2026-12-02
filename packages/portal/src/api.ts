@@ -1142,6 +1142,18 @@ export interface AdminConfig {
   integrations: { name: string; display_name: string; enabled: boolean }[];
   browser_blocked_domains: string[];
   browser_allowed_domains: string[];
+  /** Hosts every Space may load from. Absent on an older server: treat as empty. */
+  space_origins?: SpaceOrigin[];
+}
+
+export type SpaceOriginUse = "embed" | "media" | "code";
+
+export interface SpaceOrigin {
+  origin: string;
+  uses: SpaceOriginUse[];
+  added_by: string | null;
+  /** Unix seconds. */
+  added_at: number | null;
 }
 
 export const fetchAdminConfig = () => adminGet<AdminConfig>("/api/admin/config", "config");
@@ -1152,6 +1164,28 @@ export const setAdminIntegrationEnabled = (name: string, enabled: boolean) =>
 export const setAdminBrowserBlockedDomains = (domains: string[], allowed?: string[]) =>
   adminPut("/api/admin/config/browser-blocked-domains", allowed === undefined ? { domains } : { domains, allowed });
 
+/**
+ * Replaces the whole list. A 400 carries a message the admin can act on
+ * (`{ error }`), which is shown verbatim.
+ */
+export async function setAdminSpaceOrigins(origins: { origin: string; uses: SpaceOriginUse[] }[]): Promise<SpaceOrigin[]> {
+  const res = await fetch(`${API_URL}/api/admin/space-origins`, {
+    method: "PUT",
+    headers: getHeaders(),
+    body: JSON.stringify({ origins }),
+  });
+  if (res.status === 400) {
+    // The server answers { error: "invalid_origins", message: "entry 2 ...: ..." }: the message is the readable part.
+    const body = (await res.json().catch(() => ({}))) as { error?: unknown; message?: unknown };
+    const text = [body.message, body.error].find((v): v is string => typeof v === "string" && v.length > 0);
+    throw new Error(text ?? "Action failed");
+  }
+  await throwIfAdminActionFailed(res);
+  const body = (await res.json().catch(() => ({}))) as
+    | { space_origins?: SpaceOrigin[]; origins?: SpaceOrigin[] }
+    | SpaceOrigin[];
+  return Array.isArray(body) ? body : body.space_origins ?? body.origins ?? [];
+}
 
 // ─── Multiple accounts per integration ─────────────────────────────────────
 // Portal session only on the server. Everything here is inert unless the

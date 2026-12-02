@@ -17,6 +17,7 @@ vi.mock("../spaces-api", async (importOriginal) => {
     grantSpaceConsent: vi.fn(async () => undefined),
     revokeSpaceConsent: vi.fn(async () => undefined),
     callSpaceTool: vi.fn(async () => ({ prs: ["#1"] })),
+    fetchSpaceEmbedOrigins: vi.fn(async () => ["https://www.youtube-nocookie.com"]),
     fetchSpaceKvKeys: vi.fn(async () => []),
     fetchSpaceKv: vi.fn(async () => undefined),
     putSpaceKv: vi.fn(async () => undefined),
@@ -38,6 +39,7 @@ import {
   SpaceApiError,
   callSpaceTool,
   fetchSpace,
+  fetchSpaceEmbedOrigins,
   grantSpaceConsent,
   recordSpaceOpen,
   revokeSpaceConsent,
@@ -124,6 +126,35 @@ async function handshake() {
   };
   return { iframe, post, send };
 }
+
+describe("SpaceShell video.open", () => {
+  const link = { url: "https://youtu.be/dQw4w9WgXcQ" };
+
+  it("shows the portal player as a facade, and only creates its frame on Play", async () => {
+    vi.mocked(fetchSpace).mockResolvedValue(connectedSpace());
+    renderShell();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    const { send } = await handshake();
+    expect(await send("video.open", link)).toMatchObject({ ok: true, result: { opened: true } });
+    const dialog = await screen.findByRole("dialog", { name: "Video" });
+    expect(dialog.querySelector("iframe")).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Play" }));
+    expect(dialog.querySelector("iframe")?.getAttribute("src")).toBe("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ");
+    expect(fetchSpaceEmbedOrigins).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses a host that is not allowed and shows no player", async () => {
+    vi.mocked(fetchSpace).mockResolvedValue(connectedSpace());
+    renderShell();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    const { send } = await handshake();
+    expect(await send("video.open", { url: "https://vimeo.com/76979871" })).toMatchObject({
+      ok: false,
+      error: { code: "EMBED_NOT_ALLOWED" },
+    });
+    expect(screen.queryByRole("dialog", { name: "Video" })).not.toBeInTheDocument();
+  });
+});
 
 describe("SpaceShell", () => {
   it("shows a loading state first", () => {
@@ -236,6 +267,7 @@ describe("SpaceShell", () => {
       const iframe = await frame();
       expect(grantSpaceConsent).toHaveBeenCalledWith("pr-timeline", "h1");
       expect(iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+      // Nothing nested loads inside a Space (video plays in the portal player), so nothing is delegated.
       expect(iframe.getAttribute("allow")).toBe("");
       expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
       expect(iframe.getAttribute("src")).toBe("/s/pr-timeline/app/sig-abc/");
