@@ -13,6 +13,7 @@ import { DataTable } from "../ui/DataTable";
 import { EmptyState } from "../ui/EmptyState";
 import { Modal } from "../ui/Modal";
 import { ADMIN_STALE_MS, CardBody } from "./CardBody";
+import { SpaceOriginsCard } from "./SpaceOriginsCard";
 
 type Row = AdminConfig["integrations"][number];
 
@@ -109,6 +110,8 @@ export default function ConfigTab() {
           onError={onError}
         />
       )}
+
+      {data && <SpaceOriginsCard origins={data.space_origins ?? []} onSaved={refresh} />}
 
       <Modal
         open={confirm !== null}
