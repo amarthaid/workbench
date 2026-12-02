@@ -247,6 +247,7 @@ to `https://gitlab.com` — the same tools work against a self-hosted instance.
 | `google_sheets_write` | Overwrite a range |
 | `google_sheets_append` | Append rows |
 | `google_sheets_create` | Create a spreadsheet |
+| `google_sheets_add_sheet` | Add a tab to a spreadsheet |
 | `google_sheets_search` | Find spreadsheets |
 
 ## google-slides

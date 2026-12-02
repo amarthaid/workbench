@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { searchSheets, appendSheet, readSheet, writeSheet } from "../../plugins/google-sheets/tools/sheets";
+import { searchSheets, appendSheet, readSheet, writeSheet, addSheet } from "../../plugins/google-sheets/tools/sheets";
 import { listEvents, listCalendars, freeBusy } from "../../plugins/google-calendar/tools/calendar";
 import { listFiles } from "../../plugins/google-drive/tools/drive";
 
@@ -330,5 +330,46 @@ describe("google_drive_list shaping", () => {
     const { ctx, urls } = recordingCtx({ files: [] });
     await listFiles.handler(ctx, { pageSize: 5, query: "mimeType='application/pdf'" });
     expect(qParam(urls[0])).toBe("mimeType='application/pdf'");
+  });
+});
+
+describe("google_sheets_add_sheet", () => {
+  const reply = {
+    spreadsheetId: "s1",
+    replies: [{ addSheet: { properties: { sheetId: 123, title: "Q4", index: 2, sheetType: "GRID", gridProperties: { rowCount: 50, columnCount: 8 } } } }],
+  };
+
+  it("posts one addSheet batchUpdate and returns the new tab", async () => {
+    const { ctx, urls, bodies } = recordingCtx(reply);
+    const result = await addSheet.handler(ctx, { spreadsheetId: "s1", title: "Q4", index: 2, rowCount: 50, columnCount: 8 });
+    expect(urls).toEqual(["https://sheets.googleapis.com/v4/spreadsheets/s1:batchUpdate"]);
+    expect(JSON.parse(bodies[0])).toEqual({
+      requests: [{ addSheet: { properties: { title: "Q4", index: 2, gridProperties: { rowCount: 50, columnCount: 8 } } } }],
+    });
+    expect(result).toEqual({ sheetId: 123, title: "Q4", index: 2, rowCount: 50, columnCount: 8 });
+  });
+
+  it("sends only the title when nothing else is given", async () => {
+    const { ctx, bodies } = recordingCtx(reply);
+    await addSheet.handler(ctx, { spreadsheetId: "s1", title: "Q4" });
+    expect(JSON.parse(bodies[0])).toEqual({ requests: [{ addSheet: { properties: { title: "Q4" } } }] });
+  });
+
+  it("encodes the spreadsheet id in the path", async () => {
+    const { ctx, urls } = recordingCtx(reply);
+    await addSheet.handler(ctx, { spreadsheetId: "a/b", title: "Q4" });
+    expect(urls[0]).toBe("https://sheets.googleapis.com/v4/spreadsheets/a%2Fb:batchUpdate");
+  });
+
+  it("raises Google's message, for example a duplicate title", async () => {
+    const { ctx } = recordingCtx({ error: { code: 400, message: "A sheet with the name \"Q4\" already exists." } });
+    await expect(addSheet.handler(ctx, { spreadsheetId: "s1", title: "Q4" })).rejects.toThrow(/already exists/);
+  });
+
+  it("is a write, not a destructive tool, and validates its input", () => {
+    expect(addSheet.effect).toBe("write");
+    expect(addSheet.inputSchema.safeParse({ spreadsheetId: "s1", title: "" }).success).toBe(false);
+    expect(addSheet.inputSchema.safeParse({ spreadsheetId: "s1", title: "x", rowCount: 0 }).success).toBe(false);
+    expect(addSheet.inputSchema.safeParse({ spreadsheetId: "s1", title: "x" }).success).toBe(true);
   });
 });
