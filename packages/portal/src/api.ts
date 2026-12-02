@@ -1175,12 +1175,16 @@ export async function setAdminSpaceOrigins(origins: { origin: string; uses: Spac
     body: JSON.stringify({ origins }),
   });
   if (res.status === 400) {
-    const body = (await res.json().catch(() => ({}))) as { error?: unknown };
-    throw new Error(typeof body.error === "string" && body.error ? body.error : "Action failed");
+    // The server answers { error: "invalid_origins", message: "entry 2 ...: ..." }: the message is the readable part.
+    const body = (await res.json().catch(() => ({}))) as { error?: unknown; message?: unknown };
+    const text = [body.message, body.error].find((v): v is string => typeof v === "string" && v.length > 0);
+    throw new Error(text ?? "Action failed");
   }
   await throwIfAdminActionFailed(res);
-  const body = (await res.json().catch(() => ({}))) as { origins?: SpaceOrigin[] } | SpaceOrigin[];
-  return Array.isArray(body) ? body : body.origins ?? [];
+  const body = (await res.json().catch(() => ({}))) as
+    | { space_origins?: SpaceOrigin[]; origins?: SpaceOrigin[] }
+    | SpaceOrigin[];
+  return Array.isArray(body) ? body : body.space_origins ?? body.origins ?? [];
 }
 
 // ─── Multiple accounts per integration ─────────────────────────────────────
