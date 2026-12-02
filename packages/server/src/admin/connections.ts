@@ -22,7 +22,7 @@ export async function getConnectionStats(
     needs_reconnect: number | string | null;
   }>(
     `SELECT integration,
-            COUNT(*) AS connected,
+            COUNT(DISTINCT user_id) AS connected,
             SUM(CASE WHEN expires_at IS NOT NULL AND expires_at < ? AND refresh_token IS NULL
                      THEN 1 ELSE 0 END) AS needs_reconnect
        FROM connections

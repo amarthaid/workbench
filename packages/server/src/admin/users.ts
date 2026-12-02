@@ -45,7 +45,7 @@ export async function listUsers(
   const rows = await db.all<Record<string, unknown>>(
     `SELECT u.id, u.email, u.created_at, u.disabled_at, u.status,
             CASE WHEN u.api_key_hash IS NOT NULL THEN 1 ELSE 0 END AS has_api_key,
-            (SELECT COUNT(*) FROM connections c WHERE c.user_id = u.id) AS connection_count,
+            (SELECT COUNT(DISTINCT c.integration) FROM connections c WHERE c.user_id = u.id) AS connection_count,
             (SELECT COUNT(*) FROM custom_apps a WHERE a.user_id = u.id) AS custom_app_count,
             (SELECT MAX(l.created_at) FROM audit_log l WHERE l.user_id = u.id) AS last_activity
        FROM users u
