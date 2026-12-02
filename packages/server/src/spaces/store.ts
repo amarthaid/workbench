@@ -44,6 +44,10 @@ export interface Space {
   // The owner account each integration is pinned to while delegated (only with
   // MULTI_ACCOUNT_ENABLED); null otherwise. See spaces/pins.ts.
   delegateAccounts?: DelegatePins | null;
+  // null: never pinned (a legacy Space the backfill may pin once). pinned. paused:
+  // the pin cannot be trusted until the owner confirms again; a restart never
+  // re-pins it.
+  delegateState?: "pinned" | "paused" | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -85,6 +89,7 @@ interface SpaceRow {
   access_mode: string | null;
   delegated_tools_hash: string | null;
   delegate_accounts?: string | null;
+  delegate_accounts_state?: string | null;
   created_at: number | string;
   updated_at: number | string;
 }
@@ -132,6 +137,7 @@ function fromRow(r: SpaceRow): Space {
     accessMode: r.access_mode === "owner" ? "owner" : "viewer",
     delegatedToolsHash: r.delegated_tools_hash ?? null,
     delegateAccounts: decodePins(r.delegate_accounts),
+    delegateState: r.delegate_accounts_state === "pinned" || r.delegate_accounts_state === "paused" ? r.delegate_accounts_state : null,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
@@ -140,7 +146,7 @@ function fromRow(r: SpaceRow): Space {
 const COLUMNS =
   "name, owner_id, title, description, tools, visibility, access_mode, delegated_tools_hash, created_at, updated_at";
 // What a read selects: COLUMNS plus the pin, which is never part of an insert.
-const SELECT_COLUMNS = `${COLUMNS}, delegate_accounts`;
+const SELECT_COLUMNS = `${COLUMNS}, delegate_accounts, delegate_accounts_state`;
 
 /** Delegation is on but the tool list changed since the owner confirmed it. */
 export function delegationSuspended(s: Space): boolean {
@@ -196,6 +202,7 @@ export async function upsertSpace(input: {
          access_mode = CASE WHEN ? = 1 THEN 'viewer' ELSE spaces.access_mode END,
          delegated_tools_hash = CASE WHEN ? = 1 THEN NULL ELSE spaces.delegated_tools_hash END,
          delegate_accounts = CASE WHEN ? = 1 THEN NULL ELSE spaces.delegate_accounts END,
+         delegate_accounts_state = CASE WHEN ? = 1 THEN NULL ELSE spaces.delegate_accounts_state END,
          updated_at = excluded.updated_at
        WHERE spaces.owner_id = excluded.owner_id
        RETURNING access_mode`,
@@ -210,6 +217,7 @@ export async function upsertSpace(input: {
         t, // created_at
         t, // updated_at
         // ON CONFLICT: the same flag for access_mode, then delegated_tools_hash
+        resetToViewer,
         resetToViewer,
         resetToViewer,
         resetToViewer,
@@ -245,7 +253,7 @@ export type SpaceMetaResult = { space: Space; modeReset: boolean } | "tools_chan
 export type SpaceMetaSnapshot = Pick<
   SpaceRow,
   "title" | "description" | "tools" | "visibility" | "access_mode" | "delegated_tools_hash"
-> & { delegate_accounts?: string | null };
+> & { delegate_accounts?: string | null; delegate_accounts_state?: string | null };
 
 /**
  * Apply a partial metadata change as `ownerId`. Unset fields keep their value.
@@ -290,14 +298,20 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
     next.accessMode = "viewer";
     next.delegatedToolsHash = null;
     next.delegateAccounts = null;
+    next.delegateState = null;
   } else if (patch.accessMode === "owner" && patch.confirmDelegation) {
     next.accessMode = "owner";
     next.delegatedToolsHash = toolsHash(next.tools);
-    if (patch.delegateAccounts !== undefined) next.delegateAccounts = patch.delegateAccounts;
+    // The owner's confirm re-pins and clears any pause.
+    if (patch.delegateAccounts !== undefined) {
+      next.delegateAccounts = patch.delegateAccounts;
+      next.delegateState = "pinned";
+    }
   } else if (patch.accessMode === "viewer") {
     next.accessMode = "viewer";
     next.delegatedToolsHash = null;
     next.delegateAccounts = null;
+    next.delegateState = null;
   }
   if (!(await writeSpaceMetaIfUnchanged(next, row))) {
     // Still ours: someone changed it meanwhile. Gone or someone else's: null.
@@ -317,10 +331,11 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
 export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnapshot): Promise<boolean> {
   const { changes } = await db.run(
     `UPDATE spaces SET title = ?, description = ?, tools = ?, visibility = ?, access_mode = ?, delegated_tools_hash = ?,
-       delegate_accounts = ?, updated_at = ?
+       delegate_accounts = ?, delegate_accounts_state = ?, updated_at = ?
      WHERE name = ? AND owner_id = ?
        AND title = ? AND COALESCE(description, '') = ? AND tools = ? AND visibility = ?
-       AND access_mode = ? AND COALESCE(delegated_tools_hash, '') = ? AND COALESCE(delegate_accounts, '') = ?`,
+       AND access_mode = ? AND COALESCE(delegated_tools_hash, '') = ? AND COALESCE(delegate_accounts, '') = ?
+       AND COALESCE(delegate_accounts_state, '') = ?`,
     [
       // SET
       next.title,
@@ -330,6 +345,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       next.accessMode,
       next.delegatedToolsHash,
       encodePins(next.delegateAccounts),
+      next.delegateState ?? null,
       next.updatedAt,
       // WHERE: the row, then each field as read
       next.name,
@@ -341,6 +357,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       read.access_mode ?? "viewer",
       read.delegated_tools_hash ?? "",
       read.delegate_accounts ?? "",
+      read.delegate_accounts_state ?? "",
     ]
   );
   return changes === 1;
@@ -370,7 +387,7 @@ export async function countDelegatedSpaces(ownerId: string): Promise<number> {
 
 export async function listAllSpaces(): Promise<Array<Space & { ownerEmail: string | null }>> {
   const rows = await db.all<SpaceRow & { owner_email: string | null }>(
-    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.visibility, s.access_mode, s.delegated_tools_hash, s.delegate_accounts,
+    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.visibility, s.access_mode, s.delegated_tools_hash, s.delegate_accounts, s.delegate_accounts_state,
             s.created_at, s.updated_at,
             u.email AS owner_email
        FROM spaces s LEFT JOIN users u ON u.id = s.owner_id

@@ -453,6 +453,8 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     "ALTER TABLE spaces ADD COLUMN delegated_tools_hash TEXT",
     // JSON map integration -> { connectionId, remoteId }: the owner account a delegated Space is pinned to. Null until pinned.
     "ALTER TABLE spaces ADD COLUMN delegate_accounts TEXT",
+    // null (never pinned), pinned, or paused: a durable marker so a restart never re-pins a paused Space.
+    "ALTER TABLE spaces ADD COLUMN delegate_accounts_state TEXT",
     "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
     "ALTER TABLE space_consents ADD COLUMN auto_tools TEXT",
     "ALTER TABLE space_consents ADD COLUMN space_updated_at INTEGER",
@@ -529,6 +531,7 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS access_mode TEXT NOT NULL DEFAULT 'viewer';
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegated_tools_hash TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts TEXT;
+    ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts_state TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS auto_tools TEXT;
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS space_updated_at BIGINT;
@@ -574,10 +577,13 @@ const CONNECTIONS_COLUMNS = [
  * guard is re-checked inside it, so a re-run (or a second process) is a no-op.
  */
 async function swapSqliteConnectionsKey(target: DbAdapter): Promise<void> {
+  // The old key is a real UNIQUE constraint on exactly (user_id, integration):
+  // origin 'u', not partial. The partial unique indexes added with the swap
+  // (origin 'c') are never mistaken for it, so a second boot rebuilds nothing.
   const hasOldKey = async (x: DbExecutor): Promise<boolean> => {
-    const idx = await x.all<{ name: string; unique: number }>("PRAGMA index_list(connections)");
+    const idx = await x.all<{ name: string; unique: number; origin: string; partial: number }>("PRAGMA index_list(connections)");
     for (const i of idx) {
-      if (!i.unique) continue;
+      if (!i.unique || i.origin !== "u" || i.partial) continue;
       const cols = await x.all<{ name: string }>(`PRAGMA index_info("${i.name.replace(/"/g, '""')}")`);
       const names = cols.map((c) => c.name).sort().join(",");
       if (names === "integration,user_id") return true;

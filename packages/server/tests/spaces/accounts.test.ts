@@ -36,6 +36,7 @@ import { storeToken, listAccounts, setDefaultAccount, deleteToken, renameAccount
 import { registry } from "../../src/plugins/registry";
 import { _resetRateLimitForTest } from "../../src/spaces/rate-limit";
 import { backfillDelegationPins, pauseSpacesPinnedTo, wireAccountPauses } from "../../src/spaces/pins";
+import { addAccount } from "../../src/auth/tokens";
 import { onAccountTenantMismatch } from "../../src/auth/plugin-oauth";
 import { resetSpacesDb, seedUser, writeSpaceFiles } from "./helpers";
 
@@ -256,6 +257,32 @@ describe("delegated pin", () => {
     expect(await pauseSpacesPinnedTo("u1", "acmew", work.id, "again")).toEqual([]);
   });
 
+  it("a pause survives a restart: the backfill never re-pins a paused Space, and only the owner's confirm resumes it", async () => {
+    await add("u1", "work", "Work");
+    await enable();
+    await consent("u2");
+    const work = (await listAccounts("u1", "acmew"))[0];
+    await pauseSpacesPinnedTo("u1", "acmew", work.id, "test");
+    expect((await getSpace("s1"))!.delegateState).toBe("paused");
+    // "Restart": the startup backfill runs again.
+    expect(await backfillDelegationPins()).toEqual({ spaces: 0, pinned: 0 });
+    expect((await getSpace("s1"))!.delegateState).toBe("paused");
+    expect((await call("u2", { tool: "acmew_read" })).json()).toMatchObject({ code: "DELEGATION_OFF", reason: "account_changed" });
+    // The owner confirms in the portal: re-pinned, resumed.
+    expect((await enable()).statusCode).toBe(200);
+    expect((await getSpace("s1"))!.delegateState).toBe("pinned");
+    expect((await call("u2", { tool: "acmew_read" })).json().result.token).toBe("tok-u1-work");
+  });
+
+  it("a pin created without an identity pauses once an identity appears on the row", async () => {
+    await storeToken("u1", "acmew", { accessToken: "tok-u1-work", scopes: "" }, { account: "work", label: "Work" });
+    await enable();
+    await consent("u2");
+    expect((await call("u2", { tool: "acmew_read" })).statusCode).toBe(200);
+    await adapter.run("UPDATE connections SET remote_id = 'learned-later' WHERE user_id = 'u1'");
+    expect((await call("u2", { tool: "acmew_read" })).json()).toMatchObject({ code: "DELEGATION_OFF", reason: "account_changed" });
+  });
+
   it("flag off: enabling stores no pin and calls behave as before", async () => {
     await add("u1", "work", "Work");
     flag.MULTI_ACCOUNT_ENABLED = false;
@@ -345,6 +372,21 @@ describe("runsAs", () => {
     await renameAccountLabel("u1", "acmew", only.id, "Team workspace");
     expect((await detail("u2")).runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Team workspace" }]);
     expect((await detail("u1")).delegatedAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Team workspace" }]);
+  });
+
+  it("re-adding an account's identity never replaces a label the owner typed (no email reaches viewers)", async () => {
+    await add("u1", "only", "Only", { remoteId: "r-stable" });
+    await add("u1", "home", "Home");
+    const only = (await listAccounts("u1", "acmew")).find((a) => a.account === "only")!;
+    await renameAccountLabel("u1", "acmew", only.id, "Team workspace");
+    await enable();
+    const again = await addAccount("u1", "acmew", { accessToken: "tok-new", scopes: "" }, { remoteId: "r-stable", label: "owner@example.com" });
+    expect(again.existing).toBe(true);
+    const row = (await listAccounts("u1", "acmew")).find((a) => a.id === only.id)!;
+    expect(row).toMatchObject({ label: "Team workspace", labelCustom: true });
+    const seen = await detail("u2");
+    expect(seen.runsAs).toEqual([{ integration: "acmew", integrationName: "Acme Work", label: "Team workspace" }]);
+    expect(JSON.stringify(seen)).not.toContain("owner@example.com");
   });
 
   it("viewer mode: a person's own accounts show whatever their label is", async () => {

@@ -63,6 +63,8 @@ export async function resolveOwnerPins(ownerId: string, tools: readonly string[]
  */
 export async function pinsValid(space: Space): Promise<boolean> {
   if (!config.MULTI_ACCOUNT_ENABLED || space.accessMode !== "owner") return true;
+  // Paused by a reconnect that could not be verified: stays paused until the owner confirms.
+  if (space.delegateState === "paused") return false;
   const pins = space.delegateAccounts ?? {};
   for (const integration of accountIntegrations(space.tools)) {
     const rows = await listAccounts(space.ownerId, integration);
@@ -73,7 +75,9 @@ export async function pinsValid(space: Space): Promise<boolean> {
     }
     const row = rows.find((r) => r.id === pin.connectionId);
     if (!row) return false;
-    if (pin.remoteId !== null && row.remoteId !== pin.remoteId) return false;
+    // Pinned without a known identity and one has appeared since: the account
+    // behind the pin was never verified as the one the owner chose.
+    if (pin.remoteId === null ? row.remoteId !== null : row.remoteId !== pin.remoteId) return false;
   }
   return true;
 }
@@ -145,9 +149,11 @@ export async function runsAsFor(space: Space, viewerId: string, only?: string, o
 
 // ---- pausing and backfill ---------------------------------------------------
 
-async function writePins(space: Space, read: string | null, next: DelegatePins | null): Promise<boolean> {
+/** Backfill write: only a Space that was never pinned (state null) and whose pins are still as read. */
+async function writeBackfillPins(space: Space, read: string | null, next: DelegatePins): Promise<boolean> {
   const { changes } = await db.run(
-    "UPDATE spaces SET delegate_accounts = ? WHERE name = ? AND access_mode = 'owner' AND COALESCE(delegate_accounts, '') = ?",
+    `UPDATE spaces SET delegate_accounts = ?, delegate_accounts_state = 'pinned'
+      WHERE name = ? AND access_mode = 'owner' AND delegate_accounts_state IS NULL AND COALESCE(delegate_accounts, '') = ?`,
     [encodePins(next), space.name, read ?? ""]
   );
   return changes === 1;
@@ -159,11 +165,12 @@ async function rawPins(name: string): Promise<string | null> {
 }
 
 /**
- * Pause every delegated Space pinned to this connection: its pin is dropped,
- * and a Space with an unpinned integration the owner has accounts for answers
- * "paused" until the owner confirms again in the portal (which re-pins). Used
- * when a reconnect came back as a different account, or could not be verified:
- * the credential behind the pin may no longer be the one the owner approved.
+ * Pause every delegated Space pinned to this connection. The pause is a durable
+ * marker (`delegate_accounts_state = 'paused'`), not a missing pin, so a restart
+ * and the startup backfill never undo it; only the owner's confirm in the portal
+ * re-pins and clears it. Used when a reconnect came back as a different account,
+ * or could not be verified, or a credential was replaced in place: the
+ * credential behind the pin may no longer be the one the owner approved.
  * Returns the names paused. Each pause is audited as the owner.
  */
 export async function pauseSpacesPinnedTo(
@@ -174,23 +181,20 @@ export async function pauseSpacesPinnedTo(
 ): Promise<string[]> {
   if (!config.MULTI_ACCOUNT_ENABLED) return [];
   const rows = await db.all<{ name: string }>(
-    "SELECT name FROM spaces WHERE owner_id = ? AND access_mode = 'owner' AND delegate_accounts LIKE ?",
+    "SELECT name FROM spaces WHERE owner_id = ? AND access_mode = 'owner' AND COALESCE(delegate_accounts_state, '') <> 'paused' AND delegate_accounts LIKE ?",
     [ownerId, `%"connectionId":${Math.trunc(connectionId)},%`]
   );
   const paused: string[] = [];
   for (const { name } of rows) {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const space = await getSpace(name);
-      const pin = space?.delegateAccounts?.[integration];
-      if (!space || space.accessMode !== "owner" || pin?.connectionId !== connectionId) break;
-      const read = await rawPins(name);
-      const next = { ...space.delegateAccounts };
-      delete next[integration];
-      if (await writePins(space, read, next)) {
-        paused.push(name);
-        await recordDelegationChange(space, ownerId, "off", `paused: ${reason}`);
-        break;
-      }
+    const space = await getSpace(name);
+    if (!space || space.accessMode !== "owner" || space.delegateAccounts?.[integration]?.connectionId !== connectionId) continue;
+    const { changes } = await db.run(
+      "UPDATE spaces SET delegate_accounts_state = 'paused' WHERE name = ? AND access_mode = 'owner' AND COALESCE(delegate_accounts_state, '') <> 'paused'",
+      [name]
+    );
+    if (changes === 1) {
+      paused.push(name);
+      await recordDelegationChange(space, ownerId, "off", `paused: ${reason}`);
     }
   }
   return paused;
@@ -216,7 +220,8 @@ export function wireAccountPauses(): void {
  */
 export async function backfillDelegationPins(): Promise<{ spaces: number; pinned: number }> {
   if (!config.MULTI_ACCOUNT_ENABLED) return { spaces: 0, pinned: 0 };
-  const rows = await db.all<{ name: string }>("SELECT name FROM spaces WHERE access_mode = 'owner'");
+  // Only Spaces that were never pinned: a paused or already pinned one is left alone.
+  const rows = await db.all<{ name: string }>("SELECT name FROM spaces WHERE access_mode = 'owner' AND delegate_accounts_state IS NULL");
   let spaces = 0;
   let pinned = 0;
   for (const { name } of rows) {
@@ -233,7 +238,7 @@ export async function backfillDelegationPins(): Promise<{ spaces: number; pinned
     }
     if (Object.keys(add).length === 0) continue;
     const read = await rawPins(name);
-    if (await writePins(space, read, { ...have, ...add })) {
+    if (await writeBackfillPins(space, read, { ...have, ...add })) {
       spaces++;
       pinned += Object.keys(add).length;
     }
