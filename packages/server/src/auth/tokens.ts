@@ -189,10 +189,10 @@ export async function storeToken(
   integration: string,
   data: TokenData,
   sel?: AccountWrite
-): Promise<void> {
+): Promise<number> {
   // `keep`: a refresh re-stores without a config, and a token rotation must not
   // wipe the chosen instance origin.
-  await upsertConnection(
+  return upsertConnection(
     userId,
     integration,
     {
@@ -205,6 +205,81 @@ export async function storeToken(
     sel,
     ["config"]
   );
+}
+
+/** A short lowercase alias from display text: letters, digits and dashes, at most 32 characters. */
+export function aliasFromLabel(label: string | null | undefined): string {
+  const slug = (label ?? "")
+    .toLowerCase()
+    .normalize("NFKD")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32)
+    .replace(/-+$/g, "");
+  return slug || "account";
+}
+
+/**
+ * Add an account: always a new row unless the provider identity (`remoteId`) is
+ * already connected for this person, in which case that row is refreshed and
+ * `existing` is true. The first account of an integration takes the alias
+ * 'default'; later ones get an alias from their label, made unique by a numeric
+ * suffix. Race-safe on both backends: an insert that loses (alias taken, remote
+ * identity taken, default taken) inserts nothing, and the loop looks again.
+ */
+export async function addAccount(
+  userId: string,
+  integration: string,
+  data: TokenData,
+  opts: { remoteId?: string | null; label?: string | null } = {}
+): Promise<{ id: number; account: string; existing: boolean }> {
+  const set: Record<string, SqlParam> = {
+    access_token: encrypt(data.accessToken),
+    refresh_token: data.refreshToken ? encrypt(data.refreshToken) : null,
+    expires_at: data.expiresAt ?? null,
+    scopes: data.scopes,
+    config: data.config ?? null,
+  };
+  if (opts.remoteId) set.remote_id = opts.remoteId;
+  if (opts.label !== undefined) set.label = opts.label;
+  const cols = Object.keys(set);
+
+  const refreshExisting = async (): Promise<{ id: number; account: string; existing: boolean } | null> => {
+    if (!opts.remoteId) return null;
+    const row = await db.get<{ id: number; account: string }>(
+      "SELECT id, account FROM connections WHERE user_id = ? AND integration = ? AND remote_id = ?",
+      [userId, integration, opts.remoteId]
+    );
+    if (!row) return null;
+    await storeToken(userId, integration, data, { connectionId: row.id, label: opts.label });
+    return { id: row.id, account: row.account, existing: true };
+  };
+
+  const hit = await refreshExisting();
+  if (hit) return hit;
+
+  const base = aliasFromLabel(opts.label);
+  for (let n = 0; n < 50; n++) {
+    const first = !(await db.get("SELECT 1 AS one FROM connections WHERE user_id = ? AND integration = ?", [userId, integration]));
+    const alias = first && n === 0 ? "default" : n === 0 ? base : `${base}-${n + 1}`;
+    const { changes } = await db.run(
+      `INSERT INTO connections (user_id, integration, account, is_default, ${cols.join(", ")})
+       SELECT ?, ?, ?, NOT EXISTS (SELECT 1 FROM connections WHERE user_id = ? AND integration = ?)${", ?".repeat(cols.length)}
+       ON CONFLICT DO NOTHING`,
+      [userId, integration, alias, userId, integration, ...cols.map((c) => set[c])]
+    );
+    if (changes > 0) {
+      const row = await db.get<{ id: number }>(
+        "SELECT id FROM connections WHERE user_id = ? AND integration = ? AND account = ?",
+        [userId, integration, alias]
+      );
+      if (row) return { id: row.id, account: alias, existing: false };
+    }
+    // Lost: the same identity may have just been added by a racing request.
+    const raced = await refreshExisting();
+    if (raced) return raced;
+  }
+  throw new Error(`Could not add an account for ${integration}`);
 }
 
 /**

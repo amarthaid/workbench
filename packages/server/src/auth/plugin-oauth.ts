@@ -8,7 +8,8 @@ import {
   codeChallengeS256,
   bindingMatches,
 } from "./oauth";
-import { storeToken } from "./tokens";
+import { storeToken, addAccount, listAccounts, resolveConnectionId, type TokenData } from "./tokens";
+import type { IdentifyContext, IntegrationIdentity } from "@a-workbench/shared";
 
 interface ClientCreds {
   clientId: string;
@@ -193,11 +194,108 @@ function providerExtraParams(integration: string): Record<string, string> {
   return {};
 }
 
+/** What a connect flow is for. Absent means the legacy overwrite-the-default. */
+export type ConnectIntent = "add" | `reconnect:${number}`;
+
+export function parseConnectIntent(raw: string | undefined | null): { kind: "add" } | { kind: "reconnect"; id: number } | null {
+  if (raw === "add") return { kind: "add" };
+  const m = typeof raw === "string" ? raw.match(/^reconnect:(\d{1,12})$/) : null;
+  return m ? { kind: "reconnect", id: Number(m[1]) } : null;
+}
+
+/** A reconnect came back as a different remote account than the one stored. Nothing was written. */
+export class AccountMismatchError extends Error {
+  readonly code = "ACCOUNT_MISMATCH";
+  constructor(
+    readonly integration: string,
+    readonly connectionId: number
+  ) {
+    super("The account that signed in is not the account being reconnected");
+    this.name = "AccountMismatchError";
+  }
+}
+
+export interface TenantMismatchEvent {
+  userId: string;
+  integration: string;
+  connectionId: number;
+  expected: string | null;
+  got: string | null;
+}
+type MismatchHandler = (e: TenantMismatchEvent) => void | Promise<void>;
+const mismatchHandlers: MismatchHandler[] = [];
+
+/** Spaces wire in here to pause delegated Spaces pinned to the account. */
+export function setAccountTenantMismatchHandler(fn: MismatchHandler | null): void {
+  mismatchHandlers.length = 0;
+  if (fn) mismatchHandlers.push(fn);
+}
+
+/** Called when a reconnect is refused for a tenant mismatch. A failing handler never changes the refusal. */
+export async function onAccountTenantMismatch(e: TenantMismatchEvent): Promise<void> {
+  for (const h of mismatchHandlers) {
+    try {
+      await h(e);
+    } catch (err) {
+      console.warn("[accounts] tenant mismatch handler failed:", err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+const IDENTIFY_TIMEOUT_MS = 8000;
+
+/**
+ * Ask the plugin who just connected, with the fresh token and before anything is
+ * stored. Never throws and never blocks the connect for long: no hook, a slow
+ * or failing provider, or a malformed answer all mean "no identity".
+ */
+async function identifyAccount(
+  userId: string,
+  integration: string,
+  tokenData: TokenData,
+  tokenResponse: Record<string, unknown>
+): Promise<IntegrationIdentity | null> {
+  const integ = registry.getIntegration(integration);
+  if (!integ?.identify) return null;
+  let parsedConfig: Record<string, unknown> = {};
+  try {
+    if (tokenData.config) parsedConfig = JSON.parse(tokenData.config) as Record<string, unknown>;
+  } catch {
+    /* none */
+  }
+  const ctx: IdentifyContext = {
+    userId,
+    getConfig: () => parsedConfig,
+    getToken: async () => tokenData.accessToken,
+    http: (url, init) => {
+      const headers = new Headers(init?.headers);
+      headers.set("Authorization", `Bearer ${tokenData.accessToken}`);
+      return fetch(url, { signal: AbortSignal.timeout(IDENTIFY_TIMEOUT_MS), ...init, headers });
+    },
+  };
+  try {
+    const out = await Promise.race([
+      integ.identify(ctx, { tokenResponse }),
+      new Promise<null>((r) => setTimeout(() => r(null), IDENTIFY_TIMEOUT_MS + 500).unref?.()),
+    ]);
+    if (!out || typeof out.remoteId !== "string" || !out.remoteId.trim()) return null;
+    return {
+      remoteId: out.remoteId.trim().slice(0, 200),
+      label: (typeof out.label === "string" ? out.label : out.remoteId).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60),
+    };
+  } catch (err) {
+    console.warn(`[accounts] identify failed for ${integration}:`, err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
 export async function buildPluginAuthUrl(
   userId: string,
   integration: string,
   instanceUrl?: string,
-  binding?: string
+  binding?: string,
+  intent?: ConnectIntent | string,
+  connectId?: string
 ): Promise<string> {
   const integ = registry.getIntegration(integration);
   if (!integ) throw new Error(`Integration not found: ${integration}`);
@@ -239,7 +337,26 @@ export async function buildPluginAuthUrl(
   // ties the provider's redirect back to the workbench user who started it, so
   // without this an attacker can start the flow under their own account and
   // have a victim's approval stored there (finding: connect-flow CSRF).
-  const state = await createAuthState(userId, integration, codeVerifier, configJson, binding);
+  // The intent only exists while multiple accounts are on; off, every flow is
+  // the legacy overwrite of the one row.
+  let flowIntent: string | undefined;
+  let hasAccount = false;
+  if (config.MULTI_ACCOUNT_ENABLED) {
+    const accounts = await listAccounts(userId, integration);
+    hasAccount = accounts.length > 0;
+    if (intent !== undefined) {
+      const parsed = parseConnectIntent(intent);
+      if (!parsed) throw new Error(`Invalid connect intent: ${intent}`);
+      if (parsed.kind === "reconnect" && !accounts.some((a) => a.id === parsed.id)) {
+        throw new Error("Account not found");
+      }
+      flowIntent = intent;
+    }
+  }
+  const state = await createAuthState(userId, integration, codeVerifier, configJson, binding, {
+    intent: flowIntent,
+    connectId,
+  });
   const url = new URL(authorizationUrl);
   url.searchParams.set("client_id", creds.clientId);
   url.searchParams.set("redirect_uri", getPluginCallbackUrl(integration));
@@ -254,7 +371,30 @@ export async function buildPluginAuthUrl(
   for (const [k, v] of Object.entries(providerExtraParams(integration))) {
     url.searchParams.set(k, v);
   }
+  if (config.MULTI_ACCOUNT_ENABLED && integration.startsWith("google-")) {
+    // Identity is the account email, which needs this scope on top of the
+    // product scopes (include_granted_scopes keeps earlier grants).
+    url.searchParams.set("scope", `${integ.auth.scopes.join(" ")} https://www.googleapis.com/auth/userinfo.email`);
+    // Adding or reconnecting next to an existing account: make Google show the
+    // chooser instead of silently re-granting the signed-in one.
+    if (hasAccount) url.searchParams.set("prompt", "select_account consent");
+  }
   return url.toString();
+}
+
+export interface PluginCallbackResult {
+  userId: string;
+  integration: string;
+  /** The pending connect-link record this flow completes, when it came from one. */
+  connectId?: string;
+  connectionId: number;
+  account: string;
+  label: string | null;
+  isDefault: boolean;
+  /** The remote account was already connected: its row was refreshed, not duplicated. */
+  existing: boolean;
+  /** A reconnect that could not verify the remote account: delegated Spaces pinned to it should pause. */
+  needsSpacePause: boolean;
 }
 
 export async function handlePluginCallback(
@@ -262,7 +402,7 @@ export async function handlePluginCallback(
   code: string,
   state: string,
   binding?: string
-): Promise<{ userId: string }> {
+): Promise<PluginCallbackResult> {
   const authState = await verifyAuthState(state);
   if (!authState || authState.integration !== integration) {
     throw new Error("Invalid state");
@@ -318,13 +458,78 @@ export async function handlePluginCallback(
     ? Math.floor(Date.now() / 1000) + expiresIn
     : undefined;
 
-  await storeToken(authState.userId, integration, {
+  const tokenData: TokenData = {
     accessToken,
     refreshToken,
     expiresAt,
     scopes: integ.auth.scopes.join(" "),
     config: authState.config,
-  });
+  };
+  const userId = authState.userId;
+  const identity = await identifyAccount(userId, integration, tokenData, tokens as unknown as Record<string, unknown>);
 
-  return { userId: authState.userId };
+  let connectionId: number;
+  let existing = false;
+  let needsSpacePause = false;
+
+  if (!config.MULTI_ACCOUNT_ENABLED) {
+    // Legacy: overwrite the one row. Identity, when known, is recorded too.
+    connectionId = identity
+      ? await storeToken(userId, integration, tokenData, { remoteId: identity.remoteId, label: identity.label })
+      : await storeToken(userId, integration, tokenData);
+  } else {
+    const rows = await listAccounts(userId, integration);
+    let intent = parseConnectIntent(authState.intent);
+    if (!intent) {
+      // No explicit intent: the first account is an add, afterwards the default is reconnected.
+      if (rows.length === 0) intent = { kind: "add" };
+      else {
+        const def = await resolveConnectionId(userId, integration);
+        if (def === null) throw new Error("ACCOUNT_REQUIRED");
+        intent = { kind: "reconnect", id: def };
+      }
+    }
+    if (intent.kind === "add") {
+      const added = await addAccount(userId, integration, tokenData, {
+        remoteId: identity?.remoteId,
+        label: identity?.label,
+      });
+      connectionId = added.id;
+      existing = added.existing;
+    } else {
+      const row = rows.find((r) => r.id === intent.id);
+      if (!row) throw new Error("Account not found");
+      const clash = identity ? rows.find((r) => r.id !== row.id && r.remoteId === identity.remoteId) : undefined;
+      if ((row.remoteId && identity && identity.remoteId !== row.remoteId) || clash) {
+        await onAccountTenantMismatch({
+          userId,
+          integration,
+          connectionId: row.id,
+          expected: row.remoteId,
+          got: identity?.remoteId ?? null,
+        });
+        throw new AccountMismatchError(integration, row.id);
+      }
+      needsSpacePause = !(row.remoteId && identity && identity.remoteId === row.remoteId);
+      connectionId = await storeToken(userId, integration, tokenData, {
+        connectionId: row.id,
+        // Identity is learned once; a person's own label edit is never overwritten.
+        remoteId: row.remoteId ? undefined : identity?.remoteId,
+        label: row.label ? undefined : identity?.label,
+      });
+    }
+  }
+
+  const saved = (await listAccounts(userId, integration)).find((a) => a.id === connectionId);
+  return {
+    userId,
+    integration,
+    connectId: authState.connectId,
+    connectionId,
+    account: saved?.account ?? "default",
+    label: saved?.label ?? null,
+    isDefault: saved?.isDefault ?? true,
+    existing,
+    needsSpacePause,
+  };
 }

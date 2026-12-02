@@ -6,7 +6,7 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import { registry } from "../plugins/registry";
 import { createContext } from "../plugins/context";
 import { auditLogger } from "../audit/logger";
-import { getToken } from "../auth/tokens";
+import { getToken, listAccounts } from "../auth/tokens";
 import { ensureIndex, getToolForUser, type IndexedTool } from "../custom-apps/index";
 import { rankTools } from "../plugins/search";
 import { getCustomApp, listCustomApps, integrationKey, isCustomAppConnected } from "../custom-apps/store";
@@ -50,12 +50,56 @@ interface MetaTool {
   handler: (ctx: never, args: never) => Promise<unknown>;
 }
 
+/**
+ * Which account a connect call is for, once a person can have several. Only
+ * reached with MULTI_ACCOUNT_ENABLED on and the integration already connected;
+ * otherwise connect behaves exactly as before.
+ *
+ * - one account, nothing said: the legacy reconnect of that account.
+ * - two or more, nothing said: ACCOUNT_REQUIRED, so the agent asks which.
+ * - mode 'add': a new account. mode 'reconnect' (or just `account`): that one.
+ */
+async function resolveConnectIntent(
+  userId: string,
+  integration: string,
+  opts: { mode?: "add" | "reconnect"; account?: string }
+): Promise<{ intent?: string } | { error: string; message: string; accounts: { account: string; label: string | null; default: boolean }[] }> {
+  const accounts = await listAccounts(userId, integration);
+  const view = accounts.map((a) => ({ account: a.account, label: a.label, default: a.isDefault }));
+  if (opts.mode === "add") return { intent: "add" };
+  if (opts.account !== undefined) {
+    const hit = accounts.find((a) => a.account === opts.account);
+    if (!hit) {
+      return { error: "ACCOUNT_NOT_FOUND", message: `No account '${opts.account}' for ${integration}.`, accounts: view };
+    }
+    return { intent: `reconnect:${hit.id}` };
+  }
+  if (accounts.length >= 2) {
+    return {
+      error: "ACCOUNT_REQUIRED",
+      message: `${integration} has ${accounts.length} accounts. Pass mode 'add' to connect another, or account '<alias>' to reconnect one.`,
+      accounts: view,
+    };
+  }
+  if (opts.mode === "reconnect" && accounts.length === 1) return { intent: `reconnect:${accounts[0].id}` };
+  return {};
+}
+
+// `mode` and `account` only mean something once MULTI_ACCOUNT_ENABLED is on and
+// the person already has the integration connected; otherwise they are ignored.
+const CONNECT_INPUT = z.object({
+  integration: z.string(),
+  mode: z.enum(["add", "reconnect"]).optional(),
+  account: z.string().optional(),
+});
+
 async function startConnect(
   userId: string,
-  integration: string
+  integration: string,
+  opts: { mode?: "add" | "reconnect"; account?: string } = {}
 ): Promise<
   | { connectionId: string; type: "oauth2" | "cookie"; url: string }
-  | { error: string }
+  | { error: string; message?: string; accounts?: { account: string; label: string | null; default: boolean }[] }
 > {
   const integ = registry.getIntegration(integration);
   if (!integ) return { error: "Integration not found" };
@@ -71,7 +115,16 @@ async function startConnect(
   // workbench user it was minted for, and nothing else. Warming a browser
   // session or building a provider consent URL happens at /api/connect/redeem,
   // once a human has proved they own this account.
-  const rec = await createPending({ userId, integration, type: integ.auth.type, ttlSeconds: ttl });
+  let intent: string | undefined;
+  if (config.MULTI_ACCOUNT_ENABLED && integ.auth.type === "oauth2") {
+    const connected = (await listAccounts(userId, integration)).length > 0;
+    if (connected) {
+      const resolved = await resolveConnectIntent(userId, integration, opts);
+      if ("error" in resolved) return resolved;
+      intent = resolved.intent;
+    }
+  }
+  const rec = await createPending({ userId, integration, type: integ.auth.type, ttlSeconds: ttl, intent });
   const jwt = await signConnectToken(
     { connectionId: rec.connectionId, userId, integration, sessionId: userId },
     ttl
@@ -984,8 +1037,9 @@ export const metaTools = [
   {
     name: "connect",
     description: CONNECT_DESCRIPTION,
-    inputSchema: z.object({ integration: z.string() }),
-    handler: (ctx: { userId: string }, args: { integration: string }) => startConnect(ctx.userId, args.integration),
+    inputSchema: CONNECT_INPUT,
+    handler: (ctx: { userId: string }, args: z.infer<typeof CONNECT_INPUT>) =>
+      startConnect(ctx.userId, args.integration, { mode: args.mode, account: args.account }),
   },
   {
     name: "wait_for_connection",
@@ -997,7 +1051,13 @@ export const metaTools = [
         const rec = await getPending(args.connectionId);
         if (!rec) return { error: "Unknown connectionId" };
         if (rec.userId !== ctx.userId) return { error: "Unknown connectionId" }; // same shape — no existence oracle
-        if (rec.status === "CONNECTED") return { status: "CONNECTED" };
+        if (rec.status === "CONNECTED") {
+          return {
+            status: "CONNECTED",
+            ...(rec.account !== undefined ? { account: rec.account } : {}),
+            ...(rec.label ? { label: rec.label } : {}),
+          };
+        }
         if (rec.status === "EXPIRED") return { status: "EXPIRED" };
         if (Date.now() >= deadline) { await reapOne(args.connectionId); return { status: "TIMEOUT" }; }
         await new Promise((r) => setTimeout(r, 1000));
@@ -1007,8 +1067,9 @@ export const metaTools = [
   {
     name: "get_auth_url",
     description: CONNECT_DESCRIPTION,
-    inputSchema: z.object({ integration: z.string() }),
-    handler: (ctx: { userId: string }, args: { integration: string }) => startConnect(ctx.userId, args.integration),
+    inputSchema: CONNECT_INPUT,
+    handler: (ctx: { userId: string }, args: z.infer<typeof CONNECT_INPUT>) =>
+      startConnect(ctx.userId, args.integration, { mode: args.mode, account: args.account }),
   },
   {
     name: "curl_session",
@@ -1124,7 +1185,15 @@ export const metaToolSchemas: Record<(typeof metaTools)[number]["name"], Record<
   list_integrations: { type: "object", properties: {} },
   connect: {
     type: "object",
-    properties: { integration: { type: "string", description: "Integration name" } },
+    properties: {
+      integration: { type: "string", description: "Integration name" },
+      mode: {
+        type: "string",
+        enum: ["add", "reconnect"],
+        description: "Only when the integration is already connected and multiple accounts are enabled: 'add' connects another account, 'reconnect' renews one",
+      },
+      account: { type: "string", description: "Alias of the account to reconnect (see the accounts listed in an ACCOUNT_REQUIRED error)" },
+    },
     required: ["integration"],
   },
   wait_for_connection: {
@@ -1137,7 +1206,11 @@ export const metaToolSchemas: Record<(typeof metaTools)[number]["name"], Record<
   },
   get_auth_url: {
     type: "object",
-    properties: { integration: { type: "string", description: "Integration name" } },
+    properties: {
+      integration: { type: "string", description: "Integration name" },
+      mode: { type: "string", enum: ["add", "reconnect"], description: "See connect" },
+      account: { type: "string", description: "See connect" },
+    },
     required: ["integration"],
   },
   curl_session: {

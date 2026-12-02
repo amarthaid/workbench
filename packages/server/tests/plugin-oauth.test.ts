@@ -358,12 +358,12 @@ describe("handlePluginCallback", () => {
       refresh_token: "refresh-456",
       expires_in: 3600,
     });
-    vi.spyOn(tokens, "storeToken").mockResolvedValue(undefined);
+    vi.spyOn(tokens, "storeToken").mockResolvedValue(1);
   });
 
   it("exchanges code and stores token", async () => {
     const result = await handlePluginCallback("google-gmail", "auth-code", "valid-state", "binding-1");
-    expect(result).toEqual({ userId: "user-1" });
+    expect(result).toMatchObject({ userId: "user-1" });
     expect(oauth.exchangeCode).toHaveBeenCalledWith(
       "https://oauth2.googleapis.com/token",
       "gmail-id",
