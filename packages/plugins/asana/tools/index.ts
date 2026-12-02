@@ -573,3 +573,72 @@ export const searchUsers = {
     };
   },
 };
+
+// Slim an attachment. Download and permanent urls are left out when Asana does
+// not return them (external attachments such as Box or Drive links have none).
+function slimAttachment(a: any) {
+  const out: any = {
+    gid: a.gid,
+    name: a.name,
+    resource_subtype: a.resource_subtype,
+    size: a.size ?? null,
+    created_at: a.created_at ?? null,
+  };
+  if (a.download_url) out.download_url = a.download_url;
+  if (a.permanent_url) out.permanent_url = a.permanent_url;
+  if (a.host) out.host = a.host;
+  return out;
+}
+
+const ATTACHMENT_LIST_OPT_FIELDS = "name,resource_subtype,size,created_at,download_url,permanent_url,host";
+const ATTACHMENT_OPT_FIELDS = `${ATTACHMENT_LIST_OPT_FIELDS},content_type,created_by.name,parent.name`;
+
+export const listAttachments = {
+  name: "asana_list_attachments",
+  description:
+    "List the attachments on an Asana task or project as slim rows: { gid, name, resource_subtype, size, created_at, download_url, permanent_url, host } (default 25, up to 100 per page). download_url and permanent_url are left out when Asana has none (for example external links). When more remain the result has next_offset: pass it back as offset. download_url is short-lived, so use it right away or call asana_get_attachment for a fresh one. parentGid is a task gid (from asana_list_tasks) or a project gid (from asana_list_projects).",
+  integration: "asana",
+  effect: "read",
+  inputSchema: z.object({
+    parentGid: z.string(),
+    limit: z.number().default(25),
+    offset: z.string().optional(),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const params = new URLSearchParams();
+    params.set("parent", args.parentGid);
+    params.set("limit", String(args.limit));
+    if (args.offset) params.set("offset", args.offset);
+    params.set("opt_fields", ATTACHMENT_LIST_OPT_FIELDS);
+    const res = await ctx.http(`${API}/attachments?${params}`);
+    const body = await res.json();
+    if (!Array.isArray(body.data)) return body;
+    const out: any = { attachments: body.data.map(slimAttachment) };
+    if (body.next_page?.offset) out.next_offset = body.next_page.offset;
+    return out;
+  },
+};
+
+export const getAttachment = {
+  name: "asana_get_attachment",
+  description:
+    "Get one Asana attachment by gid as { gid, name, resource_subtype, size, content_type, created_at, created_by, parent, download_url, permanent_url, host }. download_url is short-lived (it expires within minutes), so fetch it right after this call; call again for a fresh one. Find gids with asana_list_attachments.",
+  integration: "asana",
+  effect: "read",
+  inputSchema: z.object({
+    attachmentGid: z.string(),
+  }),
+  handler: async (ctx: any, args: any) => {
+    const params = new URLSearchParams();
+    params.set("opt_fields", ATTACHMENT_OPT_FIELDS);
+    const res = await ctx.http(`${API}/attachments/${encodeURIComponent(args.attachmentGid)}?${params}`);
+    const body = await asanaJson(res, "asana_get_attachment");
+    const a = body.data ?? {};
+    return {
+      ...slimAttachment(a),
+      content_type: a.content_type ?? null,
+      created_by: a.created_by?.name ?? null,
+      parent: a.parent ? { gid: a.parent.gid, name: a.parent.name } : null,
+    };
+  },
+};
