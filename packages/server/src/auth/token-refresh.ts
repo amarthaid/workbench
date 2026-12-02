@@ -1,13 +1,13 @@
 import crypto from "node:crypto";
 import { db } from "../db";
-import { getToken, storeToken, type TokenData } from "./tokens";
+import { getTokenWithId, resolveConnectionId, updateTokenById, type TokenData, type AccountSel } from "./tokens";
 import { getPluginOAuthCreds, resolveOAuthUrls } from "./plugin-oauth";
 import { registry } from "../plugins/registry";
 
 // OAuth access-token refresh, shared by the expiry check in ctx.getToken() and
 // the retry-once-on-401 in ctx.http().
 //
-// One refresh at a time per (user, integration), across every process. A
+// One refresh at a time per connection, across every process. A
 // Space page or an execute_tools batch fires several calls at once; near
 // expiry, or after a revoke, each of them used to refresh with the same
 // refresh token. Providers that rotate refresh tokens (Atlassian, GitLab, ...)
@@ -63,8 +63,10 @@ export function _setClockForTest(clock: { now?: () => number; sleep?: (ms: numbe
   if (clock.sleep) sleep = clock.sleep;
 }
 
-function lockKey(userId: string, integration: string): string {
-  return "refresh:" + crypto.createHash("sha256").update(`${userId}\0${integration}`).digest("hex").slice(0, 40);
+// Keyed by the immutable connection id, so two accounts of one integration
+// refresh independently and an alias change cannot split a lock.
+function lockKey(connectionId: number): string {
+  return "refresh:" + crypto.createHash("sha256").update(`conn\0${connectionId}`).digest("hex").slice(0, 40);
 }
 
 async function tryLock(key: string, userId: string): Promise<boolean> {
@@ -86,7 +88,7 @@ async function unlock(key: string): Promise<void> {
   await db.run("DELETE FROM pending_auth WHERE state = ? AND integration = ?", [key, LOCK_SENTINEL]);
 }
 
-async function callTokenEndpoint(userId: string, integration: string, data: TokenData): Promise<TokenData> {
+async function callTokenEndpoint(connectionId: number, integration: string, data: TokenData): Promise<TokenData> {
   if (!data.refreshToken) {
     throw new TokenRefreshError(integration, "Token expired and no refresh_token stored. Reconnect the integration.");
   }
@@ -133,7 +135,11 @@ async function callTokenEndpoint(userId: string, integration: string, data: Toke
     scopes: data.scopes,
     config: data.config,
   };
-  await storeToken(userId, integration, refreshed);
+  // UPDATE by id, never an upsert: a disconnect that lands during the refresh
+  // must stay disconnected instead of being resurrected with fresh tokens.
+  if (!(await updateTokenById(connectionId, refreshed))) {
+    throw new TokenRefreshError(integration, "Not connected");
+  }
   return refreshed;
 }
 
@@ -143,18 +149,29 @@ const inflight = new Map<string, Promise<TokenData>>();
  * Get a usable token after `staleAccessToken` was found expired or rejected.
  *
  * Returns the stored token unchanged if someone already replaced it, otherwise
- * refreshes it, at most once at a time per (user, integration) across all
- * processes. Throws TokenRefreshError when only reconnecting can help.
+ * refreshes it, at most once at a time per connection across all processes.
+ * `sel` names the account (the default when omitted); callers that already know
+ * the row should pass `connectionId`. Throws TokenRefreshError when only
+ * reconnecting can help.
  */
-export function refreshToken(userId: string, integration: string, staleAccessToken: string): Promise<TokenData> {
-  const key = lockKey(userId, integration);
+export async function refreshToken(
+  userId: string,
+  integration: string,
+  staleAccessToken: string,
+  sel?: AccountSel
+): Promise<TokenData> {
+  const connectionId = await resolveConnectionId(userId, integration, sel);
+  if (connectionId === null) throw new TokenRefreshError(integration, "Not connected");
+  const key = lockKey(connectionId);
   const running = inflight.get(key);
   if (running) return running;
+
+  const read = async () => (await getTokenWithId(userId, integration, { connectionId }))?.data ?? null;
 
   const p = (async (): Promise<TokenData> => {
     const deadline = nowMs() + WAIT_MS;
     for (;;) {
-      const current = await getToken(userId, integration);
+      const current = await read();
       if (!current) throw new TokenRefreshError(integration, "Not connected");
       if (current.accessToken !== staleAccessToken && !isExpiring(current)) return current;
 
@@ -162,9 +179,9 @@ export function refreshToken(userId: string, integration: string, staleAccessTok
         try {
           // Re-read under the lock: the previous holder may have finished
           // between our read and our insert.
-          const latest = (await getToken(userId, integration)) ?? current;
+          const latest = (await read()) ?? current;
           if (latest.accessToken !== staleAccessToken && !isExpiring(latest)) return latest;
-          return await callTokenEndpoint(userId, integration, latest);
+          return await callTokenEndpoint(connectionId, integration, latest);
         } finally {
           await unlock(key);
         }

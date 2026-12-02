@@ -174,7 +174,7 @@ function recipeOf(name: string) {
 async function autoReconnectStatus(userId: string, name: string) {
   const r = recipeOf(name);
   if (!r) return undefined;
-  const row = await db.get("SELECT 1 AS one FROM connections WHERE user_id = ? AND integration = ?", [userId, name]);
+  const row = await db.get("SELECT 1 AS one FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1", [userId, name]);
   if (!row) return undefined;
   const st = await getReconnectState(userId, name);
   const bindings = st.bindings ?? {};
@@ -1038,7 +1038,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         next[k] = v;
       }
       const row = await db.get(
-        "SELECT 1 AS one FROM connections WHERE user_id = ? AND integration = ?",
+        "SELECT 1 AS one FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
         [userId, integration]
       );
       if (!row) {
