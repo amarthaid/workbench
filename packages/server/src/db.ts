@@ -1,5 +1,5 @@
 import { config } from "./config";
-import type { DbAdapter } from "./db-adapter";
+import type { DbAdapter, DbExecutor } from "./db-adapter";
 import { SqliteAdapter } from "./db-sqlite";
 import { PostgresAdapter } from "./db-postgres";
 
@@ -454,6 +454,13 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
     "ALTER TABLE space_consents ADD COLUMN auto_tools TEXT",
     "ALTER TABLE space_consents ADD COLUMN space_updated_at INTEGER",
+    // Multiple accounts per integration: additive and always applied. Old
+    // workers ignore them; the defaults describe today's one-row-per-user shape.
+    "ALTER TABLE connections ADD COLUMN account TEXT NOT NULL DEFAULT 'default'",
+    "ALTER TABLE connections ADD COLUMN label TEXT",
+    "ALTER TABLE connections ADD COLUMN remote_id TEXT",
+    "ALTER TABLE connections ADD COLUMN is_default INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE audit_log ADD COLUMN account TEXT",
   ]) {
     try {
       await db.exec(stmt);
@@ -520,6 +527,133 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     CREATE INDEX IF NOT EXISTS idx_users_api_key_sha ON users(api_key_sha) WHERE api_key_sha IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_audit_actor_nn ON audit_log(actor_user_id, created_at) WHERE actor_user_id IS NOT NULL;
     UPDATE users SET status = 'disabled' WHERE disabled_at IS NOT NULL AND status = 'active';
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS account TEXT NOT NULL DEFAULT 'default';
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS label TEXT;
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS remote_id TEXT;
+    ALTER TABLE connections ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT TRUE;
+    ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS account TEXT;
+  `);
+}
+
+/** Columns of `connections` the SQLite rebuild knows how to carry over. */
+const CONNECTIONS_COLUMNS = [
+  "id",
+  "user_id",
+  "integration",
+  "access_token",
+  "refresh_token",
+  "expires_at",
+  "scopes",
+  "cookies",
+  "created_at",
+  "updated_at",
+  "config",
+  "account",
+  "label",
+  "remote_id",
+  "is_default",
+] as const;
+
+/**
+ * Swap UNIQUE(user_id, integration) for UNIQUE(user_id, integration, account) on
+ * SQLite. SQLite cannot drop a table constraint, so the table is rebuilt: new
+ * table, copy every row (ids kept), drop, rename. One transaction, and the
+ * guard is re-checked inside it, so a re-run (or a second process) is a no-op.
+ */
+async function swapSqliteConnectionsKey(target: DbAdapter): Promise<void> {
+  const hasOldKey = async (x: DbExecutor): Promise<boolean> => {
+    const idx = await x.all<{ name: string; unique: number }>("PRAGMA index_list(connections)");
+    for (const i of idx) {
+      if (!i.unique) continue;
+      const cols = await x.all<{ name: string }>(`PRAGMA index_info("${i.name.replace(/"/g, '""')}")`);
+      const names = cols.map((c) => c.name).sort().join(",");
+      if (names === "integration,user_id") return true;
+    }
+    return false;
+  };
+  if (!(await hasOldKey(target))) return;
+  await target.transaction(async (tx) => {
+    if (!(await hasOldKey(tx))) return;
+    const have = (await tx.all<{ name: string }>("PRAGMA table_info(connections)")).map((c) => c.name);
+    const unknown = have.filter((c) => !(CONNECTIONS_COLUMNS as readonly string[]).includes(c));
+    if (unknown.length) {
+      throw new Error(`connections has columns the key swap does not know how to copy: ${unknown.join(", ")}`);
+    }
+    const seq = await tx.get<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'connections'");
+    await tx.run("DROP TABLE IF EXISTS connections_new");
+    await tx.run(`CREATE TABLE connections_new (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id TEXT NOT NULL,
+      integration TEXT NOT NULL,
+      access_token BLOB,
+      refresh_token BLOB,
+      expires_at INTEGER,
+      scopes TEXT,
+      cookies BLOB,
+      created_at INTEGER DEFAULT (unixepoch()),
+      updated_at INTEGER DEFAULT (unixepoch()),
+      config TEXT,
+      account TEXT NOT NULL DEFAULT 'default',
+      label TEXT,
+      remote_id TEXT,
+      is_default INTEGER NOT NULL DEFAULT 1,
+      UNIQUE(user_id, integration, account)
+    )`);
+    const cols = CONNECTIONS_COLUMNS.join(", ");
+    const sel = CONNECTIONS_COLUMNS.map((c) => (have.includes(c) ? c : "NULL")).join(", ");
+    await tx.run(`INSERT INTO connections_new (${cols}) SELECT ${sel} FROM connections`);
+    await tx.run("DROP TABLE connections");
+    await tx.run("ALTER TABLE connections_new RENAME TO connections");
+    if (seq) {
+      // Keep AUTOINCREMENT from handing out an id a deleted row once held.
+      await tx.run("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'connections'", [seq.seq]);
+    }
+  });
+}
+
+/**
+ * PostgreSQL: add UNIQUE(user_id, integration, account), then drop the old
+ * unique constraint found by its columns (its generated name is not ours to
+ * assume). Under an advisory lock so concurrent boots serialize; both steps are
+ * guarded, so a re-run does nothing.
+ */
+async function swapPostgresConnectionsKey(target: DbAdapter): Promise<void> {
+  await target.transaction(async (tx) => {
+    await tx.run("SELECT pg_advisory_xact_lock(hashtext('workbench.connections_key_swap'))");
+    const uniques = await tx.all<{ conname: string; cols: string[] }>(
+      `SELECT c.conname,
+              ARRAY(SELECT a.attname::text FROM pg_attribute a
+                     WHERE a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey)
+                     ORDER BY a.attname) AS cols
+         FROM pg_constraint c
+        WHERE c.conrelid = 'connections'::regclass AND c.contype = 'u'`
+    );
+    const key = (cols: string[]) => cols.join(",");
+    if (!uniques.some((u) => key(u.cols) === "account,integration,user_id")) {
+      await tx.run("ALTER TABLE connections ADD CONSTRAINT connections_user_integration_account_key UNIQUE (user_id, integration, account)");
+    }
+    for (const u of uniques) {
+      if (key(u.cols) === "integration,user_id") {
+        await tx.run(`ALTER TABLE connections DROP CONSTRAINT "${u.conname.replace(/"/g, '""')}"`);
+      }
+    }
+  });
+}
+
+/**
+ * The step that lets a second connection row exist. Only ever run behind
+ * MULTI_ACCOUNT_ENABLED: until every worker stops upserting on the old key, an
+ * old worker's `ON CONFLICT(user_id, integration)` would start failing here.
+ */
+async function enableMultiAccount(target: DbAdapter): Promise<void> {
+  if (target.dialect === "sqlite") await swapSqliteConnectionsKey(target);
+  else await swapPostgresConnectionsKey(target);
+  const defaultPred = target.dialect === "sqlite" ? "is_default = 1" : "is_default = TRUE";
+  await target.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_remote_id
+      ON connections(user_id, integration, remote_id) WHERE remote_id IS NOT NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_connections_one_default
+      ON connections(user_id, integration) WHERE ${defaultPred};
   `);
 }
 
@@ -530,12 +664,16 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
  * integration suite can stand up a throwaway database of either dialect and
  * exercise exactly the DDL production runs.
  */
-export async function applySchema(target: DbAdapter): Promise<void> {
+export async function applySchema(
+  target: DbAdapter,
+  opts: { multiAccount?: boolean } = {}
+): Promise<void> {
   if (target.dialect === "sqlite") {
     await initSqliteSchema(target);
   } else {
     await initPostgresSchema(target);
   }
+  if (opts.multiAccount ?? config.MULTI_ACCOUNT_ENABLED) await enableMultiAccount(target);
 }
 
 export function initDb(): Promise<void> {
