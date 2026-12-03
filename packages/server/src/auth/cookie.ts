@@ -2,10 +2,18 @@ import { rm } from "node:fs/promises";
 import WebSocket from "ws";
 import { db } from "../db";
 import { encrypt, decrypt } from "./encryption";
-import { upsertConnection } from "./tokens";
+import { config } from "../config";
+import { upsertConnection, resolveConnectionId, deleteToken, insertAccountRow } from "./tokens";
 import { activeProfiles, userProfileDir } from "./profile-chromium";
 import { CDP_ORIGIN } from "./cdp-origin";
-import { getReconnectState, updateReconnectState } from "./reconnect/state";
+import { getReconnectState, updateReconnectState, type StateSel } from "./reconnect/state";
+
+/**
+ * Which cookie connection to act on. Omitted: the one row (the default, else
+ * the oldest), as cookie integrations always worked. A connection id selects
+ * one account of a multi-account cookie integration (MULTI_ACCOUNT_ENABLED).
+ */
+export type CookieSel = StateSel;
 
 export interface CookieData {
   domain: string;
@@ -106,19 +114,71 @@ export async function resetBrowserProfile(userId: string): Promise<void> {
   await rm(userProfileDir(userId), { recursive: true, force: true }).catch(() => undefined);
 }
 
-export async function storeCookies(userId: string, integration: string, data: CookieData): Promise<void> {
-  // Cookie integrations keep one row, the default one. Update-then-insert so it
-  // works before and after the unique-key swap.
-  await upsertConnection(userId, integration, {
-    access_token: encrypt("cookie-auth"),
-    cookies: encrypt(JSON.stringify(data)),
-  });
+export async function storeCookies(
+  userId: string,
+  integration: string,
+  data: CookieData,
+  sel?: CookieSel
+): Promise<number> {
+  // Without a selection cookie integrations keep one row, the default one.
+  // Update-then-insert so it works before and after the unique-key swap. With
+  // a connection id the cookies go to that row only (it must exist).
+  const id = await upsertConnection(
+    userId,
+    integration,
+    {
+      access_token: encrypt("cookie-auth"),
+      cookies: encrypt(JSON.stringify(data)),
+    },
+    sel?.connectionId !== undefined ? { connectionId: sel.connectionId } : {}
+  );
   // Fresh cookies (manual connect, import, or auto-reconnect) end a dead spell.
   // A recorded failure stays: it holds the cooldown, and import accepts an API
   // key, so clearing it here would let an agent loop import -> dead call ->
   // recipe run and replay the vault password without a cap. Only a portal
   // session clears it (clearReconnectFailure).
-  await updateReconnectState(userId, integration, { deadAt: undefined });
+  await updateReconnectState(userId, integration, { deadAt: undefined }, { connectionId: id });
+  return id;
+}
+
+/**
+ * Add a cookie account as a new connection row (MULTI_ACCOUNT_ENABLED), with
+ * its instance origin in config. Label: the instance host, so two Grafana
+ * accounts read as their hosts.
+ */
+export async function addCookieAccount(
+  userId: string,
+  integration: string,
+  data: CookieData,
+  opts: { instanceUrl?: string; label?: string | null } = {}
+): Promise<{ id: number; account: string }> {
+  const set = {
+    access_token: encrypt("cookie-auth"),
+    cookies: encrypt(JSON.stringify(data)),
+    config: opts.instanceUrl ? JSON.stringify({ instanceUrl: opts.instanceUrl }) : null,
+    ...(opts.label ? { label: opts.label } : {}),
+  };
+  const added = await insertAccountRow(userId, integration, set, opts.label);
+  return { id: added.id, account: added.account };
+}
+
+/** Record the instance origin on one row, keeping the rest of its config (reconnect state). */
+export async function setConnectionInstanceUrl(connectionId: number, instanceUrl: string): Promise<void> {
+  const row = await db.get<{ config: string | null }>("SELECT config FROM connections WHERE id = ?", [connectionId]);
+  if (!row) return;
+  let cfg: Record<string, unknown> = {};
+  if (row.config) {
+    try {
+      const parsed = JSON.parse(row.config) as unknown;
+      // Text that is not a JSON object is never ours to rewrite.
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      cfg = parsed as Record<string, unknown>;
+    } catch {
+      return;
+    }
+  }
+  if (cfg.instanceUrl === instanceUrl) return;
+  await db.run("UPDATE connections SET config = ? WHERE id = ?", [JSON.stringify({ ...cfg, instanceUrl }), connectionId]);
 }
 
 /**
@@ -128,19 +188,31 @@ export async function storeCookies(userId: string, integration: string, data: Co
  * signed-in human drove (portal session): a manual reconnect there means the
  * stale "Auto-reconnect failed" no longer applies.
  */
-export async function clearReconnectFailure(userId: string, integration: string): Promise<void> {
-  const { last } = await getReconnectState(userId, integration);
-  await updateReconnectState(userId, integration, {
-    clearedAt: Date.now(),
-    ...(last && !last.ok ? { last: undefined } : {}),
-  });
+export async function clearReconnectFailure(userId: string, integration: string, sel?: CookieSel): Promise<void> {
+  const { last } = await getReconnectState(userId, integration, sel);
+  await updateReconnectState(
+    userId,
+    integration,
+    {
+      clearedAt: Date.now(),
+      ...(last && !last.ok ? { last: undefined } : {}),
+    },
+    sel
+  );
 }
 
-export async function getCookies(userId: string, integration: string): Promise<CookieData | null> {
-  const row = await db.get<{ cookies: Buffer }>(
-    "SELECT cookies FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
-    [userId, integration]
-  );
+export async function getCookies(userId: string, integration: string, sel?: CookieSel): Promise<CookieData | null> {
+  let row: { cookies: Buffer } | undefined;
+  if (sel?.connectionId !== undefined) {
+    const id = await resolveConnectionId(userId, integration, { connectionId: sel.connectionId });
+    if (id === null) return null;
+    row = await db.get<{ cookies: Buffer }>("SELECT cookies FROM connections WHERE id = ?", [id]);
+  } else {
+    row = await db.get<{ cookies: Buffer }>(
+      "SELECT cookies FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
+      [userId, integration]
+    );
+  }
 
   if (!row?.cookies) return null;
 
@@ -148,7 +220,20 @@ export async function getCookies(userId: string, integration: string): Promise<C
   return JSON.parse(decrypted) as CookieData;
 }
 
-export async function deleteCookies(userId: string, integration: string): Promise<void> {
+/**
+ * Disconnect. A connection id removes that account only. Without one: flag
+ * off, every row goes (one row, as always); flag on, the default account only,
+ * like deleteToken, so the other accounts survive.
+ */
+export async function deleteCookies(userId: string, integration: string, sel?: CookieSel): Promise<void> {
+  if (sel?.connectionId !== undefined) {
+    await deleteToken(userId, integration, { connectionId: sel.connectionId });
+    return;
+  }
+  if (config.MULTI_ACCOUNT_ENABLED) {
+    await deleteToken(userId, integration);
+    return;
+  }
   await db.run("DELETE FROM connections WHERE user_id = ? AND integration = ?", [userId, integration]);
 }
 
@@ -159,8 +244,8 @@ export function isCookieExpired(data: CookieData): boolean {
   return liveCount === 0;
 }
 
-export async function hasValidCookies(userId: string, integration: string): Promise<boolean> {
-  const data = await getCookies(userId, integration);
+export async function hasValidCookies(userId: string, integration: string, sel?: CookieSel): Promise<boolean> {
+  const data = await getCookies(userId, integration, sel);
   if (!data || isCookieExpired(data)) return false;
-  return !(await getReconnectState(userId, integration)).deadAt;
+  return !(await getReconnectState(userId, integration, sel)).deadAt;
 }

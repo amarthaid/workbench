@@ -482,9 +482,11 @@ async function runSingle(
         integ?.auth.type === "none"
           ? true
           : integ?.auth.type === "cookie"
-            ? await (actor
-                ? ensureCookieSession(userId, targetTool.integration, NO_RECONNECT)
-                : ensureCookieSession(userId, targetTool.integration))
+            ? await (connectionId !== undefined
+                ? ensureCookieSession(userId, targetTool.integration, { ...(actor ? NO_RECONNECT : {}), connectionId })
+                : actor
+                  ? ensureCookieSession(userId, targetTool.integration, NO_RECONNECT)
+                  : ensureCookieSession(userId, targetTool.integration))
             : !!(await (connectionId !== undefined
                 ? getToken(userId, targetTool.integration, { connectionId })
                 : getToken(userId, targetTool.integration)));
@@ -1094,7 +1096,7 @@ export const metaTools = [
       const items = await Promise.all(
         integrations.map(async (i) => {
           const rows =
-            config.MULTI_ACCOUNT_ENABLED && i.auth.type !== "none" && i.auth.type !== "cookie" && i.multiAccount !== false
+            config.MULTI_ACCOUNT_ENABLED && i.auth.type !== "none" && i.multiAccount !== false
               ? await listAccounts(ctx.userId, i.name)
               : [];
           return {
@@ -1105,7 +1107,7 @@ export const metaTools = [
               i.auth.type === "none"
                 ? true
                 : i.auth.type === "cookie"
-                  ? await hasValidCookies(ctx.userId, i.name)
+                  ? (await hasValidCookies(ctx.userId, i.name)) || rows.some((r) => r.connected)
                   : !!(await getToken(ctx.userId, i.name)) || rows.some((r) => r.connected),
             // Only past one account: a single account looks exactly as before.
             ...(rows.length >= 2

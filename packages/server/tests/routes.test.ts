@@ -719,6 +719,48 @@ describe("API routes", () => {
       expect(markConnected).not.toHaveBeenCalled();
     });
 
+    it("cookie with instance: opens the chosen instance's login page; a bad URL opens nothing", async () => {
+      const { navigate } = await import("../src/auth/browser-session");
+      const { __deps } = await import("../src/auth/cookie-instance");
+      const realBlocked = __deps.isBlockedRequest;
+      __deps.isBlockedRequest = async () => false;
+      vi.mocked(navigate).mockClear();
+      vi.spyOn(registry, "getIntegration").mockReturnValue({
+        ...mockCookieInteg,
+        auth: { ...mockCookieInteg.auth, instance: { label: "URL", default: "https://legacy.com" } },
+      });
+      try {
+        const app = await buildApp();
+        const ok = await app.inject({
+          method: "GET",
+          url: "/api/auth/legacy?instanceUrl=" + encodeURIComponent("https://uat.legacy.example.org"),
+          headers: { authorization: "Bearer valid-jwt" },
+        });
+        expect(ok.statusCode).toBe(200);
+        expect(JSON.parse(ok.body).loginUrl).toBe("https://uat.legacy.example.org/login");
+        expect(vi.mocked(navigate).mock.calls.at(-1)?.[1]).toBe("https://uat.legacy.example.org/login");
+
+        vi.mocked(navigate).mockClear();
+        const bad = await app.inject({
+          method: "GET",
+          url: "/api/auth/legacy?instanceUrl=" + encodeURIComponent("http://uat.legacy.example.org"),
+          headers: { authorization: "Bearer valid-jwt" },
+        });
+        expect(bad.statusCode).toBe(400);
+        expect(JSON.parse(bad.body).code).toBe("INVALID_INSTANCE");
+        expect(navigate).not.toHaveBeenCalled();
+
+        const detail = await app.inject({
+          method: "GET",
+          url: "/api/integrations/legacy",
+          headers: { authorization: "Bearer valid-jwt" },
+        });
+        expect(JSON.parse(detail.body).instance).toEqual({ label: "URL", default: "https://legacy.com" });
+      } finally {
+        __deps.isBlockedRequest = realBlocked;
+      }
+    });
+
     it("returns login_required + live-view info when no live cookies", async () => {
       const { navigate } = await import("../src/auth/browser-session");
       vi.spyOn(registry, "getIntegration").mockReturnValue(mockCookieInteg);

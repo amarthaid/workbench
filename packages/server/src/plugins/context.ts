@@ -4,7 +4,8 @@ import { getCookies, CookieData, isCookieExpired } from "../auth/cookie";
 import { registry } from "./registry";
 import { matchesDead } from "../auth/reconnect/dead";
 import { reconnectSession } from "../auth/reconnect/runner";
-import { getReconnectState, updateReconnectState } from "../auth/reconnect/state";
+import { updateReconnectState } from "../auth/reconnect/state";
+import { resolveCookieAuth, instanceUrlFromConfig } from "../auth/cookie-instance";
 
 function buildCookieHeader(data: CookieData, targetHost: string): string {
   const nowSec = Math.floor(Date.now() / 1000);
@@ -67,8 +68,9 @@ async function resolveAtlassianCloudId(
 }
 
 export interface CreateContextOptions {
-  // Run as this connection row instead of the default one. Never used for cookie
-  // integrations, which keep one session per person and always use the default.
+  // Run as this connection row instead of the default one. For a cookie
+  // integration that is the account's own cookies, instance host and
+  // reconnect state (MULTI_ACCOUNT_ENABLED).
   connectionId?: number;
   // false: a dead cookie session is returned as is, never revived through the
   // reconnect recipe (a call made on someone else's behalf, a delegated Space).
@@ -157,16 +159,19 @@ export async function createContext(
 
       if (integrationConfig?.auth.type === "cookie") {
         if (!cookieData) {
-          cookieData = await getCookies(userId, integration);
+          cookieData = await getCookies(userId, integration, sel);
           if (!cookieData || isCookieExpired(cookieData)) {
             throw new Error("NOT_CONNECTED");
           }
         }
 
+        // The connection's own host: with an instance, only that account's
+        // host is allowed, never another account's or the manifest default's.
+        const cookieAuth = resolveCookieAuth(integrationConfig.auth, instanceUrlFromConfig(parsedConfig));
         const targetHost = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
         const allowed = [
-          integrationConfig.auth.targetDomain,
-          ...(integrationConfig.auth.cookieDomains ?? []),
+          cookieAuth.targetDomain,
+          ...(cookieAuth.cookieDomains ?? []),
         ].map((d) => d.replace(/^\./, "").toLowerCase());
 
         if (!allowed.some((d) => targetHost === d || targetHost.endsWith("." + d))) {
@@ -180,17 +185,17 @@ export async function createContext(
           return fetch(url, { ...init, headers, redirect: "manual" });
         };
         const res = await send();
-        const session = integrationConfig.auth.session;
+        const session = cookieAuth.session;
         if (!session || !matchesDead(res, session.dead, url)) return res;
-        if (!integrationConfig.auth.reconnect || opts?.autoReconnect === false) {
-          await updateReconnectState(userId, integration, { deadAt: Date.now() });
+        if (!cookieAuth.reconnect || opts?.autoReconnect === false) {
+          await updateReconnectState(userId, integration, { deadAt: Date.now() }, sel);
           return res;
         }
         // The runner applies the cooldown itself, after its fast path (which
         // types nothing), and marks the session dead when it refuses.
-        const outcome = await reconnectSession(userId, integration);
+        const outcome = await (sel ? reconnectSession(userId, integration, sel) : reconnectSession(userId, integration));
         if (!outcome.ok || !isReplayableBody(init?.body)) return res;
-        const fresh = await getCookies(userId, integration);
+        const fresh = await getCookies(userId, integration, sel);
         if (!fresh) return res;
         cookieData = fresh;
         const retried = await send();
@@ -198,10 +203,15 @@ export async function createContext(
           // The recipe "succeeded" but its cookies are still refused. Record it
           // as a failed attempt so the cooldown holds the rate at its promised cap.
           const now = Date.now();
-          await updateReconnectState(userId, integration, {
-            deadAt: now,
-            last: { at: now, ok: false, error: "verify: PROBE_FAILED" },
-          });
+          await updateReconnectState(
+            userId,
+            integration,
+            {
+              deadAt: now,
+              last: { at: now, ok: false, error: "verify: PROBE_FAILED" },
+            },
+            sel
+          );
         }
         return retried;
       }

@@ -44,9 +44,9 @@ const view = (rows: Awaited<ReturnType<typeof listAccounts>>): AccountView[] =>
  * - omitted, read tool: the default row (ACCOUNT_REQUIRED if there is none).
  * - omitted, write or destructive tool: ACCOUNT_REQUIRED, so the agent asks.
  *
- * Never selectable: no integration auth ("none"), cookie integrations (one
- * browser session per person, always the default row) and integrations that
- * declare `multiAccount: false`.
+ * Never selectable: no integration auth ("none") and integrations that
+ * declare `multiAccount: false`. Cookie integrations are selectable: each
+ * account is its own connection row (its own cookies and instance host).
  *
  * A delegated call (`actor`) never sees the owner's aliases or labels, ignores
  * any requested account, and runs as the pinned connection when the caller
@@ -60,7 +60,7 @@ export async function selectAccount(
   opts: { requested?: string; actor?: boolean; pinnedConnectionId?: number } = {}
 ): Promise<Selection> {
   if (!config.MULTI_ACCOUNT_ENABLED || !integ) return { ok: true, multi: false };
-  if (integ.auth.type === "none" || integ.auth.type === "cookie" || integ.multiAccount === false) {
+  if (integ.auth.type === "none" || integ.multiAccount === false) {
     return { ok: true, multi: false };
   }
   const rows = await listAccounts(userId, integration);
