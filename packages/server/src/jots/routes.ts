@@ -109,10 +109,12 @@ function streamFile(
   manifest?: Manifest | null
 ): FastifyReply {
   // resolveInside is string arithmetic; a symlink in the tree would pass it.
-  if (!realpathInside(jotDir, filePath)) return reply.code(404).send("Not found");
+  // Open the real path that was checked, not the requested name.
+  const real = realpathInside(jotDir, filePath);
+  if (!real) return reply.code(404).send("Not found");
   setJotSecurityHeaders(reply, manifest);
   return (
-    sendFile(req, reply, filePath, { contentType: contentType(filePath), lastModified: false }) ??
+    sendFile(req, reply, real, { contentType: contentType(filePath), lastModified: false }) ??
     reply.code(404).send("Not found")
   );
 }

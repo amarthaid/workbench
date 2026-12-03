@@ -442,6 +442,13 @@ describe("spaces/routes streaming, ranges and caching", () => {
     expect(res.headers["content-range"]).toBeUndefined();
   });
 
+  it("serves a symlink that stays inside the Space, from its real file", async () => {
+    fs.symlinkSync(path.join(tmp, "s1", "app.js"), path.join(tmp, "s1", "alias.js"));
+    const res = await app.inject({ method: "GET", url: `/s/s1/app/${mintSig("s1", "u1")}/alias.js` });
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toBe("run()");
+  });
+
   it("404s a symlink that points out of the Space directory", async () => {
     fs.writeFileSync(path.join(tmp, "outside-secret.txt"), "secret");
     fs.symlinkSync(path.join(tmp, "outside-secret.txt"), path.join(tmp, "s1", "leak.txt"));

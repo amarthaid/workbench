@@ -306,9 +306,19 @@ describe("static/send-file realpathInside", () => {
     fs.writeFileSync(path.join(tmp, "outside.txt"), "secret");
     fs.symlinkSync(path.join(tmp, "outside.txt"), path.join(root, "link.txt"));
     fs.symlinkSync(path.join(root, "ok.txt"), path.join(root, "inner-link.txt"));
-    expect(realpathInside(root, path.join(root, "ok.txt"))).toBe(true);
-    expect(realpathInside(root, path.join(root, "inner-link.txt"))).toBe(true);
-    expect(realpathInside(root, path.join(root, "link.txt"))).toBe(false);
-    expect(realpathInside(root, path.join(root, "missing.txt"))).toBe(false);
+    // Returns the resolved real path, which is what gets opened.
+    expect(realpathInside(root, path.join(root, "ok.txt"))).toBe(path.join(root, "ok.txt"));
+    expect(realpathInside(root, path.join(root, "inner-link.txt"))).toBe(path.join(root, "ok.txt"));
+    expect(realpathInside(root, path.join(root, "link.txt"))).toBeNull();
+    expect(realpathInside(root, path.join(root, "missing.txt"))).toBeNull();
+  });
+
+  it("sendFile refuses to open a symlink itself (callers pass the real path)", async () => {
+    fs.symlinkSync(file, path.join(tmp, "alias.mp4"));
+    expect((await get("/f/alias.mp4")).statusCode).toBe(404);
+    // The real file is served exactly as before.
+    const res = await get("/f/clip.mp4", { range: "bytes=0-1" });
+    expect(res.statusCode).toBe(206);
+    expect(res.body).toBe("01");
   });
 });

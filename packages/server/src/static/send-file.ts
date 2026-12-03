@@ -72,18 +72,20 @@ function httpDateSeconds(text: string): number | null {
 }
 
 /**
- * True when `filePath` really lives inside `root` once every symlink on both
- * sides is resolved (`/tmp` is itself a symlink on macOS, so the root is
- * resolved too). A missing file is false. `resolveInside` alone is string
- * arithmetic and cannot see a symlink.
+ * The real path of `filePath` when it lives inside `root` once every symlink
+ * on both sides is resolved (`/tmp` is itself a symlink on macOS, so the root
+ * is resolved too); null when it escapes or is missing. `resolveInside` alone
+ * is string arithmetic and cannot see a symlink. Callers open the returned
+ * path, not the requested name, so a symlink swapped in after this check
+ * cannot redirect the read (sendFile also opens with O_NOFOLLOW).
  */
-export function realpathInside(root: string, filePath: string): boolean {
+export function realpathInside(root: string, filePath: string): string | null {
   try {
     const base = fs.realpathSync(root);
     const real = fs.realpathSync(filePath);
-    return real === base || real.startsWith(base + path.sep);
+    return real === base || real.startsWith(base + path.sep) ? real : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -102,7 +104,9 @@ export function sendFile(
 ): FastifyReply | null {
   let fd: number;
   try {
-    fd = fs.openSync(filePath, "r");
+    // O_NOFOLLOW: callers pass a realpath, so a final symlink here means the
+    // tree changed after the containment check. Refuse it.
+    fd = fs.openSync(filePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   } catch {
     return null;
   }
