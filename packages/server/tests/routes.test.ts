@@ -678,6 +678,26 @@ describe("API routes", () => {
       auth: { type: "cookie" as const, loginUrl: "https://legacy.com/login", targetDomain: "legacy.com", cookieDomains: [] },
     };
 
+    it("a repeated instanceUrl (an array) is a 400 INVALID_INSTANCE_URL, not a 500, for cookie and oauth2", async () => {
+      const { navigate } = await import("../src/auth/browser-session");
+      const { buildPluginAuthUrl } = await import("../src/auth/plugin-oauth");
+      vi.mocked(navigate).mockClear();
+      vi.mocked(buildPluginAuthUrl).mockClear();
+      const app = await buildApp();
+      const qs = "?instanceUrl=" + encodeURIComponent("https://a.example.com") + "&instanceUrl=" + encodeURIComponent("https://b.example.com");
+      for (const integ of [
+        { ...mockCookieInteg, auth: { ...mockCookieInteg.auth, instance: { label: "URL", default: "https://legacy.com" } } },
+        mockOauthInteg,
+      ]) {
+        vi.spyOn(registry, "getIntegration").mockReturnValue(integ);
+        const res = await app.inject({ method: "GET", url: `/api/auth/${integ.name}${qs}`, headers: { authorization: "Bearer valid-jwt" } });
+        expect(res.statusCode, integ.name).toBe(400);
+        expect(JSON.parse(res.body).code).toBe("INVALID_INSTANCE_URL");
+      }
+      expect(navigate).not.toHaveBeenCalled();
+      expect(buildPluginAuthUrl).not.toHaveBeenCalled();
+    });
+
     it("returns oauth2 URL for oauth2 integration", async () => {
       vi.spyOn(registry, "getIntegration").mockReturnValue(mockOauthInteg);
       const app = await buildApp();

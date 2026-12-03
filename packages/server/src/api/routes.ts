@@ -230,6 +230,19 @@ async function refusedInstanceWithoutPortal(
 }
 
 /**
+ * `instanceUrl` from a query string: absent or one string. A repeated
+ * parameter (`?instanceUrl=a&instanceUrl=b` parses to an array) or anything
+ * else is a 400 INVALID_INSTANCE_URL, not a 500 from `.trim()` further down.
+ * Answers `null` when it already replied.
+ */
+function queryInstanceUrl(query: unknown, reply: FastifyReply): { value: string | undefined } | null {
+  const v = query && typeof query === "object" ? (query as Record<string, unknown>).instanceUrl : undefined;
+  if (v === undefined || typeof v === "string") return { value: v };
+  reply.status(400).send({ error: "instanceUrl must be a single string", code: "INVALID_INSTANCE_URL" });
+  return null;
+}
+
+/**
  * Capture side of the same rule: a plan that would add an account on an
  * origin other than the manifest default, or move the one row to another
  * origin, is committed only by a portal session. Answers true when it replied.
@@ -710,7 +723,9 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (integ.auth.type === "cookie") {
-      const { instanceUrl } = request.query as { instanceUrl?: string };
+      const q = queryInstanceUrl(request.query, reply);
+      if (!q) return reply;
+      const instanceUrl = q.value;
       if (await refusedInstanceWithoutPortal(request, reply, user.userId, instanceUrl)) return reply;
       try {
         return await startCookieConnect(user.userId, integration, integ.auth, { instanceUrl });
@@ -721,9 +736,10 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (integ.auth.type === "oauth2") {
+      const q = queryInstanceUrl(request.query, reply);
+      if (!q) return reply;
       try {
-        const { instanceUrl } = request.query as { instanceUrl?: string };
-        const url = await startPluginOAuth(reply, user.userId, integration, { instanceUrl });
+        const url = await startPluginOAuth(reply, user.userId, integration, { instanceUrl: q.value });
         return { type: "oauth2", url };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1321,18 +1337,20 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       }
       const intent = request.query.intent;
       if (!parseConnectIntent(intent)) return reply.status(400).send({ error: "intent must be add or reconnect:<id>" });
+      const q = queryInstanceUrl(request.query, reply);
+      if (!q) return reply;
       if (integ.auth.type === "cookie") {
         // The live view opens on this instance's login page; capture stores to
         // the new or chosen row (auth/cookie-connect.ts).
         try {
-          return await startCookieConnect(userId, integration, integ.auth, { instanceUrl: request.query.instanceUrl, intent });
+          return await startCookieConnect(userId, integration, integ.auth, { instanceUrl: q.value, intent });
         } catch (err) {
           if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
           return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
         }
       }
       try {
-        const url = await startPluginOAuth(reply, userId, integration, { instanceUrl: request.query.instanceUrl, intent });
+        const url = await startPluginOAuth(reply, userId, integration, { instanceUrl: q.value, intent });
         return { type: "oauth2", url };
       } catch (err) {
         return reply.status(503).send({ error: err instanceof Error ? err.message : String(err) });

@@ -188,6 +188,19 @@ describe("connect start: an instance URL needs a portal session", () => {
   });
 });
 
+describe("a repeated instanceUrl query parameter", () => {
+  it("is a 400 INVALID_INSTANCE_URL on the legacy route and on plugin start, and nothing opens", async () => {
+    await fresh(true);
+    const qs = `?instanceUrl=${encodeURIComponent(EVIL)}&instanceUrl=${encodeURIComponent(PROD)}`;
+    for (const url of [`/api/auth/${I}${qs}`, `/api/auth/plugin/${I}/start${qs}&intent=add`]) {
+      const r = await app.inject({ method: url.includes("/start") ? "POST" : "GET", url, headers: portal });
+      expect(r.statusCode, url).toBe(400);
+      expect(r.json().code).toBe("INVALID_INSTANCE_URL");
+    }
+    expect(h.navigated).toEqual([]);
+  });
+});
+
 describe("capture: committing a move to another origin needs a portal session", () => {
   it("flag off: a portal-started move is refused to an API key capture, stored for the portal (and its bindings dropped)", async () => {
     await fresh(false);
