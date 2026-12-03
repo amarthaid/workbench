@@ -10,7 +10,10 @@
 import { domainToASCII } from "node:url";
 import { isIP } from "node:net";
 
-export type SpaceOriginUse = "embed" | "media" | "code";
+// `embed` and `link` add nothing to the Space CSP: the portal plays embeds and
+// opens links itself, so the list is read by the portal through
+// GET /api/spaces/embed-origins. `media` and `code` open CSP directives.
+export type SpaceOriginUse = "embed" | "media" | "code" | "link";
 
 export interface SpaceOrigin {
   origin: string;
@@ -19,7 +22,7 @@ export interface SpaceOrigin {
   added_at: number | null;
 }
 
-export const SPACE_ORIGIN_USES: readonly SpaceOriginUse[] = ["embed", "media", "code"];
+export const SPACE_ORIGIN_USES: readonly SpaceOriginUse[] = ["embed", "media", "code", "link"];
 export const MAX_SPACE_ORIGINS = 100;
 export const MAX_SPACE_ORIGIN_LENGTH = 200;
 

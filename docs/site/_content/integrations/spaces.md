@@ -178,14 +178,15 @@ An admin can allow hosts instance-wide on the Admin Config page (or with `PUT /a
 | Video and embeds | nothing in the Space's policy: the portal's player only | `https://www.youtube-nocookie.com` |
 | Images, media and fonts | `img-src`, `media-src`, `font-src` | `https://cdn.example.com` |
 | Styles and scripts | `style-src`, `script-src` | a vetted CDN path such as `https://cdn.example.com/lib@1.2.3/` |
+| Links | nothing in the Space's policy: the portal opens the link | `https://docs.example.com` |
 
-The images, media and fonts and the styles and scripts hosts are appended to the directives above; with no such host the header is byte for byte what is shown. `frame-src` is `'none'` always: a Space never frames another site, whatever the list holds, because a frame nested in a sandboxed Space inherits its sandbox and a video player cannot run there. Video and embed hosts are instead played by the portal (see [Playing a video](#playing-a-video)). Nothing else changes: `connect-src`, `form-action`, `base-uri`, `default-src`, `frame-ancestors` and the `sandbox` directive can never be configured, and the existing `'unsafe-inline'` and `'unsafe-eval'` rules are unchanged.
+The images, media and fonts and the styles and scripts hosts are appended to the directives above; with no such host the header is byte for byte what is shown. `frame-src` is `'none'` always: a Space never frames another site, whatever the list holds, because a frame nested in a sandboxed Space inherits its sandbox and a video player cannot run there. Video and embed hosts are instead played by the portal (see [Playing a video](#playing-a-video)), and link hosts are opened by the portal in a new tab (see [Opening links](#opening-links)). Nothing else changes: `connect-src`, `form-action`, `base-uri`, `default-src`, `frame-ancestors` and the `sandbox` directive can never be configured, and the existing `'unsafe-inline'` and `'unsafe-eval'` rules are unchanged.
 
 - **Styles and scripts is a code grant.** A host allowed for it can run script and restyle every Space that can reach the bridge, so list only a vetted CDN, pinned to a path prefix when the host serves other people's files too. A path that ends in `/` is a prefix; a path without it matches that one file. A bare `/` path is not kept, because CSP would then match only the host's root document.
 - **Entries are strict.** https only, no credentials, query, fragment or wildcard, no IP address, `localhost` or single-label host, at most 200 characters per entry and 100 entries, at least one use, no duplicates. Internationalised hosts are entered as punycode. Anything that could end a CSP source (a space, `;`, `,`, a quote, a control character) is refused.
 - **Removal takes effect on the next load.** Space files are `private, no-store`, and other workers pick the change up within `INSTANCE_SETTINGS_POLL_SECONDS`. A Space that is already open keeps what it loaded until it is reopened.
 - **Audited.** Each add, removal and change of uses is one audit row (`SPACE_ORIGIN_ADD`, `SPACE_ORIGIN_REMOVE`, `SPACE_ORIGIN_UPDATE`) with the origin and its uses.
-- **Viewers.** A Space can load content from the hosts the admin allowed for media and code, and the portal can play video from the hosts allowed for video and embeds. Those hosts can see the viewer's IP address. Adding or removing a host does not ask anyone to approve again, because it is not a property of the Space.
+- **Viewers.** A Space can load content from the hosts the admin allowed for media and code, the portal can play video from the hosts allowed for video and embeds, and it can open the hosts allowed for links in a new tab. Those hosts can see the viewer's IP address. Adding or removing a host does not ask anyone to approve again, because it is not a property of the Space.
 
 > [!WARNING] Exfiltration-resistant, not exfiltration-proof
 > A sandboxed frame can still navigate itself to an outside URL and put data in it. The shell stops a Space that navigates (and a navigated document never gets the bridge port), but whatever was in the URL has left. DNS prefetch is not governed by CSP either. Mitigations: authors are signed-in members, consent lists every tool, every call is audited, and admins can delete any Space.
@@ -204,6 +205,66 @@ thumbnail.addEventListener("click", () => {
 `workbench.video.open(url)` returns a promise that resolves `{ opened: true }` once the viewer has the portal's player open over the Space (it does not wait for the player to close). The player is the portal's, outside the Space's sandbox; the viewer's browser contacts the video host only after the player opens, not when the page loads. The intended pattern is an image with a click handler as the thumbnail, so the viewer presses Play on purpose.
 
 Supported links: YouTube (`watch`, `youtu.be`, `embed` and `shorts`), Vimeo, Google Drive file links, Loom share links, and any https URL whose origin is on the admin list with the video and embeds use. An admin must have allowed the host: otherwise the promise rejects with `EMBED_NOT_ALLOWED`. The URL must be a string of 1 to 2048 characters starting with `https://`, or it rejects with `INVALID_ARGS` without a round trip. `GET /api/spaces/embed-origins` returns the allowed origins to the portal (see Portal API below).
+
+## Routing and shareable links
+
+A Space is usually one page with several screens. The portal keeps the screen the viewer is on in its own address, after `#`:
+
+```
+https://portal.example.com/s/sprint-board#/report/42?tab=chart
+```
+
+Everything after `#` is the Space's **route**. The browser never sends it to the server, so it is not in any request log, and it does not clash with the `/s/<name>` page. The portal stores it and hands it back to the Space as text: it never parses or interprets it. Copy the address and send it, and the person who opens it lands on the same screen (through exactly the same sharing, consent and approval checks as `/s/<name>`).
+
+```js
+workbench.route.current                 // "/report/42?tab=chart" when opened from that link
+workbench.route.push("/report/43")      // new history entry, the address updates without a reload
+workbench.route.replace("/report/43")   // update the address, no new entry
+workbench.route.title("Report 43")      // the browser tab title for this entry
+const off = workbench.route.onChange((route) => render(route))  // Back, Forward or an edited address
+off()                                   // stop listening
+```
+
+- **`current`** is the route the Space was opened with: it arrives with the bridge handshake, before any of the page's requests can resolve, so read it after the first `await` (for example after `workbench.me()`), or render `/` first and again from `onChange`. It is `/` until the bridge connects and when the address has no route. `onChange` does not fire for this initial route.
+- **`push` and `replace`** update `current` at once and resolve when the portal has the request. They do not call `onChange`: that is only for changes the page did not make.
+- **`title(text)`** sets the browser tab title for the current entry, up to 200 characters.
+- **Back and Forward** move between the entries the Space pushed and call `onChange` with the route. Back past the first screen leaves the Space like any other page.
+
+**Existing hash routers.** `workbench.route.syncHash()` mirrors the Space's own `location.hash` with the route, both ways: a hash change inside the Space (a plain `<a href="#/report/42">`, React Router's `HashRouter`, Vue Router in hash mode) is pushed, and a route from Back, Forward or a shared link is written to `location.hash`, which the router already listens to. It is the zero-code path: add one line and the router gets shareable addresses and Back/Forward.
+
+```html
+<script src="/s/_sdk/workbench.js"></script>
+<script>workbench.route.syncHash();</script>
+```
+
+It applies the shared route to `location.hash` once when the bridge connects, ignores hash changes made before that (so a router starting at `#/` does not overwrite a shared link), and never pushes back a hash it wrote itself. It returns a stop function. Use either `syncHash` or your own `push` and `onChange` calls, not both.
+
+**Limits.** A route is text of at most 1000 characters, counted after a leading `/` is added when it is missing, with no control characters (U+0000 to U+001F, U+007F); anything else rejects with `INVALID_ARGS` without a round trip. The portal applies the same rules. Pushes are rate limited and coalesced, so a page cannot flood the browser history: route on user actions, not on every keystroke or scroll position.
+
+**One page, several screens.** Moving between separate HTML files of a Space (`report.html` to `settings.html`) still counts as leaving: the portal stops a Space whose frame navigates, and a navigated document never gets the bridge. The route is how a Space has screens.
+
+## Opening links
+
+A Space cannot navigate the viewer anywhere itself (its frame has no `allow-popups` and the portal stops a Space that navigates), so it asks the portal:
+
+```js
+link.addEventListener("click", (e) => {
+  e.preventDefault();
+  workbench.openLink("/s/sprint-board#/report/42")
+    .then(({ opened }) => { if (!opened) console.log("viewer cancelled the Open link button"); })
+    .catch((err) => console.warn(err.code, err.message));
+});
+```
+
+`workbench.openLink(url, { newTab? })` takes a workbench path starting with `/` (not `//`) or an `https://` URL, of 1 to 2048 characters with no control characters; anything else rejects with `INVALID_ARGS` without a round trip.
+
+- **Workbench links** (a path, or a URL on the portal's own origin) are always allowed and open at once in the same tab, so Back returns to the Space. Pass `{ newTab: true }` to open a new tab instead. Opening another Space this way goes through its own sharing, consent and approval checks.
+- **Outside links to a listed host** (https, on the admin's trusted origins list with the **Links** use, see [Trusted origins](#trusted-origins)) open at once in a new tab, with `noopener` and `noreferrer`, so the site gets neither a handle on the portal nor the portal address.
+- **Outside links to any other host** cannot be opened by the Space at all: the promise rejects with `LINK_NOT_ALLOWED`. A plain `<a href>` in the page is still something the viewer can right-click and open themselves; the Space cannot open it.
+
+There is no confirmation prompt for allowed links. **Call `openLink` from a click handler**, though: a browser lets the portal open a new tab only right after a click, and a click inside the Space counts (the user activation passes to the portal). If `openLink` is called without a recent click, the portal shows a small **Open link** button instead, and the promise waits for the viewer.
+
+The promise resolves `{ opened: true }` when the link was opened, and `{ opened: false }` only when the viewer cancels that fallback button.
 
 ## The gallery
 
@@ -227,7 +288,7 @@ Used by the portal shell. Portal session JWT only (`Authorization: Bearer`); API
 | Method and path | Purpose |
 |---|---|
 | `GET /api/spaces` | Spaces the viewer can open, with `delegate_access` and `delegation_suspended`, and the viewer's own `favorited` and `last_opened_at`, the people-count `favorite_count`, and for the owner `viewers_30d` (see [The gallery](#the-gallery)) |
-| `GET /api/spaces/embed-origins` | The origins an admin allowed for video and embeds: `{ origins: string[] }`, path prefixes included. `Cache-Control: private, max-age=30`. |
+| `GET /api/spaces/embed-origins` | The origins an admin allowed: `{ origins: string[], link_origins: string[] }`, path prefixes included. `origins` has the video and embeds use, `link_origins` the links use. `Cache-Control: private, max-age=30`. |
 | `GET /api/spaces/:name` | Metadata, tools with `effect`, `connected`, `delegable`, `approval` (`"auto"` or `"ask"`, absent for read tools) and `approvalEditable`, `consented`, `reconsent_reason` (`"tools"`, `"approvals"` or `"page"`, only when the viewer had approved before and no longer satisfies consent), `consent_hash`, `appUrl`, `delegate_access`, `delegation_suspended`, `delegation_off`; the owner also gets `tools_hash` and `can_delegate`. For a viewer of a delegated Space whose owner is missing a connection, `delegation_off` is `{ reason: "owner_not_connected", message }` |
 | `DELETE /api/spaces/:name` | Owner only: delete the Space with its shares, consents, approvals, per-person state, stored values, files and open access requests. 404 for a Space the caller cannot open, 403 `FORBIDDEN` for one they can open but do not own; answers `{ deleted: true }`. One audit row with action `SPACE_DELETE` (`integration` `spaces`, `tool` `space:<name>`) is written; a failed audit write is logged and the delete stands |
 | `PATCH /api/spaces/:name` | Owner only: change `title` and `description` (`{ title?, description? }`; an empty description clears it; 120 and 1000 characters at most). It does not change the tool list, so nobody is asked to approve again, and it does not count as the Space being updated. An agent's next `deploy_space` sets both again |

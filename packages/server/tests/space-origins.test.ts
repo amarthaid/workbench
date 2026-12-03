@@ -200,6 +200,18 @@ describe("normaliseSpaceOriginsInput", () => {
     const r = normaliseSpaceOriginsInput([{ origin: "https://a.example.com", uses: ["code", "embed", "code"] }]);
     expect(r).toEqual({ ok: true, entries: [{ origin: "https://a.example.com", uses: ["embed", "code"] }] });
   });
+  it("accepts the link use, ordered last: embed, media, code, link", () => {
+    const r = normaliseSpaceOriginsInput([{ origin: "https://a.example.com", uses: ["link", "code", "embed", "media", "link"] }]);
+    expect(r).toEqual({ ok: true, entries: [{ origin: "https://a.example.com", uses: ["embed", "media", "code", "link"] }] });
+    expect(normaliseSpaceOriginsInput([{ origin: "https://docs.example.com", uses: ["link"] }])).toEqual({
+      ok: true,
+      entries: [{ origin: "https://docs.example.com", uses: ["link"] }],
+    });
+  });
+  it("names link among the allowed uses when a use is unknown", () => {
+    const r = normaliseSpaceOriginsInput([{ origin: "https://a.example.com", uses: ["links"] }]);
+    expect(!r.ok && r.message).toContain("embed, media, code, link");
+  });
   it("rejects duplicates after normalisation, naming the entry", () => {
     const r = normaliseSpaceOriginsInput([
       { origin: "https://A.example.com:443/", uses: ["embed"] },
@@ -256,10 +268,15 @@ describe("parseSpaceOrigins (stored value)", () => {
     expect(out).toEqual([{ origin: "https://a.example.com", uses: ["embed"], added_by: "admin@example.com", added_at: 5 }]);
     expect(parseSpaceOrigins("junk")).toEqual([]);
   });
+  it("keeps a stored link entry", () => {
+    expect(parseSpaceOrigins([{ origin: "https://docs.example.com", uses: ["link", "media"] }])).toEqual([
+      { origin: "https://docs.example.com", uses: ["media", "link"], added_by: null, added_at: null },
+    ]);
+  });
 });
 
 describe("spaceCsp with trusted origins", () => {
-  const set = (list: { origin: string; uses: ("embed" | "media" | "code")[] }[]) =>
+  const set = (list: { origin: string; uses: ("embed" | "media" | "code" | "link")[] }[]) =>
     setSettingsForTest({ space_origins: list.map((e) => ({ ...e, added_by: null, added_at: null })) });
 
   it("an empty list gives today's exact policy", () => {
@@ -268,6 +285,11 @@ describe("spaceCsp with trusted origins", () => {
 
   it("embed adds nothing: the portal plays videos, so frame-src stays 'none'", () => {
     set([{ origin: "https://www.youtube-nocookie.com", uses: ["embed"] }]);
+    expect(spaceCsp()).toBe(baseCsp());
+  });
+
+  it("link adds nothing: the portal opens links, the Space never navigates", () => {
+    set([{ origin: "https://docs.example.com", uses: ["link"] }]);
     expect(spaceCsp()).toBe(baseCsp());
   });
 
@@ -306,12 +328,12 @@ describe("spaceCsp with trusted origins", () => {
   });
 
   it("frame-src is 'none' whatever the list holds", () => {
-    set([{ origin: "https://a.example.com", uses: ["embed", "media", "code"] }]);
+    set([{ origin: "https://a.example.com", uses: ["embed", "media", "code", "link"] }]);
     expect(spaceCsp().split("; ")).toContain("frame-src 'none'");
   });
 
   it("never touches connect-src, form-action, base-uri, default-src, sandbox or frame-ancestors", () => {
-    set([{ origin: "https://a.example.com", uses: ["embed", "media", "code"] }]);
+    set([{ origin: "https://a.example.com", uses: ["embed", "media", "code", "link"] }]);
     const parts = spaceCsp().split("; ");
     for (const fixed of [
       "sandbox allow-scripts allow-forms",
@@ -443,6 +465,35 @@ describe("PUT /api/admin/space-origins", () => {
       { origin: "https://added.example.com", uses: ["embed", "code"] },
     ]);
     expect(await db.all("SELECT 1 FROM audit_log")).toHaveLength(0);
+  });
+
+  it("round-trips the link use through PUT, GET and the audit log, adding nothing to the CSP", async () => {
+    const res = await put([
+      { origin: "https://docs.example.com", uses: ["link"] },
+      { origin: "https://cdn.example.com", uses: ["link", "media"] },
+    ]);
+    expect(res.statusCode).toBe(200);
+    const list = JSON.parse(res.body).space_origins;
+    expect(list.map((e: { origin: string; uses: string[] }) => [e.origin, e.uses])).toEqual([
+      ["https://docs.example.com", ["link"]],
+      ["https://cdn.example.com", ["media", "link"]],
+    ]);
+    const view = JSON.parse((await call("GET", "/api/admin/config")).body);
+    expect(view.space_origins).toEqual(list);
+    const o = "https://cdn.example.com";
+    expect(spaceCsp()).toBe(baseCsp(BASE, { img: o, media: o, font: o }));
+    const rows = await db.all<{ action: string; tool: string }>("SELECT action, tool FROM audit_log ORDER BY tool");
+    expect(rows.map((r) => [r.action, r.tool])).toEqual([
+      ["SPACE_ORIGIN_ADD", "admin.space-origins.add https://cdn.example.com uses=media,link"],
+      ["SPACE_ORIGIN_ADD", "admin.space-origins.add https://docs.example.com uses=link"],
+    ]);
+    await db.exec("DELETE FROM audit_log");
+    await put([{ origin: "https://docs.example.com", uses: ["embed", "link"] }]);
+    const changed = await db.all<{ action: string; tool: string }>("SELECT action, tool FROM audit_log ORDER BY action");
+    expect(changed.map((r) => [r.action, r.tool])).toEqual([
+      ["SPACE_ORIGIN_REMOVE", "admin.space-origins.remove https://cdn.example.com uses=media,link"],
+      ["SPACE_ORIGIN_UPDATE", "admin.space-origins.update https://docs.example.com uses=embed,link was=link"],
+    ]);
   });
 
   it("400 with a message naming the entry, saves nothing and audits nothing", async () => {
