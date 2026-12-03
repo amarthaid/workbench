@@ -566,3 +566,23 @@ describe("jots/routes password jot caching", () => {
     expect(res.headers["cache-control"]).toBeUndefined();
   });
 });
+
+describe("jots/routes directory redirect", () => {
+  beforeEach(() => {
+    deployJot({ name: "site", owner: "u1", access: "public", files: [{ path: "index.html", content: "root" }, { path: "sub/index.html", content: "sub" }, { path: "empty/x.txt", content: "x" }] });
+    deployJot({ name: "lock", owner: "u1", access: "password", passwordHash: hashPassword("pw"), files: [{ path: "index.html", content: "x" }, { path: "sub/index.html", content: "s" }] });
+  });
+
+  it("redirects a directory without a trailing slash, keeping the query", async () => {
+    const res = await app.inject({ method: "GET", url: "/j/site/sub?a=1" });
+    expect(res.statusCode).toBe(301);
+    expect(res.headers["location"]).toBe("/j/site/sub/?a=1");
+    expect((await app.inject({ method: "GET", url: "/j/site/sub/" })).body).toBe("sub");
+  });
+
+  it("does not redirect a directory without index.html, or before the password check", async () => {
+    expect((await app.inject({ method: "GET", url: "/j/site/empty" })).statusCode).toBe(404);
+    const locked = await app.inject({ method: "GET", url: "/j/lock/sub", headers: { accept: "application/json" } });
+    expect(locked.statusCode).toBe(401);
+  });
+});

@@ -195,3 +195,13 @@ export function sendFile(
   });
   return reply.send(stream);
 }
+
+/**
+ * The request URL with a `/` added to its path, query kept: where a
+ * directory requested without its trailing slash should go, so that the
+ * index.html it serves resolves relative URLs against the directory.
+ */
+export function withTrailingSlash(rawUrl: string): string {
+  const q = rawUrl.indexOf("?");
+  return q === -1 ? `${rawUrl}/` : `${rawUrl.slice(0, q)}/${rawUrl.slice(q)}`;
+}

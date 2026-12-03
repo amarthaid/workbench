@@ -10,7 +10,7 @@ import { contentType } from "./mime";
 import { verifyPassword, makeToken, verifyToken, cookieName } from "./auth";
 import { consume } from "./pending";
 import { extractTarGzToDir, JotExtractError } from "./extract";
-import { realpathInside, sendFile } from "../static/send-file";
+import { realpathInside, sendFile, withTrailingSlash } from "../static/send-file";
 
 function secret(): string {
   return config.SESSION_SECRET;
@@ -338,6 +338,13 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     if (stat.isDirectory()) {
       const idx = path.join(filePath, "index.html");
       if (!fs.existsSync(idx)) return reply.code(404).send("Not found");
+      // Without the slash, the index's relative URLs would resolve against
+      // the parent. Redirect only once it is known the page would be served.
+      if (!rest.endsWith("/")) {
+        if (!realpathInside(jotDir, idx)) return reply.code(404).send("Not found");
+        setJotSecurityHeaders(reply, manifest);
+        return reply.redirect(withTrailingSlash(req.raw.url ?? ""), 301);
+      }
       return streamFile(req, reply, jotDir, idx, manifest);
     }
     return streamFile(req, reply, jotDir, filePath, manifest);

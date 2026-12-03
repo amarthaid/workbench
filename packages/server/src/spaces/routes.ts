@@ -10,7 +10,7 @@ import { spacesRoot } from "./dir";
 import { consume } from "./pending";
 import { getSpace, isValidSpaceName, spaceDir, touchSpace, walkFiles } from "./store";
 import { sigExpiresAt, verifySig } from "./sig";
-import { realpathInside, sendFile } from "../static/send-file";
+import { realpathInside, sendFile, withTrailingSlash } from "../static/send-file";
 import { SDK_SOURCE } from "./sdk";
 import { getSettings } from "../settings/instance-settings";
 import type { SpaceOrigin, SpaceOriginUse } from "../settings/space-origins";
@@ -258,6 +258,13 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     if (stat.isDirectory()) {
       target = path.join(target, "index.html");
       if (!fs.existsSync(target)) return notFound(reply);
+      // Without the slash, the index's relative URLs would resolve against
+      // the parent. Redirect only once it is known the page would be served.
+      if (!rest.endsWith("/")) {
+        if (!realpathInside(dir, target)) return notFound(reply);
+        setSpaceHeaders(reply);
+        return reply.redirect(withTrailingSlash(req.raw.url ?? ""), 301);
+      }
     }
     // resolveInside is string arithmetic; a symlink in the tree would pass it.
     if (!realpathInside(dir, target)) return notFound(reply);

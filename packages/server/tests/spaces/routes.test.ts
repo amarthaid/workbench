@@ -251,6 +251,24 @@ describe("spaces/routes app files", () => {
     expect(res.headers["content-security-policy"]).toBe(cspFor("https://wb.example.com"));
   });
 
+  it("redirects a directory without a trailing slash, keeping the query", async () => {
+    const sig = mintSig("s1", "u1");
+    const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/sub?x=1&y=2` });
+    expect(res.statusCode).toBe(301);
+    expect(res.headers["location"]).toBe(`/s/s1/app/${sig}/sub/?x=1&y=2`);
+    expect(res.headers["cache-control"]).toBe("private, no-store");
+    const plain = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/sub` });
+    expect(plain.headers["location"]).toBe(`/s/s1/app/${sig}/sub/`);
+  });
+
+  it("never redirects a directory that would 404, or with a bad sig", async () => {
+    fs.mkdirSync(path.join(tmp, "s1", "noindex"));
+    const sig = mintSig("s1", "u1");
+    expect((await app.inject({ method: "GET", url: `/s/s1/app/${sig}/noindex` })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: `/s/s1/app/${sig}/nothere` })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: "/s/s1/app/bad/sub" })).statusCode).toBe(404);
+  });
+
   it("serves a sig for a user id far past find-my-way's 100-char param cap", async () => {
     const sig = mintSig("s1", "x".repeat(300));
     expect(sig.length).toBeGreaterThan(100);
