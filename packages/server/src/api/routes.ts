@@ -27,6 +27,7 @@ import {
   listAccounts,
   setDefaultAccount,
   renameAccountLabel,
+  getConnectionConfig,
 } from "../auth/tokens";
 import {
   storeCookies,
@@ -35,16 +36,19 @@ import {
   hasValidCookies,
   deleteCookies,
   resetBrowserProfile,
+  cookieRowId,
   CookieData,
 } from "../auth/cookie";
+import { connectionHost } from "../auth/cookie-instance";
 import { verifyConnectToken } from "../auth/connect-token";
 import {
   markConnectStarted,
   markConnectEnded,
   setCookieConnectPlan,
   getCookieConnectPlan,
+  type CookieConnectPlan,
 } from "../auth/reconnect/connect-lock";
-import { planCookieConnect, planAuth, commitCookieConnect, CookieConnectError } from "../auth/cookie-connect";
+import { planCookieConnect, planAuth, commitCookieConnect, planMovesInstance, CookieConnectError } from "../auth/cookie-connect";
 import { getReconnectState, updateReconnectState } from "../auth/reconnect/state";
 import { canAttemptReconnect } from "../auth/reconnect/runner";
 import { isAgentNavigableUrl } from "../auth/browser-url";
@@ -196,6 +200,51 @@ async function refusedWithoutPortal(
     error: "PORTAL_SESSION_REQUIRED",
     message: "This integration has several accounts. Change them from the portal.",
   });
+  return true;
+}
+
+const INSTANCE_PORTAL_ONLY = {
+  error: "PORTAL_SESSION_REQUIRED",
+  message: "Choosing or changing a cookie connection's instance URL is done from the portal.",
+};
+
+/**
+ * Where a cookie session is sent is a person's decision. An agent credential
+ * (API key, OAuth bearer) may start a plain reconnect of an existing row, but
+ * not name an instance URL: with one it could re-point the row at a host it
+ * controls (the next auto-reconnect types the vault password there), or at
+ * any site the person is signed in to (its cookies would be captured from the
+ * profile and exportable). Checked in every route, whatever the flag and the
+ * account count. Answers true when it already replied 403.
+ */
+async function refusedInstanceWithoutPortal(
+  request: { headers: { authorization?: string } },
+  reply: FastifyReply,
+  userId: string,
+  instanceUrl: string | undefined
+): Promise<boolean> {
+  if (!instanceUrl?.trim()) return false;
+  if (await isPortalSessionFor(request, userId)) return false;
+  reply.status(403).send(INSTANCE_PORTAL_ONLY);
+  return true;
+}
+
+/**
+ * Capture side of the same rule: a plan that would add an account on an
+ * origin other than the manifest default, or move the one row to another
+ * origin, is committed only by a portal session. Answers true when it replied.
+ */
+async function refusedPlanWithoutPortal(
+  request: { headers: { authorization?: string } },
+  reply: FastifyReply,
+  userId: string,
+  integration: string,
+  auth: Extract<Integration["auth"], { type: "cookie" }>,
+  plan: CookieConnectPlan
+): Promise<boolean> {
+  if (!(await planMovesInstance(userId, integration, auth, plan))) return false;
+  if (await isPortalSessionFor(request, userId)) return false;
+  reply.status(403).send(INSTANCE_PORTAL_ONLY);
   return true;
 }
 
@@ -662,6 +711,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
 
     if (integ.auth.type === "cookie") {
       const { instanceUrl } = request.query as { instanceUrl?: string };
+      if (await refusedInstanceWithoutPortal(request, reply, user.userId, instanceUrl)) return reply;
       try {
         return await startCookieConnect(user.userId, integration, integ.auth, { instanceUrl });
       } catch (err) {
@@ -838,6 +888,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       // capture with no start) the same rules decide it now, with no new instance.
       const plan =
         getCookieConnectPlan(user.userId, integration) ?? (await planCookieConnect(user.userId, integration, integ.auth));
+      if (await refusedPlanWithoutPortal(request, reply, user.userId, integration, integ.auth, plan)) return reply;
       const done = await commitCookieConnect(user.userId, integration, integ.auth, plan);
       await clearFailureIfPortal(request, user.userId, integration, { connectionId: done.connectionId });
       if (done.account !== undefined) {
@@ -869,8 +920,21 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       if (!integ || integ.auth.type !== "cookie") {
         return reply.status(404).send({ error: "Cookie integration not found" });
       }
-      const session = await getCookies(user.userId, integration);
-      if (!session) return reply.status(404).send({ error: "No session to export. Connect the integration first." });
+      const rowId = await cookieRowId(user.userId, integration);
+      const session = rowId === null ? null : await getCookies(user.userId, integration, { connectionId: rowId });
+      if (!session || rowId === null) return reply.status(404).send({ error: "No session to export. Connect the integration first." });
+      // A row on a host other than the manifest's own holds a session for a
+      // host a person chose: only that person (portal session) may take it out.
+      const rowConfig = await getConnectionConfig(user.userId, integration, { connectionId: rowId });
+      if (
+        connectionHost(integ.auth, rowConfig) !== connectionHost(integ.auth, null) &&
+        !(await isPortalSessionFor(request, user.userId))
+      ) {
+        return reply.status(403).send({
+          error: "PORTAL_SESSION_REQUIRED",
+          message: "This session is for an instance other than the integration's default host. Export it from the portal.",
+        });
+      }
       return { integration, session };
     }
   );
@@ -1095,6 +1159,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       const plan =
         getCookieConnectPlan(user.userId, payload.integration) ??
         (await planCookieConnect(user.userId, payload.integration, integ.auth));
+      if (await refusedPlanWithoutPortal(request, reply, user.userId, payload.integration, integ.auth, plan)) return reply;
       const done = await commitCookieConnect(user.userId, payload.integration, integ.auth, plan);
       await clearFailureIfPortal(request, user.userId, payload.integration, { connectionId: done.connectionId });
       if (done.account !== undefined) {

@@ -85,6 +85,7 @@ vi.mock("../src/auth/tokens", () => ({
   getToken: vi.fn(() => null),
   deleteToken: vi.fn(),
   storeToken: vi.fn(),
+  getConnectionConfig: vi.fn(async () => null),
 }));
 
 vi.mock("../src/auth/cookie", async () => {
@@ -94,6 +95,7 @@ vi.mock("../src/auth/cookie", async () => {
     storeCookies: vi.fn(),
     clearReconnectFailure: vi.fn(() => Promise.resolve()),
     getCookies: vi.fn(() => null),
+    cookieRowId: vi.fn(async () => 1),
     hasValidCookies: vi.fn(() => false),
     deleteCookies: vi.fn(),
     resetBrowserProfile: vi.fn(() => Promise.resolve()),
@@ -723,7 +725,9 @@ describe("API routes", () => {
       const { navigate } = await import("../src/auth/browser-session");
       const { __deps } = await import("../src/auth/cookie-instance");
       const realBlocked = __deps.isBlockedRequest;
+      const realLookup = __deps.lookupAll;
       __deps.isBlockedRequest = async () => false;
+      __deps.lookupAll = async () => ["93.184.215.14"];
       vi.mocked(navigate).mockClear();
       vi.spyOn(registry, "getIntegration").mockReturnValue({
         ...mockCookieInteg,
@@ -758,6 +762,7 @@ describe("API routes", () => {
         expect(JSON.parse(detail.body).instance).toEqual({ label: "URL", default: "https://legacy.com" });
       } finally {
         __deps.isBlockedRequest = realBlocked;
+        __deps.lookupAll = realLookup;
       }
     });
 
