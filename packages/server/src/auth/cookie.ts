@@ -8,6 +8,8 @@ import { activeProfiles, userProfileDir } from "./profile-chromium";
 import { CDP_ORIGIN } from "./cdp-origin";
 import { getReconnectState, updateReconnectState, type StateSel } from "./reconnect/state";
 import { mergeCookies, type SetCookieUpdate } from "./set-cookie";
+import { connectionOrigin, cookieOrigin } from "./cookie-instance";
+import type { CookieConfig } from "@a-workbench/shared";
 
 /**
  * Which cookie connection to act on. Omitted: the one row (the default, else
@@ -29,6 +31,13 @@ export interface CookieData {
     sameSite?: "Strict" | "Lax" | "None";
   }>;
   capturedAt: number;
+  /**
+   * Epoch ms when this jar was last written as a whole (capture, import,
+   * auto-reconnect: storeCookies, addCookieAccount). Not changed by absorbing
+   * a Set-Cookie. A response to a request sent with an older jar must not
+   * delete cookies of the newer one (absorbSetCookies).
+   */
+  storedAt?: number;
 }
 
 type CdpSend = (payload: Record<string, unknown>) => void;
@@ -115,6 +124,37 @@ export async function resetBrowserProfile(userId: string): Promise<void> {
   await rm(userProfileDir(userId), { recursive: true, force: true }).catch(() => undefined);
 }
 
+// One cookie write at a time per user + integration in this process: a full
+// store and a Set-Cookie merge (read, merge, write) never interleave here.
+// Across processes the merge is a compare-and-swap on the stored ciphertext.
+const writeLocks = new Map<string, Promise<unknown>>();
+
+function withCookieLock<T>(userId: string, integration: string, fn: () => Promise<T>): Promise<T> {
+  const key = `${userId}\u0000${integration}`;
+  const prev = writeLocks.get(key) ?? Promise.resolve();
+  const run = prev.then(fn, fn);
+  const tail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  writeLocks.set(key, tail);
+  void tail.then(() => {
+    if (writeLocks.get(key) === tail) writeLocks.delete(key);
+  });
+  return run;
+}
+
+/**
+ * The row a cookie read or write acts on. A connection id: that row (scoped
+ * to the user and integration). None: resolveConnectionId's default, the same
+ * row getConnectionConfig and the reconnect state use, so cookies, config and
+ * state never come from two different rows. Null when there is no such row
+ * (or, flag on, several accounts and no default).
+ */
+export function cookieRowId(userId: string, integration: string, sel?: CookieSel): Promise<number | null> {
+  return resolveConnectionId(userId, integration, sel?.connectionId !== undefined ? { connectionId: sel.connectionId } : undefined);
+}
+
 export async function storeCookies(
   userId: string,
   integration: string,
@@ -124,14 +164,17 @@ export async function storeCookies(
   // Without a selection cookie integrations keep one row, the default one.
   // Update-then-insert so it works before and after the unique-key swap. With
   // a connection id the cookies go to that row only (it must exist).
-  const id = await upsertConnection(
-    userId,
-    integration,
-    {
-      access_token: encrypt("cookie-auth"),
-      cookies: encrypt(JSON.stringify(data)),
-    },
-    sel?.connectionId !== undefined ? { connectionId: sel.connectionId } : {}
+  const stamped: CookieData = { ...data, storedAt: Date.now() };
+  const id = await withCookieLock(userId, integration, () =>
+    upsertConnection(
+      userId,
+      integration,
+      {
+        access_token: encrypt("cookie-auth"),
+        cookies: encrypt(JSON.stringify(stamped)),
+      },
+      sel?.connectionId !== undefined ? { connectionId: sel.connectionId } : {}
+    )
   );
   // Fresh cookies (manual connect, import, or auto-reconnect) end a dead spell.
   // A recorded failure stays: it holds the cooldown, and import accepts an API
@@ -155,7 +198,7 @@ export async function addCookieAccount(
 ): Promise<{ id: number; account: string }> {
   const set = {
     access_token: encrypt("cookie-auth"),
-    cookies: encrypt(JSON.stringify(data)),
+    cookies: encrypt(JSON.stringify({ ...data, storedAt: Date.now() })),
     config: opts.instanceUrl ? JSON.stringify({ instanceUrl: opts.instanceUrl }) : null,
     ...(opts.label ? { label: opts.label } : {}),
   };
@@ -163,8 +206,14 @@ export async function addCookieAccount(
   return { id: added.id, account: added.account };
 }
 
-/** Record the instance origin on one row, keeping the rest of its config (reconnect state). */
-export async function setConnectionInstanceUrl(connectionId: number, instanceUrl: string): Promise<void> {
+/**
+ * Record the instance origin on one row, keeping the rest of its config. When
+ * the row's effective origin changes (its old instance, else the manifest
+ * default), the auto-reconnect state for the old host goes: the bindings name
+ * vault secrets chosen for that host, and its last run, cooldown and dead
+ * mark describe that host's session, not the new one. `clearedAt` stays.
+ */
+export async function setConnectionInstanceUrl(connectionId: number, instanceUrl: string, auth: CookieConfig): Promise<void> {
   const row = await db.get<{ config: string | null }>("SELECT config FROM connections WHERE id = ?", [connectionId]);
   if (!row) return;
   let cfg: Record<string, unknown> = {};
@@ -179,7 +228,14 @@ export async function setConnectionInstanceUrl(connectionId: number, instanceUrl
     }
   }
   if (cfg.instanceUrl === instanceUrl) return;
-  await db.run("UPDATE connections SET config = ? WHERE id = ?", [JSON.stringify({ ...cfg, instanceUrl }), connectionId]);
+  const next: Record<string, unknown> = { ...cfg, instanceUrl };
+  const moved = connectionOrigin(auth, cfg) !== cookieOrigin(auth, instanceUrl);
+  if (moved && next.reconnect && typeof next.reconnect === "object") {
+    const { bindings: _b, last: _l, recipeAt: _r, deadAt: _d, ...rest } = next.reconnect as Record<string, unknown>;
+    if (Object.keys(rest).length) next.reconnect = rest;
+    else delete next.reconnect;
+  }
+  await db.run("UPDATE connections SET config = ? WHERE id = ?", [JSON.stringify(next), connectionId]);
 }
 
 /**
@@ -203,22 +259,11 @@ export async function clearReconnectFailure(userId: string, integration: string,
 }
 
 export async function getCookies(userId: string, integration: string, sel?: CookieSel): Promise<CookieData | null> {
-  let row: { cookies: Buffer } | undefined;
-  if (sel?.connectionId !== undefined) {
-    const id = await resolveConnectionId(userId, integration, { connectionId: sel.connectionId });
-    if (id === null) return null;
-    row = await db.get<{ cookies: Buffer }>("SELECT cookies FROM connections WHERE id = ?", [id]);
-  } else {
-    row = await db.get<{ cookies: Buffer }>(
-      "SELECT cookies FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
-      [userId, integration]
-    );
-  }
-
+  const id = await cookieRowId(userId, integration, sel);
+  if (id === null) return null;
+  const row = await db.get<{ cookies: Buffer | null }>("SELECT cookies FROM connections WHERE id = ?", [id]);
   if (!row?.cookies) return null;
-
-  const decrypted = decrypt(row.cookies);
-  return JSON.parse(decrypted) as CookieData;
+  return JSON.parse(decrypt(row.cookies)) as CookieData;
 }
 
 /**
@@ -226,37 +271,48 @@ export async function getCookies(userId: string, integration: string, sel?: Cook
  * connection row, like a browser cookie jar. Re-reads the row so a concurrent
  * writer's unrelated cookies are kept (last write wins per name+domain+path).
  * Writes only when something changed, and only the cookies column: reconnect
- * state and config are untouched. Returns the stored data after the merge, or
- * null when there is no row or nothing changed.
+ * state and config are untouched.
+ *
+ * Safe against a concurrent store: in this process the merge holds the same
+ * lock as storeCookies; across processes the write is a compare-and-swap on
+ * the ciphertext it read (fresh IV per write, so any other write changes it),
+ * retried once on a fresh read. `sentJarAt` is the `storedAt` of the jar the
+ * request was sent with: when the stored jar is newer (a capture or reconnect
+ * landed meanwhile), deletions in this response are about the old session and
+ * are skipped. Returns the stored data after the merge, or null when there is
+ * no row or nothing changed.
  */
 export async function absorbSetCookies(
   userId: string,
   integration: string,
   updates: SetCookieUpdate[],
-  sel?: CookieSel
+  sel?: CookieSel,
+  opts: { sentJarAt?: number } = {}
 ): Promise<CookieData | null> {
   if (!updates.length) return null;
-  const row =
-    sel?.connectionId !== undefined
-      ? await db.get<{ id: number; cookies: Buffer | null }>(
-          "SELECT id, cookies FROM connections WHERE id = ? AND user_id = ? AND integration = ?",
-          [sel.connectionId, userId, integration]
-        )
-      : await db.get<{ id: number; cookies: Buffer | null }>(
-          "SELECT id, cookies FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
-          [userId, integration]
-        );
-  if (!row?.cookies) return null;
-  const current = JSON.parse(decrypt(row.cookies)) as CookieData;
-  const { cookies, changed } = mergeCookies(current.cookies, updates);
-  if (!changed) return null;
-  const next: CookieData = { ...current, cookies };
-  await db.run("UPDATE connections SET cookies = ?, updated_at = ? WHERE id = ?", [
-    encrypt(JSON.stringify(next)),
-    Math.floor(Date.now() / 1000),
-    row.id,
-  ]);
-  return next;
+  return withCookieLock(userId, integration, async () => {
+    const id = await cookieRowId(userId, integration, sel);
+    if (id === null) return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const row = await db.get<{ cookies: Buffer | null }>("SELECT cookies FROM connections WHERE id = ?", [id]);
+      if (!row?.cookies) return null;
+      const current = JSON.parse(decrypt(row.cookies)) as CookieData;
+      const stale = opts.sentJarAt !== undefined && (current.storedAt ?? 0) > opts.sentJarAt;
+      const apply = stale ? updates.filter((u) => !u.remove) : updates;
+      const { cookies, changed } = mergeCookies(current.cookies, apply);
+      if (!changed) return null;
+      const next: CookieData = { ...current, cookies };
+      const { changes } = await db.run("UPDATE connections SET cookies = ?, updated_at = ? WHERE id = ? AND cookies = ?", [
+        encrypt(JSON.stringify(next)),
+        Math.floor(Date.now() / 1000),
+        id,
+        row.cookies,
+      ]);
+      if (changes > 0) return next;
+      // Another process wrote the row between the read and the write: merge again on what it wrote.
+    }
+    return null;
+  });
 }
 
 /**

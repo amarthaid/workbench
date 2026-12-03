@@ -97,16 +97,37 @@ export function parseSetCookie(
   };
 }
 
-/** The Cookie header for one host: live cookies whose domain is that host or a parent of it. */
-export function buildCookieHeader(data: CookieData, targetHost: string): string {
+// RFC 6265 5.1.4 path-match: the paths are equal, or the cookie path is a
+// prefix of the request path ending at a "/" boundary.
+export function pathMatch(requestPath: string, cookiePath: string): boolean {
+  const cp = cookiePath || "/";
+  if (requestPath === cp) return true;
+  if (!requestPath.startsWith(cp)) return false;
+  return cp.endsWith("/") || requestPath.charAt(cp.length) === "/";
+}
+
+/**
+ * The Cookie header for one request (RFC 6265 5.4): live cookies whose domain
+ * is the host or a parent of it and whose path matches the request path,
+ * longer paths first, then in stored order (a replaced cookie keeps its
+ * place, as its creation time does in a browser). So a cookie set for
+ * /api/session (a Set-Cookie without Path) is never sent to /api/x, and on a
+ * path where it and an older Path=/ cookie of the same name both match, it
+ * goes first, where servers read it.
+ */
+export function buildCookieHeader(data: CookieData, targetHost: string, requestPath: string = "/"): string {
   const nowSec = Math.floor(Date.now() / 1000);
+  const reqPath = requestPath.startsWith("/") ? requestPath : "/";
   return data.cookies
-    .filter((c) => !c.expires || c.expires >= nowSec)
-    .filter((c) => {
+    .map((c, i) => ({ c, i }))
+    .filter(({ c }) => !c.expires || c.expires >= nowSec)
+    .filter(({ c }) => {
       const cd = c.domain.replace(/^\./, "").toLowerCase();
       return targetHost === cd || targetHost.endsWith("." + cd);
     })
-    .map((c) => `${c.name}=${c.value}`)
+    .filter(({ c }) => pathMatch(reqPath, c.path || "/"))
+    .sort((a, b) => (b.c.path || "/").length - (a.c.path || "/").length || a.i - b.i)
+    .map(({ c }) => `${c.name}=${c.value}`)
     .join("; ");
 }
 

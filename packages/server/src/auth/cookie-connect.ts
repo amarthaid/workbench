@@ -4,8 +4,8 @@ import { db } from "../db";
 import { resolveConnectionId, listAccounts } from "./tokens";
 import { parseConnectIntent } from "./plugin-oauth";
 import { captureLiveCookies, liveTabUrl } from "./browser-session";
-import { storeCookies, getCookies, addCookieAccount, setConnectionInstanceUrl, type CookieData } from "./cookie";
-import { resolveCookieAuth, instanceUrlFromConfig, connectionOrigin, validateCookieInstance } from "./cookie-instance";
+import { storeCookies, getCookies, addCookieAccount, setConnectionInstanceUrl, cookieRowId, type CookieData } from "./cookie";
+import { resolveCookieAuth, instanceUrlFromConfig, connectionOrigin, connectionHost, cookieOrigin, validateCookieInstance } from "./cookie-instance";
 import type { CookieConnectPlan } from "./reconnect/connect-lock";
 
 // The manual cookie connect (portal live view or a connect link) in two
@@ -43,16 +43,18 @@ async function checkedInstance(integration: string, auth: CookieConfig, raw: str
  * same browser cookies: one account per instance host is the supported model.
  */
 async function assertOriginFree(userId: string, integration: string, auth: CookieConfig, instanceUrl: string | undefined): Promise<void> {
-  const origin = connectionOrigin(auth, instanceUrl ? { instanceUrl } : null);
+  // By host, not origin: cookies are scoped to a host whatever the port, so
+  // https://host and https://host:8443 share one browser session.
+  const host = connectionHost(auth, instanceUrl ? { instanceUrl } : null);
   const rows = await rowsWithConfig(userId, integration);
-  const taken = rows.find((r) => connectionOrigin(auth, r.config) === origin);
+  const taken = rows.find((r) => connectionHost(auth, r.config) === host);
   if (taken) {
     const named = (await listAccounts(userId, integration)).find((a) => a.id === taken.id);
     const as = named ? ` as account "${named.label?.trim() || named.account}"` : "";
     throw new CookieConnectError(
       409,
       "INSTANCE_ALREADY_CONNECTED",
-      `${new URL(origin).host} is already connected to ${integration}${as}. Reconnect that account instead: one account per instance host is supported.`
+      `${host} is already connected to ${integration}${as}. Reconnect that account instead: one account per instance host is supported.`
     );
   }
 }
@@ -126,6 +128,29 @@ export async function planCookieConnect(
   const instanceUrl = auth.instance ? (requested ?? (await checkedInstance(integration, auth, undefined))) : undefined;
   await assertOriginFree(userId, integration, auth, instanceUrl);
   return { kind: "add", ...(instanceUrl ? { instanceUrl } : {}) };
+}
+
+/**
+ * Would committing this plan point a connection at an origin other than the
+ * one it has now: a new account on an origin that is not the manifest
+ * default, or the one row (flag off) moving to another origin? A reconnect
+ * keeps the row's own instance, so never. Routes that accept an agent
+ * credential require a portal session when this is true: an agent must not
+ * choose where a person's session (and, on auto-reconnect, their vault
+ * password) is sent.
+ */
+export async function planMovesInstance(
+  userId: string,
+  integration: string,
+  auth: CookieConfig,
+  plan: CookieConnectPlan
+): Promise<boolean> {
+  if (!auth.instance || plan.kind === "reconnect") return false;
+  const planned = cookieOrigin(auth, plan.instanceUrl);
+  if (plan.kind === "add") return planned !== cookieOrigin(auth, undefined);
+  const id = await cookieRowId(userId, integration);
+  const row = id === null ? undefined : (await rowsWithConfig(userId, integration)).find((r) => r.id === id);
+  return planned !== connectionOrigin(auth, row?.config ?? null);
 }
 
 /** The effective auth a plan opens and captures with. */
@@ -229,6 +254,8 @@ export async function commitCookieConnect(
     return { connectionId: id, cookieCount: data.cookies.length, account: row?.account, label: row?.label };
   }
   const id = await storeCookies(userId, integration, data);
-  if (plan.instanceUrl) await setConnectionInstanceUrl(id, plan.instanceUrl);
+  if (plan.instanceUrl) {
+    await setConnectionInstanceUrl(id, plan.instanceUrl, auth);
+  }
   return { connectionId: id, cookieCount: data.cookies.length };
 }
