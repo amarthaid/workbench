@@ -231,7 +231,7 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     }
 
     try {
-      await extractTarGzToDir(req.raw, tmpDir);
+      await extractTarGzToDir(req.raw, tmpDir, { maxBytes: config.JOTS_MAX_BYTES, maxFiles: config.JOTS_MAX_FILES });
     } catch (e) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       if (e instanceof JotExtractError) {

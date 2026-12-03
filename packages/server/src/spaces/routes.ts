@@ -178,7 +178,7 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     }
 
     try {
-      await extractTarGzToDir(req.raw, tmpDir);
+      await extractTarGzToDir(req.raw, tmpDir, { maxBytes: config.SPACES_MAX_BYTES, maxFiles: config.SPACES_MAX_FILES });
     } catch (e) {
       discard();
       if (e instanceof JotExtractError) {
@@ -191,9 +191,9 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     if (pending.mode === "patch") {
       const merged = measureTree(tmpDir);
       const overflow =
-        merged.bytes > config.JOTS_MAX_BYTES
+        merged.bytes > config.SPACES_MAX_BYTES
           ? "TOO_LARGE"
-          : merged.files > config.JOTS_MAX_FILES
+          : merged.files > config.SPACES_MAX_FILES
             ? "TOO_MANY_FILES"
             : null;
       if (overflow) {

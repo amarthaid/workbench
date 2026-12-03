@@ -489,3 +489,30 @@ describe("jots/routes streaming and ranges", () => {
     expect(res.body).not.toContain("secret");
   });
 });
+
+describe("jots/routes upload limits", () => {
+  it("still caps a jot at JOTS_MAX_BYTES (5 MiB by default), whatever SPACES_MAX_BYTES says", async () => {
+    const { config } = await import("../../src/config");
+    const c = config as unknown as Record<string, number>;
+    const prev = { j: c.JOTS_MAX_BYTES, s: c.SPACES_MAX_BYTES };
+    c.JOTS_MAX_BYTES = 5_242_880;
+    c.SPACES_MAX_BYTES = 52_428_800;
+    try {
+      const { token } = await mint({ owner: "u1", name: "big", access: "public" });
+      const res = await app.inject({
+        method: "POST",
+        url: `/j/upload/${token}`,
+        payload: await tarGz([
+          { name: "index.html", content: "x" },
+          { name: "clip.mp4", content: "v".repeat(6 * 1024 * 1024) },
+        ]),
+        headers: { "content-type": "application/gzip" },
+      });
+      expect(res.statusCode).toBe(413);
+      expect(res.json()).toEqual({ error: "TOO_LARGE" });
+    } finally {
+      c.JOTS_MAX_BYTES = prev.j;
+      c.SPACES_MAX_BYTES = prev.s;
+    }
+  });
+});

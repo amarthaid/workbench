@@ -99,17 +99,79 @@ describe("spaces/routes upload", () => {
     expect(fs.existsSync(path.join(tmp, "escape.html"))).toBe(false);
   });
 
-  it("413s an archive over JOTS_MAX_BYTES", async () => {
+  it("413s an archive over SPACES_MAX_BYTES", async () => {
     await seedSpace();
-    const prev = config.JOTS_MAX_BYTES;
-    config.JOTS_MAX_BYTES = 10;
+    const prev = config.SPACES_MAX_BYTES;
+    config.SPACES_MAX_BYTES = 10;
     try {
       const { token } = await mint({ owner: "u1", name: "s1" });
       const res = await upload(token, [{ name: "index.html", content: "x".repeat(100) }]);
       expect(res.statusCode).toBe(413);
       expect(res.json()).toEqual({ error: "TOO_LARGE" });
     } finally {
-      config.JOTS_MAX_BYTES = prev;
+      config.SPACES_MAX_BYTES = prev;
+    }
+  });
+
+  it("defaults to 50 MiB and 1000 files for Spaces, 5 MiB for jots", () => {
+    expect(config.SPACES_MAX_BYTES).toBe(52_428_800);
+    expect(config.SPACES_MAX_FILES).toBe(1000);
+    expect(config.JOTS_MAX_BYTES).toBe(5_242_880);
+  });
+
+  it("accepts a 6 MiB bundle (over the jot cap) with a video in it", async () => {
+    await seedSpace();
+    const { token } = await mint({ owner: "u1", name: "s1" });
+    const res = await upload(token, [
+      { name: "index.html", content: "<video src=explainer.mp4 controls></video>" },
+      { name: "explainer.mp4", content: "v".repeat(6 * 1024 * 1024) },
+    ]);
+    expect(res.statusCode).toBe(200);
+    expect(fs.statSync(path.join(tmp, "s1", "explainer.mp4")).size).toBe(6 * 1024 * 1024);
+  });
+
+  it("ignores JOTS_MAX_* for Spaces", async () => {
+    await seedSpace();
+    const prev = { b: config.JOTS_MAX_BYTES, f: config.JOTS_MAX_FILES };
+    config.JOTS_MAX_BYTES = 10;
+    config.JOTS_MAX_FILES = 1;
+    try {
+      const { token } = await mint({ owner: "u1", name: "s1" });
+      const res = await upload(token, [{ name: "index.html", content: "x".repeat(100) }, { name: "a.js", content: "1" }]);
+      expect(res.statusCode).toBe(200);
+    } finally {
+      config.JOTS_MAX_BYTES = prev.b;
+      config.JOTS_MAX_FILES = prev.f;
+    }
+  });
+
+  it("413s over SPACES_MAX_FILES", async () => {
+    await seedSpace();
+    const prev = config.SPACES_MAX_FILES;
+    config.SPACES_MAX_FILES = 1;
+    try {
+      const { token } = await mint({ owner: "u1", name: "s1" });
+      const res = await upload(token, [{ name: "index.html", content: "x" }, { name: "a.js", content: "1" }]);
+      expect(res.statusCode).toBe(413);
+      expect(res.json()).toEqual({ error: "TOO_MANY_FILES" });
+    } finally {
+      config.SPACES_MAX_FILES = prev;
+    }
+  });
+
+  it("413s a patch whose merged tree passes SPACES_MAX_BYTES, keeping the live tree", async () => {
+    await seedSpace();
+    writeSpaceFiles(tmp, "s1", { "index.html": "x".repeat(60) });
+    const prev = config.SPACES_MAX_BYTES;
+    config.SPACES_MAX_BYTES = 100;
+    try {
+      const { token } = await mint({ owner: "u1", name: "s1", mode: "patch" });
+      const res = await upload(token, [{ name: "more.js", content: "y".repeat(60) }]);
+      expect(res.statusCode).toBe(413);
+      expect(res.json()).toEqual({ error: "TOO_LARGE" });
+      expect(fs.existsSync(path.join(tmp, "s1", "more.js"))).toBe(false);
+    } finally {
+      config.SPACES_MAX_BYTES = prev;
     }
   });
 

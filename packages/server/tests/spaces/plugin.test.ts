@@ -77,7 +77,7 @@ describe("spaces plugin", () => {
     const r = await deploy("u1", { ...ok, tools: ["acme_list_items", "acmeo_list_things", "acme_list_items"], visibility: "users", users: ["QA@example.com"] });
     expect(r.uploadUrl).toBe(`${config.SERVER_PUBLIC_URL}/s/upload/${r.token}`);
     expect(r.url).toBe(`${config.PORTAL_URL}/s/s1`);
-    expect(r.maxBytes).toBe(config.JOTS_MAX_BYTES);
+    expect(r.maxBytes).toBe(config.SPACES_MAX_BYTES);
     expect(typeof r.expiresAt).toBe("number");
     const s = await getSpace("s1");
     expect(s).toMatchObject({ ownerId: "u1", title: "Items", visibility: "users", tools: ["acme_list_items", "acmeo_list_things"] });

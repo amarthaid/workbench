@@ -3,7 +3,6 @@ import { extract as tarExtract } from "tar-stream";
 import { createWriteStream, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
-import { config } from "../config";
 import { safeRelPath } from "./paths";
 
 export type JotExtractCode =
@@ -21,13 +20,21 @@ export class JotExtractError extends Error {
   }
 }
 
+export interface ExtractLimits {
+  /** Cap on the total decompressed bytes (and so on any one file). */
+  maxBytes: number;
+  maxFiles: number;
+}
+
 // Stream an uploaded gzip tarball into destDir, applying safety guards. Only
 // regular files are written; directory entries are ignored (parents are created
 // from file paths). Rejects with a JotExtractError on any violation. On failure,
 // destDir may contain partial output; the caller is responsible for discarding it.
+// The limits come from the caller: jots pass JOTS_MAX_*, Spaces SPACES_MAX_*.
 export function extractTarGzToDir(
   src: Readable,
-  destDir: string
+  destDir: string,
+  limits: ExtractLimits
 ): Promise<{ fileCount: number; bytes: number }> {
   return new Promise((resolve, reject) => {
     const gunzip = createGunzip();
@@ -67,7 +74,7 @@ export function extractTarGzToDir(
       if (!rel) {
         return fail("INVALID_PATH");
       }
-      if (fileCount + 1 > config.JOTS_MAX_FILES) {
+      if (fileCount + 1 > limits.maxFiles) {
         return fail("TOO_MANY_FILES");
       }
       fileCount++;
@@ -79,7 +86,7 @@ export function extractTarGzToDir(
       stream.on("error", () => fail("BAD_ARCHIVE"));
       stream.on("data", (chunk: any) => {
         bytes += (chunk as Buffer).length;
-        if (bytes > config.JOTS_MAX_BYTES) {
+        if (bytes > limits.maxBytes) {
           ws.destroy();
           fail("TOO_LARGE");
         }
