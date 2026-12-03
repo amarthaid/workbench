@@ -6,7 +6,7 @@ vi.mock("../src/auth/reconnect/runner", async (orig) => ({
   reconnectSession: (...a: unknown[]) => reconnect(...a),
 }));
 
-import { validateCookieRefresh, type CookieConfig } from "@a-workbench/shared";
+import { validateCookieRefresh, validateCookieInstanceBlock, type CookieConfig } from "@a-workbench/shared";
 import { db } from "../src/db";
 import { registry } from "../src/plugins/registry";
 import { storeCookies, getCookies } from "../src/auth/cookie";
@@ -156,6 +156,43 @@ describe("validateCookieRefresh and the loader", () => {
     expect(auth.session!.refresh).toBeUndefined();
     expect(auth.reconnect).toBeDefined();
     expect(warn).toHaveBeenCalledWith(expect.stringContaining("session refresh disabled"));
+  });
+});
+
+describe("instance block validation at load", () => {
+  const withInst = (over: Partial<CookieConfig> & { instance?: CookieConfig["instance"] }) =>
+    ({ ...baseAuth, instance: { label: "App URL", default: `https://${HOST}` }, ...over }) as CookieConfig;
+
+  it("accepts a default and loginUrl on targetDomain (case, trailing dot and port ignored)", () => {
+    expect(validateCookieInstanceBlock(withInst({}))).toEqual([]);
+    expect(validateCookieInstanceBlock(withInst({ instance: { label: "x", default: "https://App.Example.com.:8443" } }))).toEqual([]);
+    expect(validateCookieInstanceBlock(withInst({ targetDomain: "app.example.com." }))).toEqual([]);
+    expect(validateCookieInstanceBlock(withInst({ loginUrl: "/login" }))).toEqual([]);
+    expect(validateCookieInstanceBlock(baseAuth as CookieConfig)).toEqual([]);
+  });
+
+  it("rejects a default or loginUrl on another host", () => {
+    expect(validateCookieInstanceBlock(withInst({ instance: { label: "x", default: "https://other.example.com" } }))).toHaveLength(1);
+    expect(validateCookieInstanceBlock(withInst({ loginUrl: "https://sso.example.com/login" }))).toHaveLength(1);
+    expect(validateCookieInstanceBlock(withInst({ instance: { label: "x", default: "not a url" } }))).toHaveLength(1);
+  });
+
+  it("a mismatched instance block is dropped loudly at load; the rest of the manifest stays", () => {
+    const err = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const auth = withInst({
+      instance: { label: "x", default: "https://other.example.com" },
+      session: { dead: { status: [401] }, refresh: ROTATE },
+      reconnect: { steps: [{ goto: "loginUrl" }] },
+    });
+    stripInvalidRecipe({ name: I, auth });
+    expect(auth.instance).toBeUndefined();
+    expect(auth.targetDomain).toBe(HOST);
+    expect(auth.session!.refresh).toBeDefined();
+    expect(auth.reconnect).toBeDefined();
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("per-connection instance disabled"));
+    const ok = withInst({});
+    stripInvalidRecipe({ name: I, auth: ok });
+    expect(ok.instance).toBeDefined();
   });
 });
 

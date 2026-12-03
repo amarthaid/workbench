@@ -150,3 +150,49 @@ export function validateCookieRefresh(auth: CookieConfig): string[] {
   }
   return errs;
 }
+
+/** Lowercase, no leading dot (cookie-domain form) and no single trailing dot (FQDN form). */
+function bareHost(host: string): string {
+  return host.toLowerCase().replace(/^\./, "").replace(/\.$/, "");
+}
+
+/**
+ * Checks for a cookie manifest's `instance` block. The server swaps the
+ * default host for the chosen one by comparing against `instance.default`, so
+ * the default must be on `targetDomain` (compared by host, case-insensitive,
+ * trailing dot ignored; a port is allowed) and an absolute `loginUrl` must be
+ * on that host too. Otherwise a connection on the default would send cookies
+ * to one host and log in on another. A block with any error is dropped (the
+ * plugin keeps working pinned to the manifest host).
+ */
+export function validateCookieInstanceBlock(auth: CookieConfig): string[] {
+  const inst = auth.instance as unknown;
+  if (inst === undefined) return [];
+  if (typeof inst !== "object" || inst === null || Array.isArray(inst)) return ["instance must be an object"];
+  const def = (inst as { default?: unknown }).default;
+  if (typeof def !== "string") return ["instance.default must be a string"];
+  const target = typeof auth.targetDomain === "string" ? bareHost(auth.targetDomain) : "";
+  if (!target) return ["instance needs a targetDomain"];
+  const errs: string[] = [];
+  let defHost: string | null = null;
+  try {
+    defHost = bareHost(new URL(def).hostname);
+  } catch {
+    errs.push("instance.default must be an absolute URL");
+  }
+  if (defHost !== null && defHost !== target) {
+    errs.push(`instance.default host ${defHost} must equal targetDomain ${target}`);
+  }
+  if (typeof auth.loginUrl === "string" && /^[a-z][a-z0-9+.-]*:\/\//i.test(auth.loginUrl)) {
+    let loginHost: string | null = null;
+    try {
+      loginHost = bareHost(new URL(auth.loginUrl).hostname);
+    } catch {
+      errs.push("loginUrl must be a valid URL");
+    }
+    if (loginHost !== null && loginHost !== target) {
+      errs.push(`loginUrl host ${loginHost} must equal targetDomain ${target} when instance is set`);
+    }
+  }
+  return errs;
+}

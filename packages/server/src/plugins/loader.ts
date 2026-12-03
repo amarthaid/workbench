@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { z } from "zod";
-import { validateCookieRecipe, validateCookieRefresh } from "@a-workbench/shared";
+import { validateCookieRecipe, validateCookieRefresh, validateCookieInstanceBlock } from "@a-workbench/shared";
 import type { CookieConfig } from "@a-workbench/shared";
 import { config } from "../config";
 import { registry, PluginTool } from "./registry";
@@ -83,6 +83,19 @@ export function filterTools(module: Record<string, unknown>): PluginTool[] {
 export function stripInvalidRecipe(manifest: { name: string; auth: { type: string } }): void {
   if (manifest.auth?.type !== "cookie") return;
   const auth = manifest.auth as CookieConfig;
+  // An instance block whose default (or loginUrl) is not on targetDomain
+  // would swap the wrong host per connection: drop it, the plugin keeps
+  // working pinned to the manifest host.
+  let instanceErrs: string[];
+  try {
+    instanceErrs = validateCookieInstanceBlock(auth);
+  } catch (e) {
+    instanceErrs = [`validator error: ${e instanceof Error ? e.message : String(e)}`];
+  }
+  if (instanceErrs.length) {
+    console.error(`[plugins] ${manifest.name}: per-connection instance disabled, pinned to the manifest host: ${instanceErrs.join("; ")}`);
+    delete auth.instance;
+  }
   let errs: string[];
   try {
     errs = validateCookieRecipe(auth);
