@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
   navigated: [] as string[],
   captured: [] as string[],
   liveValue: "tok-live",
+  tabUrl: null as string | null,
 }));
 
 vi.mock("../src/auth/browser-session", async (orig) => {
@@ -33,6 +34,7 @@ vi.mock("../src/auth/browser-session", async (orig) => {
     openPrivateTab: vi.fn(async () => ({ ok: true, tab: fakeTab })),
     closePrivateTab: vi.fn(async () => true),
     getWarmSession: vi.fn(() => null),
+    liveTabUrl: vi.fn(async () => h.tabUrl),
     captureLiveCookies: vi.fn(async (_u: string, domain: string) => {
       h.captured.push(domain);
       return { domain, cookies: [{ name: "sid", value: `${h.liveValue}@${domain}`, domain, path: "/", expires: 9999999999 }], capturedAt: 1 };
@@ -122,6 +124,7 @@ for (const backend of backends) {
     beforeEach(() => {
       h.navigated.length = 0;
       h.captured.length = 0;
+      h.tabUrl = null;
       instanceDeps.isBlockedRequest = async () => false;
       runnerDeps.GOTO_SETTLE_MS = 0;
       __resetRunMemory();
@@ -224,9 +227,85 @@ for (const backend of backends) {
         }
       });
 
-      it("a reconnect uses the account's own instance and ignores the request's", async () => {
+      it("a reconnect refuses a request instance that is not the account's own", async () => {
         const { uat } = await twoAccounts();
-        const plan = await planCookieConnect(U, I, auth, { instanceUrl: "https://elsewhere.example.org", intent: `reconnect:${uat}` });
+        const err = await planCookieConnect(U, I, auth, { instanceUrl: "https://elsewhere.example.org", intent: `reconnect:${uat}` }).catch((e) => e);
+        expect(err).toMatchObject({ status: 400, code: "INSTANCE_MISMATCH" });
+        expect(err.message).toContain("uat-grafana.example.org");
+        // The account's own origin (any path) is accepted.
+        expect(await planCookieConnect(U, I, auth, { instanceUrl: `${UAT}/d/x`, intent: `reconnect:${uat}` })).toEqual({
+          kind: "reconnect",
+          connectionId: uat,
+          instanceUrl: UAT,
+        });
+      });
+
+      it("no intent with an instance of another host adds an account for it, not a reconnect of the default", async () => {
+        const { prod } = await twoAccounts();
+        await adapter.exec("DELETE FROM connections WHERE id <> " + prod);
+        const plan = await planCookieConnect(U, I, auth, { instanceUrl: "https://play.example.net" });
+        expect(plan).toEqual({ kind: "add", instanceUrl: "https://play.example.net" });
+        h.tabUrl = "https://play.example.net/?orgId=1";
+        const done = await commitCookieConnect(U, I, auth, plan);
+        expect(h.captured).toEqual(["play.example.net"]);
+        expect(done.connectionId).not.toBe(prod);
+        expect((await getCookies(U, I, { connectionId: prod }))!.cookies[0].value).toBe("tok-prod");
+        expect(await listAccounts(U, I)).toHaveLength(2);
+      });
+
+      it("no intent with an instance that has an account reconnects that account", async () => {
+        const { uat } = await twoAccounts();
+        expect(await planCookieConnect(U, I, auth, { instanceUrl: `${UAT}/login` })).toEqual({
+          kind: "reconnect",
+          connectionId: uat,
+          instanceUrl: UAT,
+        });
+        // No instance: still the default, as before.
+        const def = (await listAccounts(U, I)).find((a) => a.isDefault)!.id;
+        expect(await planCookieConnect(U, I, auth, {})).toMatchObject({ kind: "reconnect", connectionId: def });
+      });
+
+      it("capture refuses when the live tab is on another host and nothing for the planned host changed", async () => {
+        const { prod } = await twoAccounts();
+        h.liveValue = "tok-prod";
+        // Capture returns `${liveValue}@domain`: make it equal to what is stored.
+        await storeCookies(U, I, jar("tok-prod@grafana.example.com", "grafana.example.com"), { connectionId: prod });
+        h.tabUrl = "https://play.example.net/";
+        const plan = await planCookieConnect(U, I, auth, { intent: `reconnect:${prod}` });
+        const err = await commitCookieConnect(U, I, auth, plan).catch((e) => e);
+        expect(err).toMatchObject({ status: 409, code: "WRONG_HOST" });
+        expect(err.message).toBe(
+          "You are signed in to play.example.net, but this connection is for grafana.example.com. Log in to grafana.example.com in the live view, or cancel and use Add account for play.example.net."
+        );
+        h.liveValue = "tok-live";
+      });
+
+      it("capture refuses a tab outside the planned domains even with fresh cookies, unless it is an IdP page", async () => {
+        const { prod } = await twoAccounts();
+        const plan = await planCookieConnect(U, I, auth, { intent: `reconnect:${prod}` });
+        h.tabUrl = "https://play.example.net/";
+        await expect(commitCookieConnect(U, I, auth, plan)).rejects.toMatchObject({ code: "WRONG_HOST" });
+
+        const withIdp: CookieConfig = { ...auth, reconnect: { ...auth.reconnect!, allowHosts: ["login.idp.example.com"] } };
+        h.tabUrl = "https://login.idp.example.com/consent";
+        // Fresh cookies for the planned host: the IdP login renewed it.
+        await expect(commitCookieConnect(U, I, withIdp, plan)).resolves.toMatchObject({ connectionId: prod });
+        // Nothing new for the planned host from the IdP page: refused.
+        await expect(commitCookieConnect(U, I, withIdp, plan)).rejects.toMatchObject({ code: "WRONG_HOST" });
+      });
+
+      it("capture on the planned host (or with no readable tab) stores as before", async () => {
+        const { prod } = await twoAccounts();
+        const plan = await planCookieConnect(U, I, auth, { intent: `reconnect:${prod}` });
+        h.tabUrl = "https://grafana.example.com/d/abc";
+        await expect(commitCookieConnect(U, I, auth, plan)).resolves.toMatchObject({ connectionId: prod });
+        h.tabUrl = "about:blank";
+        await expect(commitCookieConnect(U, I, auth, plan)).resolves.toMatchObject({ connectionId: prod });
+      });
+
+      it("a reconnect uses the account's own instance", async () => {
+        const { uat } = await twoAccounts();
+        const plan = await planCookieConnect(U, I, auth, { intent: `reconnect:${uat}` });
         expect(plan).toEqual({ kind: "reconnect", connectionId: uat, instanceUrl: UAT });
         h.liveValue = "tok-renewed";
         await commitCookieConnect(U, I, auth, plan);

@@ -3,8 +3,8 @@ import { config } from "../config";
 import { db } from "../db";
 import { resolveConnectionId, listAccounts } from "./tokens";
 import { parseConnectIntent } from "./plugin-oauth";
-import { captureLiveCookies } from "./browser-session";
-import { storeCookies, addCookieAccount, setConnectionInstanceUrl } from "./cookie";
+import { captureLiveCookies, liveTabUrl } from "./browser-session";
+import { storeCookies, getCookies, addCookieAccount, setConnectionInstanceUrl, type CookieData } from "./cookie";
 import { resolveCookieAuth, instanceUrlFromConfig, connectionOrigin, validateCookieInstance } from "./cookie-instance";
 import type { CookieConnectPlan } from "./reconnect/connect-lock";
 
@@ -45,11 +45,14 @@ async function checkedInstance(integration: string, auth: CookieConfig, raw: str
 async function assertOriginFree(userId: string, integration: string, auth: CookieConfig, instanceUrl: string | undefined): Promise<void> {
   const origin = connectionOrigin(auth, instanceUrl ? { instanceUrl } : null);
   const rows = await rowsWithConfig(userId, integration);
-  if (rows.some((r) => connectionOrigin(auth, r.config) === origin)) {
+  const taken = rows.find((r) => connectionOrigin(auth, r.config) === origin);
+  if (taken) {
+    const named = (await listAccounts(userId, integration)).find((a) => a.id === taken.id);
+    const as = named ? ` as account "${named.label?.trim() || named.account}"` : "";
     throw new CookieConnectError(
       409,
       "INSTANCE_ALREADY_CONNECTED",
-      `An account for ${new URL(origin).host} is already connected to ${integration}. Reconnect that account instead: one account per instance host is supported.`
+      `${new URL(origin).host} is already connected to ${integration}${as}. Reconnect that account instead: one account per instance host is supported.`
     );
   }
 }
@@ -59,7 +62,14 @@ async function assertOriginFree(userId: string, integration: string, auth: Cooki
  * ("legacy"), with the instance from the request, else the row's stored one,
  * else the default. Flag on: an explicit intent, or (none) add the first
  * account / reconnect the default, like OAuth. A reconnect always uses the
- * row's own instance; the request's instanceUrl is ignored for it.
+ * row's own instance.
+ *
+ * Flag on, a request instanceUrl is never dropped silently (a login on that
+ * host would otherwise be captured as a reconnect of another host's row):
+ * - with no intent (the legacy GET route), it picks the account: the one
+ *   whose origin it is is reconnected, else a new account is added for it;
+ * - with `reconnect:<id>`, it must be that account's own origin, else 400
+ *   INSTANCE_MISMATCH.
  */
 export async function planCookieConnect(
   userId: string,
@@ -81,6 +91,13 @@ export async function planCookieConnect(
   if (opts.intent !== undefined && !intent) {
     throw new CookieConnectError(400, "INVALID_INTENT", "intent must be add or reconnect:<id>");
   }
+  const requested = auth.instance && opts.instanceUrl?.trim() ? await checkedInstance(integration, auth, opts.instanceUrl) : undefined;
+  const originOf = (instanceUrl: string) => connectionOrigin(auth, { instanceUrl });
+  if (!intent && requested) {
+    const rows = await rowsWithConfig(userId, integration);
+    const owner = rows.find((r) => connectionOrigin(auth, r.config) === originOf(requested));
+    intent = owner ? { kind: "reconnect", id: owner.id } : { kind: "add" };
+  }
   if (!intent) {
     const accounts = await listAccounts(userId, integration);
     if (accounts.length === 0) intent = { kind: "add" };
@@ -97,9 +114,16 @@ export async function planCookieConnect(
     const row = (await rowsWithConfig(userId, integration)).find((r) => r.id === id);
     if (!row) throw new CookieConnectError(404, "ACCOUNT_NOT_FOUND", "Account not found");
     const stored = auth.instance ? instanceUrlFromConfig(row.config) : undefined;
+    if (requested && originOf(requested) !== connectionOrigin(auth, row.config)) {
+      throw new CookieConnectError(
+        400,
+        "INSTANCE_MISMATCH",
+        `This account is for ${new URL(connectionOrigin(auth, row.config)).host}, not ${new URL(requested).host}. Reconnect keeps the account's own instance: use Add account for another one.`
+      );
+    }
     return { kind: "reconnect", connectionId: row.id, ...(stored ? { instanceUrl: stored } : {}) };
   }
-  const instanceUrl = auth.instance ? await checkedInstance(integration, auth, opts.instanceUrl) : undefined;
+  const instanceUrl = auth.instance ? (requested ?? (await checkedInstance(integration, auth, undefined))) : undefined;
   await assertOriginFree(userId, integration, auth, instanceUrl);
   return { kind: "add", ...(instanceUrl ? { instanceUrl } : {}) };
 }
@@ -116,6 +140,64 @@ export interface CookieCaptureResult {
   label?: string | null;
 }
 
+const bareDomain = (d: string) => d.replace(/^\./, "").toLowerCase();
+const domainMatches = (host: string, domains: string[]) =>
+  domains.some((d) => host === bareDomain(d) || host.endsWith("." + bareDomain(d)));
+const cookieKey = (c: CookieData["cookies"][number]) => `${c.name}\u0000${bareDomain(c.domain)}\u0000${c.path ?? "/"}`;
+
+/** Captured cookies that the row does not already hold with the same value. */
+function freshCookieCount(captured: CookieData, stored: CookieData | null): number {
+  const known = new Map((stored?.cookies ?? []).map((c) => [cookieKey(c), c.value]));
+  return captured.cookies.filter((c) => known.get(cookieKey(c)) !== c.value).length;
+}
+
+/**
+ * Refuse a capture that would store the wrong host's session. The chromium
+ * profile is per person and keeps every host's cookies, so a capture planned
+ * for host A succeeds on A's old cookies even when the person just logged in
+ * to host B (the B login is then silently lost). Refused when the live tab is
+ * on a host outside the plan's cookie domains and either:
+ * - it is not one of the recipe's `allowHosts` (an identity provider page), or
+ * - nothing captured for the planned host is new or changed (an IdP page is
+ *   fine to capture from only when the login there renewed the planned host).
+ * A tab that cannot be read, or is not on an http(s) page, is not checked.
+ */
+async function assertCaptureMatchesTab(
+  userId: string,
+  integration: string,
+  auth: CookieConfig,
+  eff: CookieConfig,
+  plan: CookieConnectPlan,
+  data: CookieData
+): Promise<void> {
+  const url = await liveTabUrl(userId);
+  if (!url) return;
+  let tabHost: string;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return;
+    tabHost = u.hostname.toLowerCase();
+  } catch {
+    return;
+  }
+  const planned = [eff.targetDomain, ...(eff.cookieDomains ?? [])];
+  if (domainMatches(tabHost, planned)) return;
+  const idp = domainMatches(tabHost, auth.reconnect?.allowHosts ?? []);
+  if (idp) {
+    const stored =
+      plan.kind === "add"
+        ? null
+        : await getCookies(userId, integration, plan.kind === "reconnect" ? { connectionId: plan.connectionId } : undefined);
+    if (freshCookieCount(data, stored) > 0) return;
+  }
+  const plannedHost = bareDomain(eff.targetDomain);
+  throw new CookieConnectError(
+    409,
+    "WRONG_HOST",
+    `You are signed in to ${tabHost}, but this connection is for ${plannedHost}. Log in to ${plannedHost} in the live view, or cancel and use Add account for ${tabHost}.`
+  );
+}
+
 /** Capture the live session for the plan's host and store it where the plan says. */
 export async function commitCookieConnect(
   userId: string,
@@ -128,6 +210,7 @@ export async function commitCookieConnect(
   if (data.cookies.length === 0) {
     throw new CookieConnectError(400, "NO_COOKIES", "No cookies captured. Complete login before capturing.");
   }
+  await assertCaptureMatchesTab(userId, integration, auth, eff, plan, data);
   if (plan.kind === "add") {
     // Checked again: another tab may have added the same origin meanwhile.
     await assertOriginFree(userId, integration, auth, plan.instanceUrl);

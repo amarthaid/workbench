@@ -653,6 +653,24 @@ export async function captureLiveCookies(
   };
 }
 
+/**
+ * The URL the live view's tab (the user's default tab) is on now, or null when
+ * there is no session or it cannot be read. A read only: starts nothing.
+ */
+export async function liveTabUrl(userId: string): Promise<string | null> {
+  const s = warmSessions.get(userId);
+  if (!s?.defaultTabId) return null;
+  try {
+    const browser = await browserClient(s);
+    const { targetInfo } = (await browser.send("Target.getTargetInfo", { targetId: s.defaultTabId })) as {
+      targetInfo?: { url?: string };
+    };
+    return targetInfo?.url || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function closeBrowserSession(userId: string): Promise<void> {
   const s = warmSessions.get(userId);
   if (!s) return;
