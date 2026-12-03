@@ -311,8 +311,10 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
   });
 
   // Asks the portal to open a link. A workbench path ("/s/other#/x") or an
-  // https:// URL; the portal checks outside hosts against the Links list and
-  // the viewer confirms. Resolves { opened: true } or { opened: false }.
+  // https:// URL; the portal checks outside hosts against the Links list.
+  // Call it from a click handler: without a recent click the portal shows an
+  // Open link button. Resolves { opened: true }, or { opened: false } when the
+  // viewer cancels that button.
   function openLink(url, options) {
     if (
       typeof url !== "string" || url.length < 1 || url.length > 2048 || CONTROL.test(url) ||

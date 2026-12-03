@@ -44,7 +44,7 @@ export function spaceOrigins(): string[] {
  * The admin-trusted origins that open one use, minus any the policy already
  * lists. Only `media` and `code` reach the CSP: `embed` is played by the portal
  * outside the sandbox, never framed by the Space, and `link` is opened by the
- * portal after the viewer confirms, never navigated by the Space. They are
+ * portal, never navigated by the Space. They are
  * appended to the fixed sources of a directive. Every entry was
  * validated to header-safe characters on write and again when loaded.
  */

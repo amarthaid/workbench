@@ -74,7 +74,7 @@ workbench.route.syncHash(): () => void
 
 `route` keeps the screen the viewer is on in the portal address (`/s/<name>#/report/42`), so the address can be shared and Back and Forward move between screens. A page that already uses a hash router only needs `workbench.route.syncHash()`. See [Routing and shareable links](../integrations/spaces.md#routing-and-shareable-links).
 
-`openLink` asks the portal to open another workbench page (same tab by default) or an outside https link (new tab, only for hosts an admin allowed for links); the viewer confirms first, and it resolves `{ opened: false }` when they cancel. See [Opening links](../integrations/spaces.md#opening-links).
+`openLink` asks the portal to open another workbench page (same tab by default) or an outside https link (new tab, only for hosts an admin allowed for links, `LINK_NOT_ALLOWED` for any other). Allowed links open at once. Call it from a click handler: without a recent click the portal shows an **Open link** button instead, and the call resolves `{ opened: false }` if the viewer cancels it. See [Opening links](../integrations/spaces.md#opening-links).
 
 Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `LINK_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
 

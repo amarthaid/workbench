@@ -186,7 +186,7 @@ The images, media and fonts and the styles and scripts hosts are appended to the
 - **Entries are strict.** https only, no credentials, query, fragment or wildcard, no IP address, `localhost` or single-label host, at most 200 characters per entry and 100 entries, at least one use, no duplicates. Internationalised hosts are entered as punycode. Anything that could end a CSP source (a space, `;`, `,`, a quote, a control character) is refused.
 - **Removal takes effect on the next load.** Space files are `private, no-store`, and other workers pick the change up within `INSTANCE_SETTINGS_POLL_SECONDS`. A Space that is already open keeps what it loaded until it is reopened.
 - **Audited.** Each add, removal and change of uses is one audit row (`SPACE_ORIGIN_ADD`, `SPACE_ORIGIN_REMOVE`, `SPACE_ORIGIN_UPDATE`) with the origin and its uses.
-- **Viewers.** A Space can load content from the hosts the admin allowed for media and code, the portal can play video from the hosts allowed for video and embeds, and it can open the hosts allowed for links after the viewer confirms. Those hosts can see the viewer's IP address. Adding or removing a host does not ask anyone to approve again, because it is not a property of the Space.
+- **Viewers.** A Space can load content from the hosts the admin allowed for media and code, the portal can play video from the hosts allowed for video and embeds, and it can open the hosts allowed for links in a new tab. Those hosts can see the viewer's IP address. Adding or removing a host does not ask anyone to approve again, because it is not a property of the Space.
 
 > [!WARNING] Exfiltration-resistant, not exfiltration-proof
 > A sandboxed frame can still navigate itself to an outside URL and put data in it. The shell stops a Space that navigates (and a navigated document never gets the bridge port), but whatever was in the URL has left. DNS prefetch is not governed by CSP either. Mitigations: authors are signed-in members, consent lists every tool, every call is audited, and admins can delete any Space.
@@ -251,18 +251,20 @@ A Space cannot navigate the viewer anywhere itself (its frame has no `allow-popu
 link.addEventListener("click", (e) => {
   e.preventDefault();
   workbench.openLink("/s/sprint-board#/report/42")
-    .then(({ opened }) => { if (!opened) console.log("viewer cancelled"); })
+    .then(({ opened }) => { if (!opened) console.log("viewer cancelled the Open link button"); })
     .catch((err) => console.warn(err.code, err.message));
 });
 ```
 
 `workbench.openLink(url, { newTab? })` takes a workbench path starting with `/` (not `//`) or an `https://` URL, of 1 to 2048 characters with no control characters; anything else rejects with `INVALID_ARGS` without a round trip.
 
-- **Workbench links** (a path, or a URL on the portal's own origin) are always allowed and open in the same tab, so Back returns to the Space. Pass `{ newTab: true }` to open a new tab instead. Opening another Space this way goes through its own sharing, consent and approval checks.
-- **Outside links** must be https and on the admin's trusted origins list with the **Links** use (see [Trusted origins](#trusted-origins)); otherwise the promise rejects with `LINK_NOT_ALLOWED`. They always open in a new tab, with `noopener` and `noreferrer`, so the site gets neither a handle on the portal nor the portal address.
-- **The viewer confirms.** The portal shows the destination and opens it only when the viewer clicks. A browser opens a new tab only from a click in the portal itself, and the prompt keeps a Space from sending people somewhere, or carrying data out in a URL, without them seeing it.
+- **Workbench links** (a path, or a URL on the portal's own origin) are always allowed and open at once in the same tab, so Back returns to the Space. Pass `{ newTab: true }` to open a new tab instead. Opening another Space this way goes through its own sharing, consent and approval checks.
+- **Outside links to a listed host** (https, on the admin's trusted origins list with the **Links** use, see [Trusted origins](#trusted-origins)) open at once in a new tab, with `noopener` and `noreferrer`, so the site gets neither a handle on the portal nor the portal address.
+- **Outside links to any other host** cannot be opened by the Space at all: the promise rejects with `LINK_NOT_ALLOWED`. A plain `<a href>` in the page is still something the viewer can right-click and open themselves; the Space cannot open it.
 
-The promise resolves `{ opened: true }` when the viewer opens the link and `{ opened: false }` when they cancel; it waits for their decision.
+There is no confirmation prompt for allowed links. **Call `openLink` from a click handler**, though: a browser lets the portal open a new tab only right after a click, and a click inside the Space counts (the user activation passes to the portal). If `openLink` is called without a recent click, the portal shows a small **Open link** button instead, and the promise waits for the viewer.
+
+The promise resolves `{ opened: true }` when the link was opened, and `{ opened: false }` only when the viewer cancels that fallback button.
 
 ## The gallery
 

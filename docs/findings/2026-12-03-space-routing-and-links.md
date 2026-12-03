@@ -1,4 +1,4 @@
-# Space routing and links: the route lives in the hash, links need a click in the portal
+# Space routing and links: the route lives in the hash, the Links allowlist is the control
 
 **Date:** 2026-12-03
 
@@ -46,30 +46,34 @@ Separate HTML files still do not work as screens: the shell stops a Space whose 
 navigates, and a navigated document never gets the port. The route is the
 supported way to have screens.
 
-## 2. A link needs a click in the portal
+## 2. The allowlist is the control for links, not a prompt
 
 The Space frame has no `allow-popups` and navigating it stops the Space, so a Space
-cannot open anything by itself; `openLink` asks the portal. The portal shows the
-destination and waits for the viewer to click, for two reasons:
+cannot open anything by itself; `openLink` asks the portal, which decides:
 
-- **The browser requires a click for a new tab.** `window.open` is allowed only
-  during a transient user activation. A click inside the Space frame can activate the
-  portal too, but the request crosses the port asynchronously, the activation is
-  short-lived and consumed by the first popup, and any click the viewer makes in the
-  Space (on a harmless button) would become permission to open a tab the Space chose.
-  A click on the portal's own prompt is an activation the portal owns, and it is
-  always about the destination it shows.
-- **It limits what leaves through URLs.** A Space can read the viewer's data through
-  its tools, and a URL is a channel out: `https://allowed.example.com/?d=<data>`. The
-  trusted origins list narrows where outside links can go (the **Links** use, and
-  https only), and the prompt shows the full destination, so a Space cannot bounce
-  people somewhere or carry data out in a URL without the viewer seeing it. Outside
-  links open with `noopener` and `noreferrer`, so the site gets no handle on the
-  portal window and no portal address (which would include the route).
+- **Workbench links** (a path, or the portal's own origin) open at once, in the same
+  tab by default so Back returns to the Space. They cannot skip anything: another
+  Space opened this way runs its own sharing and consent checks.
+- **Outside links to a host with the `link` use** open at once in a new tab, with
+  `noopener` and `noreferrer`, so the site gets no handle on the portal window and no
+  portal address (which would include the route).
+- **Any other outside host** is refused with `LINK_NOT_ALLOWED`. A plain `<a href>`
+  in the page stays something the viewer can right-click and open themselves; the
+  Space itself cannot open it.
 
-Workbench links (a path, or the portal's own origin) need no list entry and open in
-the same tab by default, so Back returns to the Space. They still cannot skip
-anything: another Space opened this way runs its own sharing and consent checks.
+A Space can read the viewer's data through its tools, and a URL is a channel out
+(`https://allowed.example.com/?d=<data>`). The control for that is the allowlist: an
+admin vets each host once, and data can only leave in a URL to a listed host, https
+only. A confirmation prompt on every link was considered and dropped: it would train
+viewers to click through, and it adds nothing a vetted list does not already give.
+
+The only prompt left is a fallback for the browser's popup rule. `window.open` is
+allowed only during a transient user activation. A click inside the Space frame
+activates its ancestors too, so the portal can open the tab directly when the page
+calls `openLink` from a click handler. When the call arrives without a recent click
+(from a timer, or after a slow `await`), the portal shows a small "Open link" button
+so the viewer's click supplies the activation, and the call resolves
+`{ opened: false }` if they cancel it.
 
 The `link` use adds nothing to the Space's CSP, like `embed`: the Space never
 navigates to the host, the portal does. `GET /api/spaces/embed-origins` returns it as

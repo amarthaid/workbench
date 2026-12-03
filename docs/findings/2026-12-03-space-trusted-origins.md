@@ -67,5 +67,5 @@ with `EMBED_NOT_ALLOWED`.
 
 The `link` use, added with Space routing, follows the same pattern: it adds nothing
 to the CSP, the portal reads it as `link_origins` from the same endpoint and opens
-the link itself after the viewer confirms. See
+the link itself, in a new tab. See
 [routing and links](2026-12-03-space-routing-and-links.md).
