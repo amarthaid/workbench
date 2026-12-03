@@ -488,8 +488,24 @@ edits the default account) all live on the row. Agents pick an account with
 **One account per host.** The capture browser profile is per person, so two
 identities on the same host would share one set of browser cookies. Adding a
 second account for an origin that already has one is refused (`409
-INSTANCE_ALREADY_CONNECTED`); reconnect the existing account instead. For a
-plugin without `instance` that means one account.
+INSTANCE_ALREADY_CONNECTED`, naming the account); reconnect the existing
+account instead. For a plugin without `instance` that means one account.
+
+The instance in a request is never ignored. On `GET /api/auth/:integration`
+(no account named) an `instanceUrl` picks the account: the one on that origin is
+reconnected, otherwise a new account is added for it. With
+`intent=reconnect:<id>` it must be that account's own origin, else `400
+INSTANCE_MISMATCH`. The portal's page-level *Connect*/*Reconnect* names the
+account itself (the default one, or an add when there is none), so it asks for
+a URL only for a new account.
+
+**Capture checks the live tab.** The capture browser keeps every host's
+cookies, so an old session for the planned host would otherwise be stored while
+the person had just logged in somewhere else. When the live view's tab is on a
+host outside the connection's cookie domains, capture is refused with `409
+WRONG_HOST` ("You are signed in to <host>, but this connection is for
+<host>"). On a `reconnect.allowHosts` page (the identity provider) capture is
+allowed only when a cookie for the planned host is new or changed.
 
 With the flag off a cookie integration keeps one row as before; choosing an
 instance on reconnect replaces the stored one. Spaces and the curl proxy use

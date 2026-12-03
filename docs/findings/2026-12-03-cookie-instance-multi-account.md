@@ -113,3 +113,54 @@ dead and fell through to the full browser reconnect recipe.
   `method` GET or POST, `when.status` HTTP codes, `bodyIncludes` non-empty. A bad
   block is dropped alone, a valid recipe stays.
 - `method` defaults to GET (like `probe`); Grafana needs `method: "POST"`.
+
+## Follow-up: a login on another host was captured as a reconnect of the default
+
+Seen live with the flag on, one Grafana account (default, UAT host). *Add
+account* for a new host was cancelled, *Add account* for the UAT host got the
+409, then the person clicked the page-level **Reconnect** (shown while there is
+one account), typed the new host into the instance prompt and logged in there.
+Capture answered 200 and nothing new was stored: the UAT row's cookies were
+rewritten with the same values and the new login was dropped.
+
+Three faults lined up:
+
+- **Portal.** The page-level Reconnect (and Reconnect in the Apps quick view)
+  called `connect()` with no intent. For an integration with `instance` that
+  always opened the instance prompt and then the legacy
+  `GET /api/auth/:integration?instanceUrl=...`, flag or no flag.
+- **Server.** With the flag on, the legacy route with no intent planned a
+  reconnect of the default account and ignored `instanceUrl` (the "a reconnect
+  never takes a new instance" rule above), so the live view opened the typed
+  host while capture was planned for the default's host.
+- **Capture.** The chromium profile is per person and still held the UAT
+  cookies, so a capture filtered to the UAT host found cookies and passed the
+  zero-cookie rule.
+
+Fixes:
+
+- **Portal** (`useConnectFlow`). With the flag on, a cookie connect that names
+  no account resolves one first (`GET .../accounts`): no account is an add
+  (prompt, then `intent=add` with the typed URL); otherwise a reconnect of the
+  default account by id, with no prompt and no URL. Several accounts and no
+  default: an error asking to pick one in the Accounts list. A reconnect never
+  sends an `instanceUrl`. A 409 from start is shown as the error, nothing falls
+  back to another route. Flag off is unchanged (legacy route, prompt).
+- **Server** (`planCookieConnect`, flag on). A request `instanceUrl` is never
+  dropped silently. With no intent (the legacy route) it chooses the account:
+  the one already on that origin is reconnected, else a new account is added
+  for it. With `reconnect:<id>` it must normalize to that account's own origin,
+  else `400 INSTANCE_MISMATCH`. Treating it as an add (rather than refusing)
+  matches what the portal sends now: it only reaches the legacy route with an
+  `instanceUrl` from an old portal build, or a first connect, where add is
+  right. The 409 now names the account (`... as account "<label>"`).
+- **Capture** (`commitCookieConnect`). After the zero-cookie rule, the live
+  tab's URL is read (`Target.getTargetInfo` on the default tab). When its host
+  is outside the plan's `targetDomain`/`cookieDomains`, capture is refused with
+  `409 WRONG_HOST` ("You are signed in to <tab host>, but this connection is
+  for <planned host>..."), unless the tab is on a `reconnect.allowHosts` page
+  (the IdP) and at least one captured cookie for the planned host is new or
+  changed against the target row (compared by name, domain without the
+  leading dot, path and value; an add has no row, so everything is new). A tab
+  that cannot be read or is not http(s) is not checked, so the rule only adds
+  refusals. The reconnect runner does not use this path.
