@@ -65,7 +65,7 @@ describe("SpaceOriginsCard list", () => {
     const names = within(yt).getAllByRole("button", { name: /^(?!Remove)/ }).map((b) => b.textContent);
     expect(names).toEqual(["Video and embeds", "Images, media, fonts", "Styles and scripts", "Links"]);
     expect(chip(yt, "Links")).toHaveAttribute("aria-pressed", "false");
-    expect(screen.getByText("Links: sites a Space may send viewers to, after they confirm.")).toBeInTheDocument();
+    expect(screen.getByText("Links: sites a Space may open for viewers. A Space cannot open any other outside site.")).toBeInTheDocument();
   });
 
   it("states what is always blocked", () => {

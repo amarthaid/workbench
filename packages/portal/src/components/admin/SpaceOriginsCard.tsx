@@ -238,7 +238,7 @@ export function SpaceOriginsCard({ origins, onSaved }: { origins: SpaceOrigin[];
             <p className="origins-help">
               Video and embeds are played in the portal's own player when a Space asks for one. They never load inside the Space.
             </p>
-            <p className="origins-help">Links: sites a Space may send viewers to, after they confirm.</p>
+            <p className="origins-help">Links: sites a Space may open for viewers. A Space cannot open any other outside site.</p>
             {picked.includes("code") && (
               <p className="origins-warn">
                 <Badge variant="orange">Higher risk</Badge> A host allowed for styles and scripts can run code inside every
