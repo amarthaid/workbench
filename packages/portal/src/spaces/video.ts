@@ -1,29 +1,15 @@
 // Turns a link a Space hands over into a player URL, and decides whether the
 // admin's allowlist covers it. Pure: no DOM, no network.
 
+import { matchesOrigins, parseSafeHttps as parseSafe } from "./links";
+
 export interface EmbedTarget {
   url: string;
   provider: string;
 }
 
-const CONTROL = /[\u0000-\u001f\u007f]/;
 const YT_ID = /^[A-Za-z0-9_-]{6,20}$/;
 const YT_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"]);
-
-/** An https URL with no credentials and the default port, or null. */
-function parseSafe(input: string): URL | null {
-  if (typeof input !== "string" || CONTROL.test(input)) return null;
-  const raw = input.trim();
-  if (!/^https:\/\//i.test(raw)) return null;
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (u.protocol !== "https:" || u.username || u.password || u.port || !u.hostname) return null;
-  return u;
-}
 
 function youtube(id: string | undefined, u: URL): EmbedTarget | null {
   if (!id || !YT_ID.test(id)) return null;
@@ -73,14 +59,5 @@ export function toEmbedUrl(input: string): EmbedTarget | null {
   return { url: input.trim(), provider: host };
 }
 
-/** Exact host (no subdomains) and, when the entry has a path, a path prefix. */
-export function isAllowedEmbed(url: string, origins: string[]): boolean {
-  const target = parseSafe(url);
-  if (!target) return false;
-  for (const entry of origins) {
-    const o = parseSafe(entry);
-    if (!o || o.hostname.toLowerCase() !== target.hostname.toLowerCase()) continue;
-    if (o.pathname === "/" || target.pathname.startsWith(o.pathname)) return true;
-  }
-  return false;
-}
+/** Exact host (no subdomains) and, when the entry has a path, a path prefix. Same rule as Links. */
+export const isAllowedEmbed = matchesOrigins;
