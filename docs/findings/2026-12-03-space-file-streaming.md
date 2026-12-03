@@ -96,3 +96,29 @@ which no video fits. They now have `SPACES_MAX_BYTES` (50 MiB) and `SPACES_MAX_F
 tree. `extractTarGzToDir` takes the limits as a parameter instead of reading config, so
 each route passes its own. Jots stay at 5 MiB. Video is already compressed, so the
 gzip upload does not shrink it: the 50 MiB is spent at the file's full size.
+
+## 6. What review found
+
+- **Cache headers on failures.** The Space route set the cache header before
+  `sendFile`, so a file that passed `stat` and `realpath` but could not be opened (mode
+  000) went out as a 404 with `max-age=3600`, and a 416 carried `max-age`, `ETag` and
+  `Last-Modified`. `sendFile` now sets `Cache-Control`, `ETag` and `Last-Modified` only
+  when it answers 200, 206 or 304; the route keeps `no-store` until then.
+- **Stale code within one open.** The portal keeps one sig URL while a Space is open, so
+  with an hour of `max-age` on scripts a reload inside the frame after a redeploy mixed
+  new HTML with old `app.js`. Code and data are now `private, no-cache` (section 4).
+- **Extractor crash (older than this change).** An archive with a file entry `a` and
+  then `a/b` made `mkdirSync` throw `EEXIST` inside the tar entry callback: an uncaught
+  exception that killed the process, with the upload promise never settling. The
+  `mkdir` and the write stream open now fail the extraction with `BAD_ARCHIVE`, and a
+  directory entry naming an already written file is refused the same way. Both upload
+  routes answer 400 and remove their temp directory.
+- **Password jots (older).** They sent no `Cache-Control`, and the same URL serves the
+  unlock page or the file depending on the cookie. Their responses now carry
+  `private, no-cache` and `Vary: Cookie`; public jots are unchanged.
+
+Smaller fixes from the same review: a directory requested without its trailing slash
+redirects (301) instead of serving its `index.html` against the wrong base, the Range
+unit is matched case-insensitively, the descriptor is closed if anything throws before
+the stream owns it, and the routes open the real path they checked (with `O_NOFOLLOW`)
+rather than the requested name.

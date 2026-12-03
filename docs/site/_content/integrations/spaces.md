@@ -224,6 +224,8 @@ A Space can ship its own video, for example an explainer next to the tool it exp
 - **Encoding.** H.264 video in an MP4 file plays in every browser. As a guide, a 720p screen recording is about 1 to 3 MB per minute and 1080p about 3 to 6 MB per minute, so a few minutes of explainer fits easily. A screen recording rarely needs more than 30 frames per second.
 - **Captions.** Add a WebVTT file (`.vtt`, served as `text/vtt`) with a `<track>` element, as above.
 - **Seeking.** Files are streamed with Range support, so the player can start before the whole file arrives and can jump anywhere; Safari needs this to play MP4 at all.
+- **Reverse proxy.** A proxy in front of the server must accept request bodies of at least `SPACES_MAX_BYTES`, or large uploads fail there with a 413 before the server sees them: `client_max_body_size 50m;` in nginx, the `nginx.ingress.kubernetes.io/proxy-body-size: "50m"` annotation with ingress-nginx.
+- **Disk.** A patch upload copies the live Space next to the incoming archive before swapping it in, so it briefly uses about twice the bundle size on the data volume.
 - **Hosted videos.** A video that already lives on YouTube, Vimeo, Google Drive or Loom does not belong in the bundle: play it with [`workbench.video.open`](#playing-a-video), which opens the portal's player.
 
 Served types include `mp4` and `m4v` (`video/mp4`), `webm`, `mov` (`video/quicktime`), `ogv`, `mp3`, `m4a` (`audio/mp4`), `wav`, `ogg` and `oga`, `vtt`, `webp`, `avif` and `woff2`. Anything unknown is `application/octet-stream` with `nosniff`.
