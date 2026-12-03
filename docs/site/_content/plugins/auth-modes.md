@@ -427,9 +427,10 @@ matches the whole `session.dead` rule, `redirectTo` included), the server:
 
 Concurrent calls on one connection share one refresh request (a call with no
 account named and one naming the same row share it too). When a refresh
-answers 2xx but the retried call still matches `when`, the refresh cannot cure
-that response: no refresh is sent for that connection for the next 60 seconds,
-so a run of such calls does not refresh (and re-send its body) each time. A refresh is not
+fails (non-2xx, network error, timeout), or answers 2xx but the retried call
+still matches `when`, no refresh is sent for that connection for the next 60
+seconds, so a run of such calls does not refresh (and re-send its body) each
+time. A refresh is not
 a reconnect: it types nothing, is not an attempt and does not touch the
 cooldown. If the refresh fails, or the retry still matches `session.dead`, the
 dead path runs as before (mark dead, then the recipe when there is one). The
@@ -463,15 +464,18 @@ The manifest fields describe the default instance. For a connection with
 another origin the server derives the auth it uses, everywhere cookie auth is
 read (connect, capture, `ctx.http()`, auto-reconnect):
 
-- `targetDomain` and `cookieDomains` become the instance host, so `ctx.http()`
-  sends the cookies to that host only and refuses every other one, including
-  the manifest default and another account's instance;
+- `targetDomain` and `cookieDomains` become the instance host, and `ctx.http()`
+  accepts only the instance origin (scheme, host and port): not its
+  subdomains, not another port, not the manifest default and not another
+  account's instance. A connection without an instance keeps the
+  `targetDomain` + `cookieDomains` rule above;
 - `loginUrl` and absolute `goto`/`waitUrl` URLs whose host is the default host
   keep their path and get the instance origin;
 - `goto` and `waitUrl` paths starting with `/` resolve against the instance
   origin;
-- `session.probe.path` and `session.refresh.path` are requested on the instance
-  origin, port included (`https://host:8443`);
+- `session.probe.path`, `session.refresh.path` and a `/` `goto` on a
+  connection without an instance are requested on the connection's origin,
+  port included (`https://host:8443`);
 - `reconnect.allowHosts` is unchanged (the identity provider is shared).
 
 Tools read the origin as `ctx.getConfig().instanceUrl` and build URLs from it.
@@ -501,10 +505,21 @@ literal is never accepted).
 The checks that need no network (shape, allowlist membership when set, browser
 blocklist) run again before every `ctx.http()` call, refresh and reconnect probe
 on a stored instance, so an allowlist or blocklist change applies to accounts
-connected before it, and an unlisted name is resolved and checked again each
-time. Residual: `fetch` resolves the name once more for the connection, so a
-DNS answer that changes between the check and the request (rebinding) is not
-caught. Set the allowlist where that matters.
+connected before it. An unlisted name is resolved and checked again too; that
+verdict is cached per host for 60 seconds when allowed and 10 seconds when
+refused. A lookup that fails for a transient reason (not "no such name") is
+`INSTANCE_DNS_UNAVAILABLE`: retryable, not cached, not a refusal, and
+auto-reconnect types nothing on it and records no attempt. Residual: `fetch`
+resolves the name once more for the connection, and an allowed verdict is
+reused for up to a minute, so a DNS answer that changes in between
+(rebinding) is not caught. Set the allowlist where that matters.
+
+The origin is normalized (path dropped, host lowercased, one trailing dot
+removed), so `https://grafana.example.com.` is the same instance as
+`https://grafana.example.com`. At load, `instance.default` and an absolute
+`loginUrl` must be on `targetDomain` (by host; a port is fine); otherwise the
+`instance` block is dropped with an error in the log and the plugin works on
+the manifest host only.
 
 **Who may choose the instance.** Where a session is sent (and, on
 auto-reconnect, where the vault password is typed) is the person's decision.

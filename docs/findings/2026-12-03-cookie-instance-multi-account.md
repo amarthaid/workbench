@@ -313,6 +313,65 @@ it is listed under known limits.
   default as placeholder and Continue is disabled until a URL is typed. The
   first connect still pre-fills.
 
+### Second review round
+
+- **DNS re-check cost and error meaning.** The resolve before each
+  `ctx.http()` on an unlisted instance was an uncached `dns.lookup`, and any
+  lookup error (a transient `EAI_AGAIN` too) became `INSTANCE_NOT_ALLOWED`.
+  Now the verdict is cached per host in the process (`cookie-instance.ts`,
+  `instanceRequestError`): "allowed" for 60 s, "refused" for 10 s, at most
+  1000 hosts (expired entries swept, then the oldest dropped), no explicit
+  invalidation. The sync checks (shape, allowlist, blocklist) are not cached
+  and still run on every call, so a policy change applies at once. Only
+  `ENOTFOUND`/`ENODATA` mean "does not resolve" (a refusal); any other lookup
+  error is `INSTANCE_DNS_UNAVAILABLE`, retryable, never cached and not worded
+  as a policy block. Connect time looks up afresh and answers it as `503
+  INSTANCE_DNS_UNAVAILABLE`. The reconnect runner does not guess on it: a fast
+  path whose probe could not be sent, or the check before the recipe, returns
+  `INSTANCE_DNS_UNAVAILABLE` with nothing typed and no `last`, `recipeAt` or
+  run memory written (so no cooldown); only `deadAt` is set, so the next call
+  tries again. The residual grows a little: an "allowed" verdict is reused for
+  up to 60 s on top of fetch's own lookup. The allowlist stays the control.
+- **Relative goto dropped the port.** `runStep` built
+  `https://<targetDomain><goto>` for a `/` goto on a row without an instance
+  (with one, `resolveCookieAuth` already makes it absolute). It now uses the
+  connection's `cookieOrigin`, so a `:8443` default keeps its port.
+- **Wider private ranges reach OAuth and custom apps too.** `isPrivateHost`
+  is shared, so since the first round it also refuses OAuth instance and
+  custom-app IP literals in 100.64.0.0/10 (CGNAT), 198.18.0.0/15
+  (benchmarking) and 192.0.0.0/24 (IETF), unless the existing private-host
+  allowlists allow them: `CUSTOM_APP_ALLOWED_HOSTS` for custom apps; for an
+  OAuth instance none can, since `<PREFIX>_ALLOWED_INSTANCES` entries pass
+  the same literal check. A deployment that pointed either at such a literal
+  must use a name.
+- **Trailing dot.** `normalizeInstanceUrl` drops one trailing dot of the
+  host, so `https://h.example.com.` and `https://h.example.com` are one origin:
+  one account per host holds (`assertOriginFree`), and `ctx.http()` treats
+  them alike. OAuth instances get the same normalization.
+- **Exact origin for an instance row.** `ctx.http()` on a row with an
+  instance accepts only that origin (scheme, host, port): not its subdomains,
+  not another port, not http. A row without an instance keeps the manifest's
+  `targetDomain` + `cookieDomains` suffix rule.
+- **Repeated `instanceUrl`.** `?instanceUrl=a&instanceUrl=b` parses to an
+  array and reached `.trim()` (500). Every route that reads it
+  (`GET /api/auth/:i` for cookie and OAuth, `POST /api/auth/plugin/:i/start`)
+  now answers `400 INVALID_INSTANCE_URL` for anything but one string.
+- **Legacy jars had no stale-delete protection.** A request sent with a jar
+  without `storedAt` passed `sentJarAt: undefined`, which applied every
+  deletion. Unknown age now counts as 0: deletions in a response to such a jar
+  are skipped once a stamped jar is stored; a stored legacy jar still takes
+  them.
+- **Manifest instance on another host.** `stripInvalidRecipe` now also runs
+  `validateCookieInstanceBlock` (`shared/reconnect.ts`): the host of
+  `instance.default`, and of an absolute `loginUrl`, must equal `targetDomain`
+  (case-insensitive, trailing dot ignored, a port allowed). On a mismatch the
+  `instance` block is dropped with a `console.error` and the plugin keeps
+  working pinned to the manifest host.
+- **Failing refresh retried every call.** A refresh that answered non-2xx or
+  threw (network error, timeout) now holds refreshes for that row for
+  `REFRESH_HOLD_MS` (60 s, per process), like a refresh that did not cure the
+  response, so calls go straight to the dead path meanwhile.
+
 ### Known limits (documented, not changed)
 
 - An instance forces `cookieDomains` to its own host and keeps only the origin
