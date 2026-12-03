@@ -9,6 +9,7 @@ A Space is a static site with one extra: a small SDK that lets the page call wor
 
 - Load the SDK with `<script src="/s/_sdk/workbench.js"></script>`, exactly that absolute path.
 - Get data with `await workbench.call(integration, tool, args)`. The page has no network access: `fetch`, XHR and WebSockets are blocked by `connect-src 'none'`.
+- Keep every screen in one page and use [`workbench.route`](../integrations/spaces.md#routing-and-shareable-links) for them: moving to another HTML file of the Space stops it. Open other pages with `workbench.openLink`, never by navigating the frame (`location.href`, or a link to another file or site; `#` links inside the page are fine).
 - Bundle or inline every asset. Scripts, styles, images and fonts load only from the Space itself (relative URLs like `./app.js` work) or inline; CDNs and web fonts are blocked.
 - Declare every tool the page calls in `deploy_space`'s `tools`. Anything else is refused with `TOOL_NOT_DECLARED`.
 - Expect the viewer to approve the tool list once, and to confirm every call whose tool is set to **Ask first**: `destructive` tools by default, any `write` tool if the viewer chooses. A denied call rejects with `DENIED`. See [Always allow and Ask first](#always-allow-and-ask-first).
@@ -58,13 +59,24 @@ workbench.store.set(key, value): Promise<void>
 workbench.store.delete(key): Promise<void>
 workbench.store.keys(): Promise<string[]>
 workbench.video.open(url): Promise<{ opened: true }>
+workbench.openLink(url, { newTab? }): Promise<{ opened: boolean }>
+workbench.route.current: string
+workbench.route.push(route): Promise<void>
+workbench.route.replace(route): Promise<void>
+workbench.route.title(text): Promise<void>
+workbench.route.onChange(cb: (route: string) => void): () => void
+workbench.route.syncHash(): () => void
 ```
 
 `tool` is the fully-qualified name (`github_list_prs`) or its bare suffix (`list_prs`). The store is per viewer and per Space: at most 64 KiB per value and 256 KiB in total.
 
 `video.open` asks the portal to play a video over the page (YouTube, Vimeo, Google Drive, Loom, or any https host an admin allowed for video and embeds); it rejects with `EMBED_NOT_ALLOWED` for a host that is not allowed. Use an image with a click handler as the thumbnail.
 
-Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
+`route` keeps the screen the viewer is on in the portal address (`/s/<name>#/report/42`), so the address can be shared and Back and Forward move between screens. A page that already uses a hash router only needs `workbench.route.syncHash()`. See [Routing and shareable links](../integrations/spaces.md#routing-and-shareable-links).
+
+`openLink` asks the portal to open another workbench page (same tab by default) or an outside https link (new tab, only for hosts an admin allowed for links, `LINK_NOT_ALLOWED` for any other). Allowed links open at once. Call it from a click handler: without a recent click the portal shows an **Open link** button instead, and the call resolves `{ opened: false }` if the viewer cancels it. See [Opening links](../integrations/spaces.md#opening-links).
+
+Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `LINK_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
 
 ## Example: a PR timeline
 

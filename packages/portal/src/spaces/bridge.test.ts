@@ -1,5 +1,15 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { createSpaceBridge, runsAsOwner, type BridgeOptions, type ConfirmRequest, type FrameLike, MAX_CONFIRMATIONS } from "./bridge";
+import {
+  createSpaceBridge,
+  runsAsOwner,
+  type BridgeOptions,
+  type ConfirmRequest,
+  type FrameLike,
+  MAX_CONFIRMATIONS,
+  ROUTE_COALESCE_MS,
+  ROUTE_PUSH_LIMIT,
+  ROUTE_PUSH_WINDOW_MS,
+} from "./bridge";
 import { SpaceApiError, type SpaceCallBody, type SpaceDetail } from "../spaces-api";
 
 const SPACE: SpaceDetail = {
@@ -61,6 +71,12 @@ function setup(overrides: Partial<BridgeOptions> = {}) {
     confirm: vi.fn(async () => true),
     embedOrigins: vi.fn(async () => ["https://www.youtube-nocookie.com"]),
     openVideo: vi.fn(),
+    initialRoute: vi.fn(() => "/"),
+    applyRoute: vi.fn(),
+    setTitle: vi.fn(),
+    portalOrigin: "https://wb.example.com",
+    linkOrigins: vi.fn(async () => ["https://docs.example.com"]),
+    openLink: vi.fn(async () => true),
     onNotConnected: vi.fn(),
     onConsentRequired: vi.fn(),
     onPaused: vi.fn(),
@@ -108,12 +124,31 @@ describe("handshake", () => {
     load();
     expect(contentWindow.postMessage).toHaveBeenCalledTimes(1);
     const [msg, origin, transfer] = contentWindow.postMessage.mock.calls[0];
-    expect(msg).toEqual({ __wb: 1, type: "port" });
+    expect(msg).toEqual({ __wb: 1, type: "port", route: "/" });
     expect(origin).toBe("*");
     expect(transfer).toHaveLength(1);
     expect(transfer[0]).toBeInstanceOf(MessagePort);
     openPorts.push(transfer[0]);
   });
+
+  it("carries the initial route, read at the first load", () => {
+    const initialRoute = vi.fn(() => "/report/42?tab=chart");
+    const { contentWindow, load } = setup({ initialRoute });
+    expect(initialRoute).not.toHaveBeenCalled();
+    load();
+    expect(contentWindow.postMessage.mock.calls[0][0]).toEqual({ __wb: 1, type: "port", route: "/report/42?tab=chart" });
+    openPorts.push(contentWindow.postMessage.mock.calls[0][2][0]);
+  });
+
+  it.each([["", "/"], ["report", "/report"], ["/a\u0000b", "/"], ["/" + "a".repeat(1001), "/"]])(
+    "normalises an initial route %j to %j",
+    (given, expected) => {
+      const { contentWindow, load } = setup({ initialRoute: () => given });
+      load();
+      expect(contentWindow.postMessage.mock.calls[0][0]).toMatchObject({ route: expected });
+      openPorts.push(contentWindow.postMessage.mock.calls[0][2][0]);
+    }
+  );
 
   it("never posts to contentWindow again, however many requests are served", async () => {
     const { contentWindow, space } = started();
@@ -608,5 +643,200 @@ describe("video.open", () => {
     expect(opts.confirm).not.toHaveBeenCalled();
     expect(opts.onPaused).not.toHaveBeenCalled();
     expect(opts.openVideo).toHaveBeenCalledTimes(MAX_CONFIRMATIONS + 2);
+  });
+});
+
+describe("route", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("push and replace apply a normalised route and resolve undefined", async () => {
+    const { space, opts } = started();
+    expect(await space.send("route.push", { route: "/report/42" }).reply).toEqual({ __wb: 1, id: "r1", ok: true, result: undefined });
+    expect(await space.send("route.replace", { route: "report/43" }).reply).toMatchObject({ ok: true, result: undefined });
+    expect(opts.applyRoute).toHaveBeenNthCalledWith(1, "/report/42", "push");
+    expect(opts.applyRoute).toHaveBeenNthCalledWith(2, "/report/43", "replace");
+  });
+
+  it("title cleans the text and resolves undefined", async () => {
+    const { space, opts } = started();
+    expect(await space.send("route.title", { title: "Report\n42" }).reply).toMatchObject({ ok: true, result: undefined });
+    expect(opts.setTitle).toHaveBeenCalledWith("Report42");
+  });
+
+  it.each([
+    ["route.push", undefined],
+    ["route.push", { route: 5 }],
+    ["route.push", { route: "/a\u0007" }],
+    ["route.push", { route: "/" + "a".repeat(1000) }],
+    ["route.replace", {}],
+    ["route.replace", { route: "/a\u007f" }],
+    ["route.title", { title: 5 }],
+    ["route.title", { title: "x".repeat(201) }],
+    ["route.title", null],
+  ])("%s with %j is INVALID_ARGS", async (type, payload) => {
+    const { space, opts } = started();
+    expect(await space.send(type, payload).reply).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
+    expect(opts.applyRoute).not.toHaveBeenCalled();
+    expect(opts.setTitle).not.toHaveBeenCalled();
+  });
+
+  it("turns a push into a replace while the previous push is coalescing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { space, opts } = started();
+    await space.send("route.push", { route: "/a" }).reply;
+    vi.advanceTimersByTime(ROUTE_COALESCE_MS - 1);
+    await space.send("route.push", { route: "/a/b" }).reply;
+    vi.advanceTimersByTime(ROUTE_COALESCE_MS + 1);
+    await space.send("route.push", { route: "/c" }).reply;
+    expect(vi.mocked(opts.applyRoute).mock.calls).toEqual([
+      ["/a", "push"],
+      ["/a/b", "replace"],
+      ["/c", "push"],
+    ]);
+  });
+
+  it(`allows at most ${ROUTE_PUSH_LIMIT} pushes per second; extra pushes replace`, async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { space, opts } = started();
+    for (let i = 0; i < ROUTE_PUSH_LIMIT + 5; i++) {
+      await space.send("route.push", { route: `/p${i}` }).reply;
+      vi.advanceTimersByTime(ROUTE_COALESCE_MS + 1);
+    }
+    const modes = vi.mocked(opts.applyRoute).mock.calls.map((c) => c[1]);
+    expect(modes.filter((m) => m === "push")).toHaveLength(ROUTE_PUSH_LIMIT);
+    expect(modes.slice(ROUTE_PUSH_LIMIT).every((m) => m === "replace")).toBe(true);
+    // Once the window has passed, pushes add entries again.
+    vi.advanceTimersByTime(ROUTE_PUSH_WINDOW_MS);
+    await space.send("route.push", { route: "/later" }).reply;
+    expect(vi.mocked(opts.applyRoute).mock.lastCall).toEqual(["/later", "push"]);
+  });
+
+  it("replaces do not count towards the push limit", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { space, opts } = started();
+    for (let i = 0; i < ROUTE_PUSH_LIMIT * 3; i++) await space.send("route.replace", { route: `/r${i}` }).reply;
+    vi.advanceTimersByTime(ROUTE_COALESCE_MS + 1);
+    await space.send("route.push", { route: "/x" }).reply;
+    expect(vi.mocked(opts.applyRoute).mock.lastCall).toEqual(["/x", "push"]);
+  });
+
+  it("is not a confirmation", async () => {
+    const { space, opts } = started();
+    for (let i = 0; i < MAX_CONFIRMATIONS + 2; i++) await space.send("route.replace", { route: `/r${i}` }).reply;
+    expect(opts.confirm).not.toHaveBeenCalled();
+    expect(opts.onPaused).not.toHaveBeenCalled();
+  });
+});
+
+describe("route events", () => {
+  it("posts a route event on the port when the route changes outside the Space", async () => {
+    const { space, bridge } = started();
+    bridge.routeChanged("/back/here");
+    await tick();
+    expect(space.replies).toEqual([{ __wb: 1, type: "event", name: "route", route: "/back/here" }]);
+  });
+
+  it("does not echo a route the Space itself set, nor repeat the current one", async () => {
+    const { space, bridge } = started({ initialRoute: () => "/start" });
+    bridge.routeChanged("/start");
+    await space.send("route.push", { route: "/a" }).reply;
+    bridge.routeChanged("/a");
+    await space.send("route.replace", { route: "/b" }).reply;
+    bridge.routeChanged("/b");
+    bridge.routeChanged("/c");
+    bridge.routeChanged("/c");
+    await tick();
+    expect(space.replies.filter((r) => r.type === "event")).toEqual([{ __wb: 1, type: "event", name: "route", route: "/c" }]);
+  });
+
+  it("sends nothing before the handshake or after dispose", async () => {
+    const s = setup();
+    s.bridge.routeChanged("/early");
+    s.load();
+    const space = connect(s.contentWindow);
+    s.bridge.dispose();
+    s.bridge.routeChanged("/late");
+    await tick();
+    expect(space.replies).toEqual([]);
+  });
+
+  it("normalises the route it sends", async () => {
+    const { space, bridge } = started();
+    bridge.routeChanged("x");
+    await tick();
+    expect(space.replies).toEqual([{ __wb: 1, type: "event", name: "route", route: "/x" }]);
+  });
+});
+
+describe("link.open", () => {
+  it("opens a workbench path, in this tab by default", async () => {
+    const { space, opts } = started();
+    const r = await space.send("link.open", { url: "/s/other#/report/1" }).reply;
+    expect(r).toMatchObject({ ok: true, result: { opened: true } });
+    expect(opts.openLink).toHaveBeenCalledWith({ kind: "workbench", path: "/s/other#/report/1" }, false);
+    expect(opts.linkOrigins).not.toHaveBeenCalled();
+  });
+
+  it("passes newTab for a workbench link", async () => {
+    const { space, opts } = started();
+    await space.send("link.open", { url: "https://wb.example.com/files", newTab: true }).reply;
+    expect(opts.openLink).toHaveBeenCalledWith({ kind: "workbench", path: "/files" }, true);
+  });
+
+  it("opens an allowed outside link, always in a new tab", async () => {
+    const { space, opts } = started();
+    const r = await space.send("link.open", { url: "https://docs.example.com/guide", newTab: false }).reply;
+    expect(r).toMatchObject({ ok: true, result: { opened: true } });
+    expect(opts.openLink).toHaveBeenCalledWith(
+      { kind: "outside", url: "https://docs.example.com/guide", host: "docs.example.com" },
+      true
+    );
+  });
+
+  it("answers opened false when the viewer cancels", async () => {
+    const { space } = started({ openLink: vi.fn(async () => false) });
+    expect(await space.send("link.open", { url: "/files" }).reply).toMatchObject({ ok: true, result: { opened: false } });
+  });
+
+  it("refuses an outside host the admin has not allowed, without opening", async () => {
+    const { space, opts } = started();
+    const r = await space.send("link.open", { url: "https://evil.example/x" }).reply;
+    expect(r).toMatchObject({ ok: false, error: { code: "LINK_NOT_ALLOWED", message: "An admin has not allowed links to evil.example." } });
+    expect(opts.openLink).not.toHaveBeenCalled();
+  });
+
+  it("treats a failed allowlist read as an empty list", async () => {
+    const { space, opts } = started({ linkOrigins: vi.fn(async () => Promise.reject(new Error("down"))) });
+    const r = await space.send("link.open", { url: "https://docs.example.com/" }).reply;
+    expect(r).toMatchObject({ ok: false, error: { code: "LINK_NOT_ALLOWED" } });
+    expect(opts.openLink).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [undefined],
+    [{}],
+    [{ url: 5 }],
+    [{ url: "" }],
+    [{ url: "/files", newTab: "yes" }],
+    [{ url: "//evil.example/x" }],
+    [{ url: "/\\evil.example" }],
+    [{ url: "javascript:alert(1)" }],
+    [{ url: "data:text/html,hi" }],
+    [{ url: "http://docs.example.com/" }],
+    [{ url: "https://user:pw@docs.example.com/" }],
+    [{ url: "https://docs.example.com:8443/" }],
+    [{ url: "/" + "a".repeat(2048) }],
+  ])("rejects %j as INVALID_ARGS without opening", async (payload) => {
+    const { space, opts } = started();
+    expect(await space.send("link.open", payload).reply).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
+    expect(opts.openLink).not.toHaveBeenCalled();
+  });
+
+  it("is not a confirmation and does not count towards the pause limit", async () => {
+    const { space, opts } = started();
+    for (let i = 0; i < MAX_CONFIRMATIONS + 2; i++) await space.send("link.open", { url: "/files" }).reply;
+    expect(opts.confirm).not.toHaveBeenCalled();
+    expect(opts.onPaused).not.toHaveBeenCalled();
+    expect(opts.openLink).toHaveBeenCalledTimes(MAX_CONFIRMATIONS + 2);
   });
 });

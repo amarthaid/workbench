@@ -21,7 +21,9 @@ import {
   type SpaceTool,
   fetchSpaceEmbedOrigins,
 } from "../spaces-api";
-import { createSpaceBridge, runsAsOwner, type ConfirmRequest } from "../spaces/bridge";
+import { createSpaceBridge, runsAsOwner, type ConfirmRequest, type SpaceBridge } from "../spaces/bridge";
+import { routeFromHash, routeToHash, type LinkTarget } from "../spaces/links";
+import { LinkPromptModal, type LinkPrompt } from "../spaces/LinkPromptModal";
 import { RunsAsLines } from "../spaces/RunsAs";
 import { SpaceToolList } from "../spaces/ToolList";
 import { VideoPlayerModal, type PlayerVideo } from "../spaces/VideoPlayerModal";
@@ -154,6 +156,25 @@ interface Pending {
   resolve: (allowed: boolean) => void;
 }
 
+interface PendingLink extends LinkPrompt {
+  resolve: (opened: boolean) => void;
+}
+
+/**
+ * Whether the browser would open a tab from this script right now. A click in
+ * the Space's frame activates the portal too (activation reaches ancestor
+ * frames). A browser without the API is not asked: it just tries.
+ */
+function canOpenTab(): boolean {
+  const activation = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation;
+  return activation ? activation.isActive : true;
+}
+
+function openTab(url: string) {
+  // With noopener the return value is null even on success, so it says nothing.
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 function SpaceRunner({
   space,
   onConsentRequired,
@@ -173,6 +194,9 @@ function SpaceRunner({
 }) {
   const { user } = useAuth();
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   // Choices made in View tools but not applied yet. Nothing is sent until Apply.
   const [draft, setDraft] = useState<Record<string, ApprovalMode>>({});
   const [applying, setApplying] = useState(false);
@@ -225,6 +249,10 @@ function SpaceRunner({
   const emailRef = useRef(user?.email ?? "");
   emailRef.current = user?.email ?? "";
   const pendingRef = useRef<Pending | null>(null);
+  // One link prompt at a time: a newer request answers the open one { opened: false }.
+  const [linkAsk, setLinkAsk] = useState<PendingLink | null>(null);
+  const linkRef = useRef<PendingLink | null>(null);
+  const bridgeRef = useRef<SpaceBridge | null>(null);
   const callbacks = useRef({ onConsentRequired, onStopped, onDelegationOff });
   callbacks.current = { onConsentRequired, onStopped, onDelegationOff };
 
@@ -232,6 +260,9 @@ function SpaceRunner({
     const frame = frameRef.current;
     if (!frame) return;
     const name = spaceRef.current.name;
+    const trustedOrigins = () =>
+      queryClient.fetchQuery({ queryKey: ["space-embed-origins"], queryFn: fetchSpaceEmbedOrigins, staleTime: 60_000 });
+    const titleBefore = document.title;
     const bridge = createSpaceBridge({
       frame,
       getSpace: () => spaceRef.current,
@@ -243,8 +274,50 @@ function SpaceRunner({
         kvDelete: (key) => deleteSpaceKv(name, key),
       },
       me: async () => ({ email: emailRef.current }),
-      embedOrigins: () => queryClient.fetchQuery({ queryKey: ["space-embed-origins"], queryFn: fetchSpaceEmbedOrigins, staleTime: 60_000 }),
+      embedOrigins: async () => (await trustedOrigins()).origins,
       openVideo: (v) => setVideo({ ...v }),
+      // The route lives after "#" in the portal address: never sent to the
+      // server, and the same path, so the router keeps this page mounted.
+      initialRoute: () => routeFromHash(window.location.hash),
+      applyRoute: (route, mode) => {
+        const url = `${window.location.pathname}${window.location.search}${routeToHash(route)}`;
+        if (mode === "push") window.history.pushState(window.history.state, "", url);
+        else window.history.replaceState(window.history.state, "", url);
+      },
+      setTitle: (title) => {
+        const spaceTitle = spaceRef.current.title;
+        document.title = title ? `${title} \u00b7 ${spaceTitle}` : spaceTitle;
+      },
+      portalOrigin: window.location.origin,
+      linkOrigins: async () => (await trustedOrigins()).link_origins,
+      // The bridge has already checked the link: a workbench link, or an
+      // outside one on the admin's list. It opens at once.
+      openLink: (target: LinkTarget, newTab: boolean) => {
+        if (target.kind === "workbench" && !newTab) {
+          // Same tab through the router, so Back returns to this Space.
+          // Navigating unmounts the Space and closes its port, so it waits one
+          // task for the { opened: true } reply to go out first. A link to this
+          // same page changes only the hash: the Space hears about it as for Back.
+          setTimeout(() => {
+            navigateRef.current(target.path);
+            bridgeRef.current?.routeChanged(routeFromHash(window.location.hash));
+          }, 0);
+          return Promise.resolve(true);
+        }
+        const url = target.kind === "outside" ? target.url : `${window.location.origin}${target.path}`;
+        if (canOpenTab()) {
+          openTab(url);
+          return Promise.resolve(true);
+        }
+        // No recent click: the browser would block the tab, so ask for a click
+        // in the portal. One prompt at a time: a newer one answers this false.
+        return new Promise<boolean>((resolve) => {
+          linkRef.current?.resolve(false);
+          const ask: PendingLink = { url, host: new URL(url).host, resolve };
+          linkRef.current = ask;
+          setLinkAsk(ask);
+        });
+      },
       confirm: (request) =>
         new Promise<boolean>((resolve) => {
           const p = { request, resolve };
@@ -272,12 +345,44 @@ function SpaceRunner({
       onPaused: () => callbacks.current.onStopped("paused"),
       onNavigatedAway: () => callbacks.current.onStopped("navigated"),
     });
+    bridgeRef.current = bridge;
+    // Back, Forward or an edited address: hand the Space its route. The
+    // bridge drops a route the Space already has, so the Space's own push or
+    // replace (which fires neither event) and a popstate plus hashchange pair
+    // reach it at most once.
+    const onAddress = () => bridge.routeChanged(routeFromHash(window.location.hash));
+    window.addEventListener("popstate", onAddress);
+    window.addEventListener("hashchange", onAddress);
     return () => {
+      window.removeEventListener("popstate", onAddress);
+      window.removeEventListener("hashchange", onAddress);
       bridge.dispose();
+      bridgeRef.current = null;
+      document.title = titleBefore;
       pendingRef.current?.resolve(false);
       pendingRef.current = null;
+      linkRef.current?.resolve(false);
+      linkRef.current = null;
     };
   }, []);
+
+  const cancelLink = useCallback(() => {
+    const ask = linkRef.current;
+    linkRef.current = null;
+    setLinkAsk(null);
+    ask?.resolve(false);
+  }, []);
+
+  // window.open runs inside this click handler, which is what lets the browser
+  // open the tab, and noopener keeps the new page from reaching back.
+  const openLink = () => {
+    const ask = linkRef.current;
+    if (!ask) return;
+    linkRef.current = null;
+    setLinkAsk(null);
+    openTab(ask.url);
+    ask.resolve(true);
+  };
 
   const settle = useCallback((allowed: boolean) => {
     const p = pendingRef.current;
@@ -407,6 +512,12 @@ function SpaceRunner({
       />
 
       <ConfirmActionModal request={pending?.request ?? null} onAllow={() => settle(true)} onDeny={() => settle(false)} />
+
+      <LinkPromptModal
+        prompt={linkAsk}
+        onOpen={openLink}
+        onCancel={cancelLink}
+      />
 
       <Modal
         open={toolsOpen}

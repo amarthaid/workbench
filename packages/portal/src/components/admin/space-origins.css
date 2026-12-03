@@ -2,9 +2,15 @@
 .origins-stack { display: grid; gap: var(--s-16); width: 100%; min-width: 0; }
 .origins-intro { margin: 0; color: var(--text-2); font-size: 13px; max-width: 72ch; display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-8); }
 .origins-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
-.origins-entry { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4) var(--s-12); padding: var(--s-8) var(--s-12); min-height: 40px; }
+.origins-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--s-8) var(--s-16); padding: var(--s-8) var(--s-12); min-height: 40px; }
+.origins-entry-main { display: grid; gap: 2px; min-width: 0; }
+/* Narrow screens: host and its meta on top, chips and Remove below. */
+@media (max-width: 760px) {
+  .origins-entry { grid-template-columns: minmax(0, 1fr) auto; }
+  .origins-entry-main { grid-column: 1 / -1; }
+}
 .origins-entry + .origins-entry { border-top: 1px solid var(--border); }
-.origins-entry-origin { font-family: var(--font-mono, ui-monospace, monospace); font-size: 13px; overflow-wrap: anywhere; flex: 1 1 220px; min-width: 0; }
+.origins-entry-origin { font-family: var(--font-mono, ui-monospace, monospace); font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
 .origins-entry-meta { font-size: 12px; color: var(--text-3); }
 .origins-empty { margin: 0; padding: var(--s-12); border: 1px dashed var(--border-strong); border-radius: var(--radius); font-size: 13px; color: var(--text-3); }
 .origins-uses { display: flex; flex-wrap: wrap; gap: var(--s-4); }

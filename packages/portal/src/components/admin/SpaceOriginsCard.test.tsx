@@ -59,6 +59,15 @@ describe("SpaceOriginsCard list", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows Links as the fourth chip, after the others, with its helper line", () => {
+    renderCard();
+    const yt = row("https://www.youtube-nocookie.com");
+    const names = within(yt).getAllByRole("button", { name: /^(?!Remove)/ }).map((b) => b.textContent);
+    expect(names).toEqual(["Video and embeds", "Images, media, fonts", "Styles and scripts", "Links"]);
+    expect(chip(yt, "Links")).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByText("Links: sites a Space may open for viewers. A Space cannot open any other outside site.")).toBeInTheDocument();
+  });
+
   it("states what is always blocked", () => {
     renderCard([]);
     expect(screen.getByText("Always blocked")).toBeInTheDocument();
@@ -78,6 +87,18 @@ describe("SpaceOriginsCard changes", () => {
     );
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
+  });
+
+  it("turning on Links needs no confirm and keeps the use order", async () => {
+    renderCard();
+    fireEvent.click(chip(row("https://images.example.com"), "Links"));
+    await waitFor(() =>
+      expect(api.setAdminSpaceOrigins).toHaveBeenCalledWith([
+        body(LIST)[0],
+        { origin: "https://images.example.com", uses: ["embed", "media", "link"] },
+      ])
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("turning a use off needs no confirm", async () => {
@@ -197,6 +218,18 @@ describe("SpaceOriginsCard add form", () => {
     await waitFor(() =>
       expect(api.setAdminSpaceOrigins).toHaveBeenCalledWith([{ origin: "https://cdn.example.com/chart.js@4.4.1/", uses: ["embed", "code"] }])
     );
+  });
+
+  it("adds a host for Links only, with no confirm", async () => {
+    renderCard([]);
+    const group = screen.getByRole("group", { name: "Allowed for the new host" });
+    fireEvent.click(within(group).getByRole("button", { name: "Video and embeds" }));
+    fireEvent.click(within(group).getByRole("button", { name: "Links" }));
+    add("https://docs.example.com");
+    await waitFor(() =>
+      expect(api.setAdminSpaceOrigins).toHaveBeenCalledWith([{ origin: "https://docs.example.com", uses: ["link"] }])
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it.each([
