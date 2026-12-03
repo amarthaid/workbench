@@ -76,6 +76,15 @@ function corsEnabled(manifest: Manifest | null | undefined): boolean {
 
 const CORS_METHODS = "GET, HEAD, OPTIONS";
 
+// A password jot's URL answers with the unlock page or the file depending on
+// the cookie, and its content is gated: never reuse a stored copy without
+// asking, and never across cookies. Public jots keep sending no
+// Cache-Control.
+function setPasswordJotCacheHeaders(reply: FastifyReply): void {
+  reply.header("cache-control", "private, no-cache");
+  reply.header("vary", "Cookie");
+}
+
 function setJotSecurityHeaders(reply: FastifyReply, manifest?: Manifest | null): void {
   reply.header("content-security-policy", "sandbox allow-scripts allow-forms");
   reply.header("x-content-type-options", "nosniff");
@@ -175,6 +184,7 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     }
     if (!manifest.hash || !verifyPassword(pw, manifest.hash)) {
       setJotSecurityHeaders(reply);
+      setPasswordJotCacheHeaders(reply);
       return reply.code(401).type("text/html; charset=utf-8").send(unlockPage(name, true));
     }
     const token = makeToken(secret(), name, manifest.hash);
@@ -300,6 +310,7 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     if (!manifest) return reply.code(404).send("Not found");
 
     if (manifest.access === "password") {
+      setPasswordJotCacheHeaders(reply);
       const cookies = parseCookies(req.headers["cookie"]);
       const ok = verifyToken(secret(), name, manifest.hash ?? "", cookies[cookieName(name)]);
       if (!ok) {

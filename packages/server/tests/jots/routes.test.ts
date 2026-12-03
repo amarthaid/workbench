@@ -535,3 +535,34 @@ describe("jots/routes colliding archive paths", () => {
     expect(again.body).toBe("live");
   });
 });
+
+describe("jots/routes password jot caching", () => {
+  beforeEach(() => {
+    deployJot({ name: "sec", owner: "u1", access: "password", passwordHash: hashPassword("pw"), files: [{ path: "index.html", content: "secret" }, { path: "clip.mp4", content: "v" }] });
+    deployJot({ name: "pub2", owner: "u1", access: "public", files: [{ path: "index.html", content: "open" }] });
+  });
+  const cookie = () => `${cookieName("sec")}=${makeToken("test-secret-32-chars-long-xxxxxx", "sec", readManifest("sec")!.hash!)}`;
+
+  it("sends private, no-cache and Vary: Cookie on the unlock page", async () => {
+    const res = await app.inject({ method: "GET", url: "/j/sec/", headers: { accept: "text/html" } });
+    expect(res.body).toContain("Unlock");
+    expect(res.headers["cache-control"]).toBe("private, no-cache");
+    expect(String(res.headers["vary"])).toMatch(/cookie/i);
+    const bad = await app.inject({ method: "POST", url: "/j/sec/__auth", payload: "password=nope", headers: { "content-type": "application/x-www-form-urlencoded" } });
+    expect(bad.headers["cache-control"]).toBe("private, no-cache");
+  });
+
+  it("sends private, no-cache and Vary: Cookie on unlocked file responses", async () => {
+    for (const p of ["", "clip.mp4"]) {
+      const res = await app.inject({ method: "GET", url: `/j/sec/${p}`, headers: { cookie: cookie() } });
+      expect(res.statusCode, p).toBe(200);
+      expect(res.headers["cache-control"], p).toBe("private, no-cache");
+      expect(String(res.headers["vary"]), p).toMatch(/cookie/i);
+    }
+  });
+
+  it("leaves public jots without Cache-Control", async () => {
+    const res = await app.inject({ method: "GET", url: "/j/pub2/" });
+    expect(res.headers["cache-control"]).toBeUndefined();
+  });
+});
