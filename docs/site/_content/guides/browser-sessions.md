@@ -186,6 +186,7 @@ every profile look freshly used forever.
 | `BROWSER_PROFILE_REAP_INTERVAL_SECONDS` | `3600` | no | Sweep interval; also runs once at boot |
 | `BROWSER_DISK_CACHE_MB` | `32` | no | Becomes Chromium's `--disk-cache-size` |
 | `BROWSER_TAB_LIMIT` | `8` | no | Maximum tabs one user's browser session may hold at once, including the default tab |
+| `BROWSER_DISABLE_PASSKEYS` | `true` | no | Suppresses Chromium's native passkey dialog so a site's passkey prompt fails fast and falls back to password. See [Passkey prompts](#passkey-prompts) |
 | `CAPTURE_PROXY` | — | no | Upstream proxy for the capture browser, e.g. `http://host:3128` or `socks5://host:1080` |
 | `CAPTURE_PROXY_USERNAME` | — | no | Proxy username; needs `CAPTURE_PROXY` and the password too |
 | `CAPTURE_PROXY_PASSWORD` | — | no | Proxy password |
@@ -201,6 +202,22 @@ failing at boot.
 > This is a real deletion on a timer, not a cache trim. Raise it, or set it to `0` to
 > disable whole-profile deletion and keep only the cache trimming, if your users connect
 > cookie integrations infrequently.
+
+### Passkey prompts
+
+When a login page calls `navigator.credentials.get()` or `.create()` (Google, Grafana.com
+"Sign in with a passkey"), Chromium opens its own passkey dialog. That dialog is browser
+UI, not page content: the live view is a screencast of the page, so it never shows the
+dialog, and nothing on the page can close it. Measured in the headless Chromium the
+server runs, the call was still pending after 90 seconds, past its own 60-second timeout.
+
+With `BROWSER_DISABLE_PASSKEYS` on (the default), every page and frame the session
+attaches (the default tab, agent tabs, popups, and the private tabs auto-reconnect uses)
+gets `WebAuthn.enable` with the native UI off and one virtual authenticator that holds no
+credential and always fails user verification. `get()` and `create()` then fail with
+`NotAllowedError` in a few milliseconds, no credential is ever registered, and the site
+offers "Try another way" or a password. A person who only signs in with a passkey cannot
+complete that login in the capture browser either way.
 
 ### The CAPTURE_PROXY datacenter-IP trap
 

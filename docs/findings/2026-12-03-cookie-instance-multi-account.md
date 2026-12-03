@@ -164,3 +164,49 @@ Fixes:
   leading dot, path and value; an add has no row, so everything is new). A tab
   that cannot be read or is not http(s) is not checked, so the rule only adds
   refusals. The reconnect runner does not use this path.
+
+## Follow-up: passkey prompts hung the capture login
+
+A login page that calls `navigator.credentials.get()` or `.create()` (Google,
+Grafana.com "Sign in with a passkey") makes chromium open its native passkey
+dialog. It is browser UI, not page content: the live view (a CDP screencast of
+the page) never shows it and nothing can dismiss it, so the person sees a page
+that does nothing. Measured in the server's chromium (playwright
+chromium-1243, `--headless=new`) on an `http://localhost` page: `get()` and
+`create()` with `timeout: 60000` were both still pending after 90 seconds. The
+request's own timeout does not end it.
+
+Fix (`BROWSER_DISABLE_PASSKEYS`, default on): the network guard's auto-attach
+hook (`installBrowserNetGuard`, `auth/agent-net-guard.ts`) already sees every
+target before it runs, the default tab, agent tabs, popups, out-of-process
+iframes and the private reconnect tabs alike, so `auth/passkey-suppress.ts` is
+called there for every `page` and `iframe` target, before
+`Runtime.runIfWaitingForDebugger`: `WebAuthn.enable {enableUI: false}`, then
+`WebAuthn.addVirtualAuthenticator`. A failure is logged at debug and the target
+is guarded and resumed as before.
+
+The authenticator options were chosen by measurement (get and create, each with
+`userVerification` preferred, discouraged and required):
+
+| Options | `get()` | `create()` |
+|---|---|---|
+| none (native UI) | pending at 90 s | pending at 90 s |
+| `WebAuthn.enable` only, no authenticator | pending | pending |
+| ctap2 internal, `automaticPresenceSimulation: false`, `isUserVerified: false` | pending | pending |
+| same, `automaticPresenceSimulation: true`, `isUserVerified: true` | NotAllowedError (preferred); **succeeds** once a credential exists | **succeeds**: registers a credential |
+| **chosen**: ctap2 internal, resident key, UV capable, `automaticPresenceSimulation: true`, `isUserVerified: false` | NotAllowedError, 3 to 16 ms | NotAllowedError, 4 to 7 ms, all three UV modes |
+
+Without presence simulation chromium waits for a touch that never comes, which
+is the same hang. With UV passing, `create()` registers a credential the site
+would store against the account. The chosen set fails both, and
+`WebAuthn.getCredentials` on the authenticator afterwards returns none.
+`isUserConsenting: false` changed nothing here. The real-chromium e2e
+(`reconnect.chromium.test.ts`, `TEST_CHROMIUM=1`) pins it for the default,
+agent and private tabs (both calls reject in under 2 s) and the flag-off hang.
+
+Notes: `localhost`, not `127.0.0.1`, for a WebAuthn fixture (an IP address is
+not a valid RP ID). A cross-origin iframe's `get()` fails with `SecurityError`
+and its `create()` with `NotAllowedError` without any of this; the hook covers
+iframe targets anyway. A person whose only sign-in is a passkey still cannot
+log in in the capture browser; they now get the site's fallback instead of a
+frozen page.
