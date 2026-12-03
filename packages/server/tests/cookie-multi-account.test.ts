@@ -290,6 +290,47 @@ for (const backend of backends) {
       });
     });
 
+    describe("Set-Cookie and session.refresh per account", () => {
+      beforeEach(() => fresh(true));
+
+      const setCookie = (status: number, body: string, cookies: string[]) =>
+        new Response(body, { status, headers: cookies.map((c) => ["set-cookie", c] as [string, string]) });
+
+      it("a Set-Cookie from one account's host lands on that row only", async () => {
+        const { prod, uat } = await twoAccounts();
+        fetchMock.mockResolvedValue(setCookie(200, "ok", ["sid=tok-uat-2; Path=/; HttpOnly"]));
+        const ctx = await createContext(U, I, { connectionId: uat });
+        await ctx.http(`${UAT}/api/search`);
+        expect((await getCookies(U, I, { connectionId: uat }))!.cookies.map((c) => c.value)).toEqual(["tok-uat-2"]);
+        expect((await getCookies(U, I, { connectionId: prod }))!.cookies.map((c) => c.value)).toEqual(["tok-prod"]);
+      });
+
+      it("refresh runs on the account's own instance and updates that row only", async () => {
+        const { prod, uat } = await twoAccounts();
+        vi.spyOn(registry, "getIntegration").mockReturnValue({
+          name: I,
+          version: "1",
+          auth: {
+            ...auth,
+            session: {
+              ...auth.session!,
+              refresh: { method: "POST", path: "/api/user/auth-tokens/rotate", when: { status: [401], bodyIncludes: "session.token.rotate" } },
+            },
+          },
+        } as never);
+        fetchMock
+          .mockResolvedValueOnce(new Response('{"messageId":"session.token.rotate"}', { status: 401 }))
+          .mockResolvedValueOnce(setCookie(200, "{}", ["sid=tok-uat-rotated; Path=/"]))
+          .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+        const ctx = await createContext(U, I, { connectionId: uat });
+        expect((await ctx.http(`${UAT}/api/search`)).status).toBe(200);
+        expect(fetchMock.mock.calls[1][0]).toBe(`${UAT}/api/user/auth-tokens/rotate`);
+        expect(fetchMock.mock.calls[1][1].method).toBe("POST");
+        expect(new Headers(fetchMock.mock.calls[2][1].headers).get("cookie")).toBe("sid=tok-uat-rotated");
+        expect((await getCookies(U, I, { connectionId: prod }))!.cookies[0].value).toBe("tok-prod");
+      });
+    });
+
     describe("account selection", () => {
       beforeEach(() => fresh(true));
 

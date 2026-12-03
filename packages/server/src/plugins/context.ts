@@ -1,23 +1,13 @@
 import { getToken, getConnectionConfig, listAccounts, TokenData } from "../auth/tokens";
 import { isExpiring, refreshToken } from "../auth/token-refresh";
-import { getCookies, CookieData, isCookieExpired } from "../auth/cookie";
+import { getCookies, CookieData, isCookieExpired, absorbSetCookies } from "../auth/cookie";
+import { allowedUpdates, buildCookieHeader } from "../auth/set-cookie";
+import { matchesRefresh, refreshCookieSession } from "../auth/cookie-refresh";
 import { registry } from "./registry";
 import { matchesDead } from "../auth/reconnect/dead";
 import { reconnectSession } from "../auth/reconnect/runner";
 import { updateReconnectState } from "../auth/reconnect/state";
-import { resolveCookieAuth, instanceUrlFromConfig } from "../auth/cookie-instance";
-
-function buildCookieHeader(data: CookieData, targetHost: string): string {
-  const nowSec = Math.floor(Date.now() / 1000);
-  return data.cookies
-    .filter((c) => !c.expires || c.expires >= nowSec)
-    .filter((c) => {
-      const cd = c.domain.replace(/^\./, "").toLowerCase();
-      return targetHost === cd || targetHost.endsWith("." + cd);
-    })
-    .map((c) => `${c.name}=${c.value}`)
-    .join("; ");
-}
+import { resolveCookieAuth, instanceUrlFromConfig, connectionOrigin } from "../auth/cookie-instance";
 
 // A login bounce means the upstream never processed the request, so it is
 // safe to re-send, but only a body we still hold. A stream is spent.
@@ -180,12 +170,49 @@ export async function createContext(
           );
         }
 
-        const send = () => {
-          headers.set("Cookie", buildCookieHeader(cookieData!, targetHost));
-          return fetch(url, { ...init, headers, redirect: "manual" });
+        // Keep what the upstream sets, like a browser jar: only cookies for
+        // this connection's own hosts, merged into this connection's row.
+        // Best effort: a failed write never fails the call itself.
+        const absorb = async (r: Response, reqUrl: string) => {
+          const updates = allowedUpdates(r, reqUrl, allowed);
+          if (!updates.length) return;
+          try {
+            const merged = await absorbSetCookies(userId, integration, updates, sel);
+            if (merged) cookieData = merged;
+          } catch {
+            /* keep the in-memory cookies; the next call reads the row again */
+          }
         };
-        const res = await send();
+        const send = async () => {
+          headers.set("Cookie", buildCookieHeader(cookieData!, targetHost));
+          const r = await fetch(url, { ...init, headers, redirect: "manual" });
+          await absorb(r, url);
+          return r;
+        };
+        let res = await send();
         const session = cookieAuth.session;
+        // session.refresh: renew in place (e.g. a rotated session token) before
+        // treating the session as dead. Not a reconnect attempt. If it fails,
+        // or the retry still looks dead, the dead path below runs unchanged.
+        if (session?.refresh && (await matchesRefresh(res, session))) {
+          const refreshed = await refreshCookieSession({
+            userId,
+            integration,
+            sel,
+            session,
+            origin: connectionOrigin(integrationConfig.auth, parsedConfig),
+            allowed,
+          });
+          if (refreshed) {
+            const fresh = await getCookies(userId, integration, sel);
+            if (fresh) cookieData = fresh;
+            // The session is alive again; a body we cannot re-send is the only
+            // reason not to retry, and that is no reason to mark it dead.
+            if (!isReplayableBody(init?.body)) return res;
+            await res.body?.cancel().catch(() => undefined);
+            res = await send();
+          }
+        }
         if (!session || !matchesDead(res, session.dead, url)) return res;
         if (!cookieAuth.reconnect || opts?.autoReconnect === false) {
           await updateReconnectState(userId, integration, { deadAt: Date.now() }, sel);

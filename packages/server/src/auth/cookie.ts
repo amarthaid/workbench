@@ -7,6 +7,7 @@ import { upsertConnection, resolveConnectionId, deleteToken, insertAccountRow } 
 import { activeProfiles, userProfileDir } from "./profile-chromium";
 import { CDP_ORIGIN } from "./cdp-origin";
 import { getReconnectState, updateReconnectState, type StateSel } from "./reconnect/state";
+import { mergeCookies, type SetCookieUpdate } from "./set-cookie";
 
 /**
  * Which cookie connection to act on. Omitted: the one row (the default, else
@@ -218,6 +219,44 @@ export async function getCookies(userId: string, integration: string, sel?: Cook
 
   const decrypted = decrypt(row.cookies);
   return JSON.parse(decrypted) as CookieData;
+}
+
+/**
+ * Merge cookies an upstream set (Set-Cookie) into the stored cookies of one
+ * connection row, like a browser cookie jar. Re-reads the row so a concurrent
+ * writer's unrelated cookies are kept (last write wins per name+domain+path).
+ * Writes only when something changed, and only the cookies column: reconnect
+ * state and config are untouched. Returns the stored data after the merge, or
+ * null when there is no row or nothing changed.
+ */
+export async function absorbSetCookies(
+  userId: string,
+  integration: string,
+  updates: SetCookieUpdate[],
+  sel?: CookieSel
+): Promise<CookieData | null> {
+  if (!updates.length) return null;
+  const row =
+    sel?.connectionId !== undefined
+      ? await db.get<{ id: number; cookies: Buffer | null }>(
+          "SELECT id, cookies FROM connections WHERE id = ? AND user_id = ? AND integration = ?",
+          [sel.connectionId, userId, integration]
+        )
+      : await db.get<{ id: number; cookies: Buffer | null }>(
+          "SELECT id, cookies FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
+          [userId, integration]
+        );
+  if (!row?.cookies) return null;
+  const current = JSON.parse(decrypt(row.cookies)) as CookieData;
+  const { cookies, changed } = mergeCookies(current.cookies, updates);
+  if (!changed) return null;
+  const next: CookieData = { ...current, cookies };
+  await db.run("UPDATE connections SET cookies = ?, updated_at = ? WHERE id = ?", [
+    encrypt(JSON.stringify(next)),
+    Math.floor(Date.now() / 1000),
+    row.id,
+  ]);
+  return next;
 }
 
 /**
