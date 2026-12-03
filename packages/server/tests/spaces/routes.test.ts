@@ -327,16 +327,35 @@ describe("spaces/routes streaming, ranges and caching", () => {
     expect(res.headers["content-security-policy"]).toBe(EXPECTED_CSP);
   });
 
-  it("HTML stays private, no-store; other files cache for an hour", async () => {
+  it("HTML stays private, no-store; media, images, fonts and captions cache for an hour", async () => {
     const sig = mintSig("s1", "u1");
     const html = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/` });
     expect(html.headers["cache-control"]).toBe("private, no-store");
     const index = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/index.html` });
     expect(index.headers["cache-control"]).toBe("private, no-store");
-    for (const f of ["explainer.mp4", "app.js"]) {
+    for (const f of ["explainer.mp4", "voice.mp3", "logo.png", "font.woff2", "captions.vtt"]) {
+      fs.writeFileSync(path.join(tmp, "s1", f), "x");
       const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/${f}` });
       expect(res.headers["cache-control"], f).toBe("private, max-age=3600");
     }
+  });
+
+  it("code and data revalidate every time (a redeploy within one open is never stale)", async () => {
+    const sig = mintSig("s1", "u1");
+    for (const f of ["app.js", "style.css", "data.json", "app.js.map", "mod.wasm", "notes.txt", "blob.bin"]) {
+      fs.writeFileSync(path.join(tmp, "s1", f), "x");
+      const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/${f}` });
+      expect(res.headers["cache-control"], f).toBe("private, no-cache");
+      expect(res.headers["etag"], f).toBeDefined();
+    }
+    // A redeploy of app.js inside the same open (same sig) is seen at once.
+    const url = `/s/s1/app/${sig}/app.js`;
+    const etag = (await app.inject({ method: "GET", url })).headers["etag"] as string;
+    expect((await app.inject({ method: "GET", url, headers: { "if-none-match": etag } })).statusCode).toBe(304);
+    fs.writeFileSync(path.join(tmp, "s1", "app.js"), "redeployed()");
+    const after = await app.inject({ method: "GET", url, headers: { "if-none-match": etag } });
+    expect(after.statusCode).toBe(200);
+    expect(after.body).toBe("redeployed()");
   });
 
   it("never caches a file past the sig's own expiry", async () => {

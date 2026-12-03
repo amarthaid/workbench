@@ -165,10 +165,11 @@ X-Content-Type-Options: nosniff
 Cross-Origin-Resource-Policy: cross-origin
 Referrer-Policy: no-referrer
 Cache-Control: private, no-store            (HTML)
-Cache-Control: private, max-age=3600        (everything else, capped at the sig's remaining life)
+Cache-Control: private, no-cache            (scripts, styles, JSON and other code or data)
+Cache-Control: private, max-age=3600        (media, images, fonts, captions; capped at the sig's remaining life)
 ```
 
-Files are streamed from disk, never read whole into memory, with `Accept-Ranges: bytes`, a weak `ETag` and `Last-Modified`. A single `Range` is answered with 206 (and 416 when it starts past the end), `If-None-Match` and `If-Modified-Since` with 304, and `If-Range` serves the range only while the file is unchanged. HTML is never stored because it is the document the shell frames. Scripts, styles, images, media and fonts may be kept privately for an hour, or for what is left of the `sig` when that is less, so a cached copy never outlives the URL that fetched it. The portal mints a new `sig`, and so a new URL, every time the Space is opened, so a redeploy is picked up on the next open.
+Files are streamed from disk, never read whole into memory, with `Accept-Ranges: bytes`, a weak `ETag` and `Last-Modified`. A single `Range` is answered with 206 (and 416 when it starts past the end), `If-None-Match` and `If-Modified-Since` with 304, and `If-Range` serves the range only while the file is unchanged. HTML is never stored because it is the document the shell frames. Scripts, styles, JSON and every other code or data file are revalidated on each use (a cheap 304 when unchanged), because the portal keeps one `sig` URL for as long as the Space stays open and a reload inside it must not mix new HTML with old code. Media, images, fonts and caption tracks may be kept privately for an hour, or for what is left of the `sig` when that is less, so a cached copy never outlives the URL that fetched it. Each open mints a new `sig`, so the cache only helps within one open: seeking, replaying, reloading.
 
 `<origins>` is the origin of `SERVER_PUBLIC_URL` plus the origin of `PORTAL_URL` when it differs (the portal frames the page, and in dev or a split deployment the files and SDK are fetched through it). Out of the box no remote host is allowed anywhere, and `connect-src` is `'none'` always, so a Space cannot `fetch` anything: its data comes through the SDK only. An admin can open specific hosts for every Space, as described next.
 

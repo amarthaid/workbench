@@ -20,7 +20,9 @@ fine for a 20 KB script and wrong for a video, in three ways.
   and Safari is widely reported to refuse MP4 without them on macOS too. Other browsers fall back to downloading the whole file in order, which
   makes seeking poor: a jump to the end waits for everything before it.
 - **no-store on everything.** Spaces sent `Cache-Control: private, no-store` for every
-  file, so each seek or reload downloaded the video again.
+  file. The sig, and so every file URL, changes on each open, so a cache can only
+  ever help within one open; but there no-store meant a second play, a reload of the
+  frame or a revisited range fetched the video bytes from the server again.
 
 ## 2. Measured in a real browser
 
@@ -61,15 +63,21 @@ download and across 304, 416 and HEAD responses.
 - **HTML stays `private, no-store`.** It is the document the shell frames and the
   carrier of the CSP. A stored copy would outlive a redeploy or a change to the trusted
   origins list.
-- **Everything else is `private, max-age=3600`, capped at the sig's remaining life.**
-  The sig in the path is the access check and lives 12 hours (`SIG_TTL_MS`). A cached
-  copy must not outlive the URL that fetched it, so the max-age is
-  `min(3600, seconds left on the sig)`, and `no-store` once nothing is left. `private`
-  keeps it out of shared caches.
-- **Redeploys are not stuck behind the cache.** The portal mints a new sig, and so a new
-  URL, every time the Space is opened (`GET /api/spaces/:name` puts the expiry in the
-  sig). The hour only applies within one open: seeks, a reload of the frame, the same
-  image twice. The next open fetches the new files.
+- **Media, images, fonts and captions are `private, max-age=3600`, capped at the sig's
+  remaining life.** The sig in the path is the access check and lives 12 hours
+  (`SIG_TTL_MS`). A cached copy must not outlive the URL that fetched it, so the
+  max-age is `min(3600, seconds left on the sig)`, and `no-store` once nothing is left.
+  `private` keeps it out of shared caches.
+- **Scripts, styles, JSON, maps, wasm and anything else are `private, no-cache`.** The
+  portal mints a new sig, and so a new URL, every time the Space is opened, but keeps
+  that one URL for the whole open. A first version of this change cached code for an
+  hour too, and review caught that a reload inside the frame after a redeploy then got
+  the new HTML with the old `app.js`. Code now revalidates on every use; the ETag makes
+  that a 304 with no body when nothing changed. A stale video or image is at worst an
+  old picture, so those keep the hour.
+- **The cache only helps within one open.** Every open is a new URL, so nothing is
+  reused across opens: the gain is seeks, replays, frame reloads and the same image
+  twice in one session.
 - **Jots keep their behaviour.** Jots never sent `Cache-Control` (they are not
   `no-store`), so they still send none. They also get no `Last-Modified`: with no
   explicit freshness, a `Last-Modified` would let browsers, and for a password jot a
