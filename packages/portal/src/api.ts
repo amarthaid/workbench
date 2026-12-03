@@ -1146,7 +1146,7 @@ export interface AdminConfig {
   space_origins?: SpaceOrigin[];
 }
 
-export type SpaceOriginUse = "embed" | "media" | "code";
+export type SpaceOriginUse = "embed" | "media" | "code" | "link";
 
 export interface SpaceOrigin {
   origin: string;

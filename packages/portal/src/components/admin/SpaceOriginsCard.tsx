@@ -10,11 +10,12 @@ import { RowAction } from "../ui/RowActions";
 import { ConfirmDialog } from "../dialogs/ConfirmDialog";
 import "./space-origins.css";
 
-const USES: SpaceOriginUse[] = ["embed", "media", "code"];
+const USES: SpaceOriginUse[] = ["embed", "media", "code", "link"];
 const USE_LABEL: Record<SpaceOriginUse, string> = {
   embed: "Video and embeds",
   media: "Images, media, fonts",
   code: "Styles and scripts",
+  link: "Links",
 };
 
 type Entry = { origin: string; uses: SpaceOriginUse[] };
@@ -235,6 +236,7 @@ export function SpaceOriginsCard({ origins, onSaved }: { origins: SpaceOrigin[];
             <p className="origins-help">
               Video and embeds are played in the portal's own player when a Space asks for one. They never load inside the Space.
             </p>
+            <p className="origins-help">Links: sites a Space may send viewers to, after they confirm.</p>
             {picked.includes("code") && (
               <p className="origins-warn">
                 <Badge variant="orange">Higher risk</Badge> A host allowed for styles and scripts can run code inside every
