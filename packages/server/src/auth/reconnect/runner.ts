@@ -5,7 +5,7 @@ import { readSecretValue, touchUsed } from "../../vault/store";
 import { openPrivateTab, closePrivateTab, getWarmSession, captureLiveCookies, pressKey, type PageHandle } from "../browser-session";
 import { storeCookies, getCookies, hasValidCookies, isCookieExpired, type CookieData, type CookieSel } from "../cookie";
 import { getReconnectState, updateReconnectState, getConnectionConfigObject, type ReconnectState } from "./state";
-import { resolveCookieAuth, instanceUrlFromConfig } from "../cookie-instance";
+import { resolveCookieAuth, instanceUrlFromConfig, cookieOrigin, instanceRequestError } from "../cookie-instance";
 import { clickSelector, fillSelector, waitForSelector, waitForUrl, currentUrl, StepError, type ReconnectReason } from "./dom";
 import { mayOwnBrowser } from "./affinity";
 import { isConnectInProgress } from "./connect-lock";
@@ -103,7 +103,12 @@ export async function reconnectSession(userId: string, integration: string, sel?
     return { ok: false, reason: "NOT_OWNER" };
   }
   const cfg = await getConnectionConfigObject(userId, integration, sel);
-  const auth = resolveCookieAuth(manifestAuth, instanceUrlFromConfig(cfg)) as RecipeAuth;
+  const instanceUrl = instanceUrlFromConfig(cfg);
+  const auth = resolveCookieAuth(manifestAuth, instanceUrl) as RecipeAuth;
+  // The probe is a server-side request: to the instance's full origin (port
+  // kept), and only while the instance still passes the checks.
+  const origin = cookieOrigin(manifestAuth, instanceUrl);
+  const probeAllowed = async () => !(await instanceRequestError(integration, manifestAuth, instanceUrl));
   // Keyed by host, not connection id: one account per host is the model, and
   // a host survives an agent deleting and re-importing the row, so the
   // in-memory cooldown copy still holds. Without an instance the host is the
@@ -111,7 +116,7 @@ export async function reconnectSession(userId: string, integration: string, sel?
   const key = `${userId}:${integration}:${auth.targetDomain.toLowerCase()}`;
   let p = locks.get(key);
   if (!p) {
-    p = attempt(userId, integration, auth, key, sel);
+    p = attempt(userId, integration, auth, key, sel, { origin, probeAllowed });
     locks.set(key, p);
     // .finally() chains a second promise; swallow its rejection or a failed
     // run becomes an unhandled rejection.
@@ -192,9 +197,17 @@ function cookieHeaderFor(cookies: { name: string; value: string }[]): string {
   return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
 }
 
-async function probeAlive(auth: RecipeAuth, cookies: { name: string; value: string }[]): Promise<boolean> {
+interface ProbeTarget {
+  /** The connection's origin, port included (cookieOrigin). */
+  origin: string;
+  /** False when the stored instance no longer passes the instance checks. */
+  probeAllowed: () => Promise<boolean>;
+}
+
+async function probeAlive(auth: RecipeAuth, cookies: { name: string; value: string }[], target: ProbeTarget): Promise<boolean> {
   const probe = auth.session.probe!;
-  const status = await __deps.probe(`https://${auth.targetDomain}${probe.path}`, cookieHeaderFor(cookies));
+  if (!(await target.probeAllowed())) return false;
+  const status = await __deps.probe(`${target.origin}${probe.path}`, cookieHeaderFor(cookies));
   return probe.alive.includes(status);
 }
 
@@ -209,7 +222,8 @@ async function attempt(
   integration: string,
   auth: RecipeAuth,
   key: string,
-  sel?: CookieSel
+  sel: CookieSel | undefined,
+  target: ProbeTarget
 ): Promise<ReconnectOutcome> {
   const state = await getReconnectState(userId, integration, sel);
   // A human mid-connect owns the browser. `activeProfiles` is not this signal:
@@ -239,7 +253,7 @@ async function attempt(
       let live: CookieData | null = null;
       try {
         const data = await withDeadline(capture(), deadline, run);
-        if (data.cookies.length && (await withDeadline(probeAlive(auth, data.cookies), deadline, run))) live = data;
+        if (data.cookies.length && (await withDeadline(probeAlive(auth, data.cookies, target), deadline, run))) live = data;
       } catch { /* fall through to the recipe */ }
       if (live) return await commit(userId, integration, live, started, undefined, sel);
     }
@@ -250,6 +264,13 @@ async function attempt(
       // Only ever asked on a dead or expired session: keep it marked dead.
       await updateReconnectState(userId, integration, { deadAt: Date.now() }, sel);
       return { ok: false, reason: "COOLDOWN" };
+    }
+
+    // An instance the allowlist or blocklist no longer accepts gets no
+    // credential typed into it. Nothing ran: no recipe run is recorded.
+    if (!(await target.probeAllowed())) {
+      await updateReconnectState(userId, integration, { deadAt: Date.now() }, sel);
+      return { ok: false, reason: "HOST_NOT_ALLOWED" };
     }
 
     phase = "open";
@@ -303,7 +324,7 @@ async function attempt(
     const data = await withDeadline(capture(), deadline, run);
     if (!data.cookies.length) throw new StepError("NO_COOKIES");
     if (auth.session.probe) {
-      if (!(await withDeadline(probeAlive(auth, data.cookies), deadline, run))) throw new StepError("PROBE_FAILED");
+      if (!(await withDeadline(probeAlive(auth, data.cookies, target), deadline, run))) throw new StepError("PROBE_FAILED");
     } else {
       const href = await withDeadline(currentUrl(page), deadline, run);
       if (!href || href.startsWith(auth.loginUrl)) throw new StepError("PROBE_FAILED");
