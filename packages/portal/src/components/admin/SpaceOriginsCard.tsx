@@ -189,17 +189,19 @@ export function SpaceOriginsCard({ origins, onSaved }: { origins: SpaceOrigin[];
             <ul className="origins-list">
               {shown.map((h) => (
                 <li key={h.origin} className="origins-entry">
-                  <span className="origins-entry-origin">{h.origin}</span>
+                  <span className="origins-entry-main">
+                    <span className="origins-entry-origin">{h.origin}</span>
+                    <span className="origins-entry-meta">
+                      {h.added_by ? `Added by ${h.added_by}` : "Added by unknown"}
+                      {h.added_at ? `, ${relativeTime(h.added_at)}` : ""}
+                    </span>
+                  </span>
                   <UseChips
                     label={`Allowed for ${h.origin}`}
                     uses={h.uses}
                     disabled={busy}
                     onToggle={(u) => toggleUse(h.origin, u)}
                   />
-                  <span className="origins-entry-meta">
-                    {h.added_by ? `Added by ${h.added_by}` : "Added by unknown"}
-                    {h.added_at ? `, ${relativeTime(h.added_at)}` : ""}
-                  </span>
                   <RowAction danger aria-label={`Remove ${h.origin}`} disabled={busy} onClick={() => remove(h.origin)}>
                     Remove
                   </RowAction>
