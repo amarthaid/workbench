@@ -12,7 +12,7 @@ import {
   DNS_ALLOWED_TTL_MS,
   DNS_REFUSED_TTL_MS,
 } from "../src/auth/cookie-instance";
-import { isPrivateAddress, isPrivateHost } from "../src/auth/instance-url";
+import { isPrivateAddress, isPrivateHost, normalizeInstanceUrl } from "../src/auth/instance-url";
 import { resetSettingsForTest, setSettingsForTest } from "../src/settings/instance-settings";
 
 const base: CookieConfig = {
@@ -103,6 +103,16 @@ describe("instanceUrlFromConfig / connectionOrigin", () => {
     expect(cookieOrigin({ ...base, loginUrl: "https://grafana.example.com:9443/login" })).toBe("https://grafana.example.com:9443");
     // A loginUrl on another host (an IdP) says nothing about the app's port.
     expect(cookieOrigin({ ...base, loginUrl: "https://accounts.idp.example/login" })).toBe("https://grafana.example.com");
+  });
+});
+
+describe("normalizeInstanceUrl trailing dot", () => {
+  it("drops one trailing dot of the host, so both spellings are one origin", () => {
+    expect(normalizeInstanceUrl("https://h.example.com.")).toBe("https://h.example.com");
+    expect(normalizeInstanceUrl("https://H.Example.com.:8443/x")).toBe("https://h.example.com:8443");
+    expect(normalizeInstanceUrl("https://h.example.com.")).toBe(normalizeInstanceUrl("https://h.example.com"));
+    expect(normalizeInstanceUrl("https://./")).toBeNull();
+    expect(normalizeInstanceUrl("https://localhost./")).toBeNull();
   });
 });
 

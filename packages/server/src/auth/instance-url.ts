@@ -116,7 +116,8 @@ export function isPrivateHost(host: string): boolean {
 
 /**
  * Normalize a user-supplied instance URL to a bare origin (scheme + host[:port]),
- * dropping any path/query/fragment. Returns null if invalid or unsafe.
+ * dropping any path/query/fragment and one trailing dot of the host. Returns
+ * null if invalid or unsafe.
  *
  * The OAuth token-exchange POST sends the (shared) client secret to this origin,
  * so we are strict: https only — no plaintext secret on the wire; no userinfo —
@@ -133,6 +134,12 @@ export function normalizeInstanceUrl(raw: string): string | null {
   }
   if (u.protocol !== "https:") return null;
   if (u.username || u.password) return null;
+  // `host.example.com.` (fully qualified) is the same host: one trailing dot
+  // is dropped so both spellings give one origin (one account per host, the
+  // ctx.http origin check, the allowlist).
+  const host = u.hostname.replace(/\.$/, "");
+  if (!host) return null;
+  if (host !== u.hostname) u.hostname = host;
   if (isPrivateHost(u.hostname)) return null;
   return u.origin;
 }

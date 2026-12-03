@@ -610,6 +610,27 @@ for (const backend of backends) {
       });
     });
 
+    describe("a trailing dot is the same host", () => {
+      beforeEach(() => fresh(true));
+
+      it("an add for host. is refused when host already has an account", async () => {
+        await twoAccounts();
+        const err = await planCookieConnect(U, I, auth, { instanceUrl: `${UAT}.`, intent: "add" }).catch((e) => e);
+        expect(err).toMatchObject({ status: 409, code: "INSTANCE_ALREADY_CONNECTED" });
+      });
+
+      it("a row stored as host. is normalized: ctx.http to host is allowed", async () => {
+        const row = await addCookieAccount(U, I, jar("tok-dot", "uat-grafana.example.org"), {
+          instanceUrl: `${UAT}.`,
+          label: "uat-grafana.example.org",
+        });
+        fetchMock.mockResolvedValue(new Response("ok", { status: 200 }));
+        const ctx = await createContext(U, I, { connectionId: row.id });
+        expect((await ctx.http(`${UAT}/api/search`)).status).toBe(200);
+        expect(new Headers(fetchMock.mock.calls[0][1].headers).get("cookie")).toBe("sid=tok-dot");
+      });
+    });
+
     describe("one row when no selection is passed", () => {
       beforeEach(() => fresh(true));
 
