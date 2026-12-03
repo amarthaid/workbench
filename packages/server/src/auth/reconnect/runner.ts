@@ -340,7 +340,7 @@ async function attempt(
       if (!hostOk(href, allowed, navigated)) throw new StepError("HOST_NOT_ALLOWED");
       const timeoutMs = Math.min(stepTimeout(step), deadline - Date.now());
       if (timeoutMs <= 0) throw new StepError("TIMEOUT");
-      await withDeadline(runStep(page, step, auth, timeoutMs, credHosts, resolveValue, run), deadline, run);
+      await withDeadline(runStep(page, step, auth, target.origin, timeoutMs, credHosts, resolveValue, run), deadline, run);
       if ("goto" in step) navigated = true;
     }
 
@@ -417,6 +417,7 @@ async function runStep(
   page: PageHandle,
   step: ReconnectStep,
   auth: RecipeAuth,
+  origin: string,
   timeoutMs: number,
   credHosts: string[],
   resolveValue: (v: string) => Promise<string>,
@@ -425,7 +426,7 @@ async function runStep(
   if ("goto" in step) {
     const url = step.goto === "loginUrl" ? auth.loginUrl
       : /^https?:\/\//i.test(step.goto) ? step.goto
-      : `https://${auth.targetDomain}${step.goto}`;
+      : `${origin}${step.goto}`; // the connection's origin, port kept (cookieOrigin)
     await page.cdp.send("Page.navigate", { url });
     if (__deps.GOTO_SETTLE_MS > 0) await new Promise((r) => setTimeout(r, __deps.GOTO_SETTLE_MS));
     return;

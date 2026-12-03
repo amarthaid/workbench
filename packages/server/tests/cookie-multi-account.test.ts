@@ -468,6 +468,26 @@ for (const backend of backends) {
     describe("non-default port", () => {
       beforeEach(() => fresh(true));
 
+      it("a relative goto on a row without an instance keeps the default's port", async () => {
+        await fresh(false);
+        const DEF = "https://grafana.example.com:8443";
+        const portAuth: CookieConfig = {
+          ...auth,
+          loginUrl: `${DEF}/login`,
+          instance: { label: "Grafana URL", default: DEF },
+          reconnect: { steps: [{ goto: "/login/sso" }], timeoutMs: 5000 },
+        };
+        vi.spyOn(registry, "getIntegration").mockReturnValue({ name: I, version: "1", auth: portAuth } as never);
+        await storeCookies(U, I, jar("tok-old", "grafana.example.com"));
+        const probed: string[] = [];
+        runnerDeps.probe = async (url: string) => {
+          probed.push(url);
+          return 200;
+        };
+        expect(await reconnectSession(U, I)).toEqual({ ok: true });
+        expect(h.navigated).toEqual([`${DEF}/login/sso`]);
+        expect(probed).toEqual([`${DEF}/api/user`]);
+      });
       const OPS = "https://ops-grafana.example.org:8443";
       const withRefresh = {
         ...auth,
