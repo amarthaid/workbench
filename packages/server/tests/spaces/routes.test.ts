@@ -465,7 +465,7 @@ describe("spaces/routes streaming, ranges and caching", () => {
 });
 
 describe("spaces/routes SDK and route ownership", () => {
-  it("serves the SDK with the strict headers and a long cache", async () => {
+  it("serves the SDK with the strict headers, revalidated on every load", async () => {
     const res = await app.inject({ method: "GET", url: "/s/_sdk/workbench.js" });
     expect(res.statusCode).toBe(200);
     expect(res.body).toBe(SDK_SOURCE);
@@ -473,7 +473,21 @@ describe("spaces/routes SDK and route ownership", () => {
     expect(res.headers["content-security-policy"]).toBe(EXPECTED_CSP);
     expect(res.headers["cross-origin-resource-policy"]).toBe("cross-origin");
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
-    expect(res.headers["cache-control"]).toMatch(/max-age=\d{4,}/);
+    // A CDN or browser must not keep an old SDK after a deploy: always ask, a matching ETag answers 304.
+    expect(res.headers["cache-control"]).toBe("public, no-cache");
+    expect(res.headers["etag"]).toMatch(/^"[0-9a-f]{16,}"$/);
+  });
+
+  it("answers 304 for the SDK when the ETag still matches, and the full SDK when it does not", async () => {
+    const first = await app.inject({ method: "GET", url: "/s/_sdk/workbench.js" });
+    const etag = String(first.headers["etag"]);
+    const same = await app.inject({ method: "GET", url: "/s/_sdk/workbench.js", headers: { "if-none-match": etag } });
+    expect(same.statusCode).toBe(304);
+    expect(same.body).toBe("");
+    expect(same.headers["cache-control"]).toBe("public, no-cache");
+    const other = await app.inject({ method: "GET", url: "/s/_sdk/workbench.js", headers: { "if-none-match": '"stale"' } });
+    expect(other.statusCode).toBe(200);
+    expect(other.body).toBe(SDK_SOURCE);
   });
 
   it("registers nothing for /s/:name or /s/:name/ (the SPA owns them)", async () => {

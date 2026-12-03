@@ -73,6 +73,27 @@ describe("spaces plugin", () => {
     expect(d).toContain("--data-binary @- -H 'Content-Type: application/gzip'");
   });
 
+  it("deploy_space description covers the whole SDK: routes, links and video", () => {
+    const d = spacesPlugin.tools.find((t) => t.name === "deploy_space")!.description;
+    expect(d).toContain("workbench.route.syncHash()");
+    expect(d).toContain("workbench.route.push(route)");
+    expect(d).toContain("workbench.route.onChange(cb)");
+    expect(d).toContain("/s/<name>#/route");
+    expect(d).toContain("workbench.openLink(url");
+    expect(d).toContain("workbench.video.open(url)");
+    expect(d).toContain('<video src=\"./explainer.mp4\" controls>'.replace(/\\"/g, '"'));
+    expect(d).toContain("LINK_NOT_ALLOWED");
+    expect(d).toContain("EMBED_NOT_ALLOWED");
+    expect(d).toMatch(/never several HTML files/);
+  });
+
+  it("update_space description points at the full SDK in deploy_space", () => {
+    const d = spacesPlugin.tools.find((t) => t.name === "update_space")!.description;
+    expect(d).toMatch(/route and syncHash/);
+    expect(d).toMatch(/openLink/);
+    expect(d).toMatch(/video\.open/);
+  });
+
   it("deploy_space saves metadata, shares, and mints a replace token", async () => {
     const r = await deploy("u1", { ...ok, tools: ["acme_list_items", "acmeo_list_things", "acme_list_items"], visibility: "users", users: ["QA@example.com"] });
     expect(r.uploadUrl).toBe(`${config.SERVER_PUBLIC_URL}/s/upload/${r.token}`);
