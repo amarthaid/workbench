@@ -60,7 +60,9 @@ import { applySchema, createDb } from "../src/db";
 import { config } from "../src/config";
 import { registry } from "../src/plugins/registry";
 import { listAccounts } from "../src/auth/tokens";
-import { storeCookies, getCookies, deleteCookies, addCookieAccount, hasValidCookies } from "../src/auth/cookie";
+import { storeCookies, getCookies, deleteCookies, addCookieAccount, hasValidCookies, absorbSetCookies, setConnectionInstanceUrl } from "../src/auth/cookie";
+import { getConnectionConfig } from "../src/auth/tokens";
+import { __resetRefreshState } from "../src/auth/cookie-refresh";
 import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/state";
 import { planCookieConnect, commitCookieConnect, CookieConnectError } from "../src/auth/cookie-connect";
 import { __deps as instanceDeps } from "../src/auth/cookie-instance";
@@ -90,6 +92,8 @@ const jar = (v: string, domain: string) => ({
   capturedAt: 1,
 });
 
+const instanceUrlOf = (cfg: string | null) => (cfg ? (JSON.parse(cfg) as { instanceUrl?: string }).instanceUrl : undefined);
+
 const backends = [
   { name: "sqlite", enabled: true },
   { name: "postgres", enabled: !!PG_URL },
@@ -103,6 +107,7 @@ for (const backend of backends) {
     const realProbe = runnerDeps.probe;
     const realSettle = runnerDeps.GOTO_SETTLE_MS;
     const realBlocked = instanceDeps.isBlockedRequest;
+    const realLookup = instanceDeps.lookupAll;
 
     async function fresh(multi: boolean) {
       if (adapter) await adapter.exec("DROP TABLE IF EXISTS connections");
@@ -126,8 +131,10 @@ for (const backend of backends) {
       h.captured.length = 0;
       h.tabUrl = null;
       instanceDeps.isBlockedRequest = async () => false;
+      instanceDeps.lookupAll = async () => ["93.184.215.14"];
       runnerDeps.GOTO_SETTLE_MS = 0;
       __resetRunMemory();
+      __resetRefreshState();
       vi.spyOn(registry, "getIntegration").mockReturnValue({ name: I, version: "1", auth } as never);
       fetchMock = vi.fn();
       vi.stubGlobal("fetch", fetchMock);
@@ -135,6 +142,7 @@ for (const backend of backends) {
     afterEach(() => {
       flag.MULTI_ACCOUNT_ENABLED = false;
       instanceDeps.isBlockedRequest = realBlocked;
+      instanceDeps.lookupAll = realLookup;
       runnerDeps.probe = realProbe;
       runnerDeps.GOTO_SETTLE_MS = realSettle;
       vi.unstubAllGlobals();
@@ -452,6 +460,182 @@ for (const backend of backends) {
         expect(await reconnectSession(U, I)).toEqual({ ok: true });
         expect(h.navigated).toEqual([`${PROD}/login`]);
         expect(h.captured).toEqual(["grafana.example.com"]);
+      });
+    });
+
+    describe("non-default port", () => {
+      beforeEach(() => fresh(true));
+      const OPS = "https://ops-grafana.example.org:8443";
+      const withRefresh = {
+        ...auth,
+        session: {
+          ...auth.session!,
+          refresh: { method: "POST" as const, path: "/api/user/auth-tokens/rotate", when: { status: [401], bodyIncludes: "session.token.rotate" } },
+        },
+      };
+
+      it("ctx.http sends to host:port, and session.refresh goes to the same port", async () => {
+        const ops = await addCookieAccount(U, I, jar("tok-ops", "ops-grafana.example.org"), { instanceUrl: OPS, label: "ops-grafana.example.org" });
+        vi.spyOn(registry, "getIntegration").mockReturnValue({ name: I, version: "1", auth: withRefresh } as never);
+        fetchMock
+          .mockResolvedValueOnce(new Response('{"messageId":"session.token.rotate"}', { status: 401 }))
+          .mockResolvedValueOnce(new Response("{}", { status: 200, headers: [["set-cookie", "sid=tok-ops-2; Path=/"]] }))
+          .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+        const ctx = await createContext(U, I, { connectionId: ops.id });
+        expect((await ctx.http(`${OPS}/api/search`)).status).toBe(200);
+        expect(fetchMock.mock.calls[0][0]).toBe(`${OPS}/api/search`);
+        expect(fetchMock.mock.calls[1][0]).toBe(`${OPS}/api/user/auth-tokens/rotate`);
+        expect(new Headers(fetchMock.mock.calls[2][1].headers).get("cookie")).toBe("sid=tok-ops-2");
+      });
+
+      it("the reconnect probe goes to host:port", async () => {
+        const ops = await addCookieAccount(U, I, jar("tok-ops", "ops-grafana.example.org"), { instanceUrl: OPS, label: "ops-grafana.example.org" });
+        const probed: string[] = [];
+        runnerDeps.probe = async (url: string) => {
+          probed.push(url);
+          return 200;
+        };
+        expect(await reconnectSession(U, I, { connectionId: ops.id })).toEqual({ ok: true });
+        expect(h.navigated).toEqual([`${OPS}/login`]);
+        expect(probed).toEqual([`${OPS}/api/user`]);
+      });
+    });
+
+    describe("a stored instance is checked again before each request", () => {
+      beforeEach(() => fresh(true));
+      afterEach(() => {
+        delete process.env.GRAFANA_ALLOWED_INSTANCES;
+      });
+
+      it("an allowlist set later, or a name now resolving privately, stops ctx.http and the recipe", async () => {
+        const { uat } = await twoAccounts();
+        fetchMock.mockResolvedValue(new Response("ok", { status: 200 }));
+        process.env.GRAFANA_ALLOWED_INSTANCES = "https://payments.example.org";
+        const ctx = await createContext(U, I, { connectionId: uat });
+        await expect(ctx.http(`${UAT}/api/search`)).rejects.toThrow(/INSTANCE_NOT_ALLOWED/);
+        expect(await reconnectSession(U, I, { connectionId: uat })).toEqual({ ok: false, reason: "HOST_NOT_ALLOWED" });
+        expect(h.navigated).toEqual([]);
+        delete process.env.GRAFANA_ALLOWED_INSTANCES;
+        instanceDeps.lookupAll = async () => ["100.64.0.10"];
+        await expect(ctx.http(`${UAT}/api/search`)).rejects.toThrow(/private/);
+        // Listing it is how an internal instance is used.
+        process.env.GRAFANA_ALLOWED_INSTANCES = UAT;
+        expect((await ctx.http(`${UAT}/api/search`)).status).toBe(200);
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe("one row when no selection is passed", () => {
+      beforeEach(() => fresh(true));
+
+      it("several accounts and no default: cookies, config, absorb and reconnect state all resolve to none", async () => {
+        await twoAccounts();
+        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = ?", [backend.name === "postgres" ? false : 0, U]);
+        expect(await getCookies(U, I)).toBeNull();
+        expect(await getConnectionConfig(U, I)).toBeNull();
+        expect(await getReconnectState(U, I)).toEqual({});
+        await updateReconnectState(U, I, { deadAt: 1 });
+        const upd = { cookie: { name: "sid", value: "x", domain: "grafana.example.com", path: "/" }, remove: false };
+        expect(await absorbSetCookies(U, I, [upd])).toBeNull();
+        const rows = await adapter.all<{ config: string | null; cookies: Buffer }>("SELECT config, cookies FROM connections WHERE user_id = ?", [U]);
+        expect(rows.every((r) => !String(r.config ?? "").includes("deadAt"))).toBe(true);
+      });
+
+      it("with a default: every reader takes that same row", async () => {
+        const { uat } = await twoAccounts();
+        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = ?", [backend.name === "postgres" ? false : 0, U]);
+        await adapter.run("UPDATE connections SET is_default = ? WHERE id = ?", [backend.name === "postgres" ? true : 1, uat]);
+        expect((await getCookies(U, I))!.cookies[0].value).toBe("tok-uat");
+        expect(await getConnectionConfig(U, I)).toContain(UAT);
+        await updateReconnectState(U, I, { deadAt: 7 });
+        expect((await getReconnectState(U, I, { connectionId: uat })).deadAt).toBe(7);
+      });
+    });
+
+    describe("cookie writes do not lose a fresh jar", () => {
+      beforeEach(() => fresh(false));
+      const upd = (name: string, value: string, remove = false) => ({
+        cookie: { name, value, domain: "grafana.example.com", path: "/" },
+        remove,
+      });
+
+      it("absorb and store started together: the stored jar survives", async () => {
+        await storeCookies(U, I, jar("tok-old", "grafana.example.com"));
+        const fresh2 = { ...jar("tok-fresh", "grafana.example.com") };
+        await Promise.all([absorbSetCookies(U, I, [upd("pref", "dark")]), storeCookies(U, I, fresh2)]);
+        expect((await getCookies(U, I))!.cookies.find((c) => c.name === "sid")!.value).toBe("tok-fresh");
+      });
+
+      it("another process writing between the read and the write: the merge is redone on its jar", async () => {
+        await storeCookies(U, I, jar("tok-old", "grafana.example.com"));
+        const stale = await adapter.get<{ cookies: Buffer }>("SELECT cookies FROM connections WHERE user_id = ?", [U]);
+        await storeCookies(U, I, jar("tok-fresh", "grafana.example.com"));
+        // The first read of the row answers with what it held before the other write.
+        const realGet = adapter.get.bind(adapter);
+        let served = false;
+        vi.spyOn(adapter, "get").mockImplementation((async (sql: string, params?: unknown[]) => {
+          if (!served && /SELECT cookies FROM connections WHERE id/.test(sql)) {
+            served = true;
+            return stale;
+          }
+          return realGet(sql, params as never);
+        }) as never);
+        const merged = await absorbSetCookies(U, I, [upd("pref", "dark")]);
+        expect(served).toBe(true);
+        expect(merged!.cookies.map((c) => `${c.name}=${c.value}`).sort()).toEqual(["pref=dark", "sid=tok-fresh"]);
+        expect((await getCookies(U, I))!.cookies.map((c) => `${c.name}=${c.value}`).sort()).toEqual(["pref=dark", "sid=tok-fresh"]);
+      });
+
+      it("a delete from a response to an older jar is ignored; to the current jar it applies", async () => {
+        await storeCookies(U, I, jar("tok-old", "grafana.example.com"));
+        const sentWith = (await getCookies(U, I))!.storedAt!;
+        await new Promise((r) => setTimeout(r, 5));
+        await storeCookies(U, I, jar("tok-fresh", "grafana.example.com"));
+        expect(await absorbSetCookies(U, I, [upd("sid", "", true)], undefined, { sentJarAt: sentWith })).toBeNull();
+        expect((await getCookies(U, I))!.cookies[0].value).toBe("tok-fresh");
+        // A new value from the old jar's response still lands (only deletions are skipped).
+        await absorbSetCookies(U, I, [upd("pref", "dark")], undefined, { sentJarAt: sentWith });
+        expect((await getCookies(U, I))!.cookies.map((c) => c.name).sort()).toEqual(["pref", "sid"]);
+        const current = (await getCookies(U, I))!.storedAt!;
+        await absorbSetCookies(U, I, [upd("sid", "", true)], undefined, { sentJarAt: current });
+        expect((await getCookies(U, I))!.cookies.map((c) => c.name)).toEqual(["pref"]);
+      });
+
+      it("through ctx.http: a logout Set-Cookie answered to the old jar does not wipe a capture that landed meanwhile", async () => {
+        await storeCookies(U, I, jar("tok-old", "grafana.example.com"));
+        const ctx = await createContext(U, I);
+        fetchMock.mockImplementationOnce(async () => {
+          // The capture lands while the request is in flight.
+          await new Promise((r) => setTimeout(r, 5));
+          await storeCookies(U, I, jar("tok-fresh", "grafana.example.com"));
+          return new Response("ok", { status: 200, headers: [["set-cookie", "sid=; Path=/; Max-Age=0"]] });
+        });
+        await ctx.http(`${PROD}/api/search`);
+        expect((await getCookies(U, I))!.cookies[0].value).toBe("tok-fresh");
+      });
+    });
+
+    describe("an instance change drops the old host's reconnect state", () => {
+      beforeEach(() => fresh(false));
+
+      it("bindings, last run, cooldown and dead mark go; the same origin keeps them", async () => {
+        const id = await storeCookies(U, I, jar("tok", "grafana.example.com"));
+        await updateReconnectState(U, I, { bindings: { password: "vault-entry" }, last: { at: 1, ok: false }, recipeAt: 2, deadAt: 3, clearedAt: 4 });
+        // The manifest default spelled out: the origin does not change.
+        await setConnectionInstanceUrl(id, PROD, auth);
+        expect((await getReconnectState(U, I)).bindings).toEqual({ password: "vault-entry" });
+        await setConnectionInstanceUrl(id, UAT, auth);
+        expect(await getReconnectState(U, I)).toEqual({ clearedAt: 4 });
+        expect(instanceUrlOf(await getConnectionConfig(U, I))).toBe(UAT);
+      });
+
+      it("a flag-off capture moving the row to another host clears its bindings", async () => {
+        await storeCookies(U, I, jar("tok", "grafana.example.com"));
+        await updateReconnectState(U, I, { bindings: { password: "vault-entry" } });
+        h.tabUrl = `${UAT}/`;
+        const plan = await planCookieConnect(U, I, auth, { instanceUrl: UAT });
+        await commitCookieConnect(U, I, auth, plan);
+        expect((await getReconnectState(U, I)).bindings).toBeUndefined();
       });
     });
   });

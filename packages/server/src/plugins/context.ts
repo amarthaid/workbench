@@ -2,12 +2,12 @@ import { getToken, getConnectionConfig, listAccounts, TokenData } from "../auth/
 import { isExpiring, refreshToken } from "../auth/token-refresh";
 import { getCookies, CookieData, isCookieExpired, absorbSetCookies } from "../auth/cookie";
 import { allowedUpdates, buildCookieHeader } from "../auth/set-cookie";
-import { matchesRefresh, refreshCookieSession } from "../auth/cookie-refresh";
+import { matchesRefresh, refreshCookieSession, refreshNotCured } from "../auth/cookie-refresh";
 import { registry } from "./registry";
 import { matchesDead } from "../auth/reconnect/dead";
 import { reconnectSession } from "../auth/reconnect/runner";
 import { updateReconnectState } from "../auth/reconnect/state";
-import { resolveCookieAuth, instanceUrlFromConfig, connectionOrigin } from "../auth/cookie-instance";
+import { resolveCookieAuth, instanceUrlFromConfig, cookieOrigin, instanceRequestError } from "../auth/cookie-instance";
 
 // A login bounce means the upstream never processed the request, so it is
 // safe to re-send, but only a body we still hold. A stream is spent.
@@ -157,8 +157,10 @@ export async function createContext(
 
         // The connection's own host: with an instance, only that account's
         // host is allowed, never another account's or the manifest default's.
-        const cookieAuth = resolveCookieAuth(integrationConfig.auth, instanceUrlFromConfig(parsedConfig));
-        const targetHost = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
+        const instanceUrl = instanceUrlFromConfig(parsedConfig);
+        const cookieAuth = resolveCookieAuth(integrationConfig.auth, instanceUrl);
+        const reqUrl = new URL(url);
+        const targetHost = reqUrl.hostname.toLowerCase().replace(/\.$/, "");
         const allowed = [
           cookieAuth.targetDomain,
           ...(cookieAuth.cookieDomains ?? []),
@@ -169,24 +171,32 @@ export async function createContext(
             `Cookie auth: URL host ${targetHost} not in declared cookieDomains`
           );
         }
+        // A stored instance is checked again before any request leaves: an
+        // allowlist or blocklist change applies to rows stored before it, and a
+        // name no admin vouched for must still resolve to public addresses only.
+        const instanceErr = await instanceRequestError(integration, integrationConfig.auth, instanceUrl);
+        if (instanceErr) throw new Error(`INSTANCE_NOT_ALLOWED: ${instanceErr}`);
 
         // Keep what the upstream sets, like a browser jar: only cookies for
         // this connection's own hosts, merged into this connection's row.
-        // Best effort: a failed write never fails the call itself.
-        const absorb = async (r: Response, reqUrl: string) => {
-          const updates = allowedUpdates(r, reqUrl, allowed);
+        // Best effort: a failed write never fails the call itself. `jarAt` is
+        // the jar the request carried: a response to an older jar than the
+        // stored one deletes nothing (absorbSetCookies).
+        const absorb = async (r: Response, reqUrlText: string, jarAt: number | undefined) => {
+          const updates = allowedUpdates(r, reqUrlText, allowed);
           if (!updates.length) return;
           try {
-            const merged = await absorbSetCookies(userId, integration, updates, sel);
+            const merged = await absorbSetCookies(userId, integration, updates, sel, { sentJarAt: jarAt });
             if (merged) cookieData = merged;
           } catch {
             /* keep the in-memory cookies; the next call reads the row again */
           }
         };
         const send = async () => {
-          headers.set("Cookie", buildCookieHeader(cookieData!, targetHost));
+          const jar = cookieData!;
+          headers.set("Cookie", buildCookieHeader(jar, targetHost, reqUrl.pathname));
           const r = await fetch(url, { ...init, headers, redirect: "manual" });
-          await absorb(r, url);
+          await absorb(r, url, jar.storedAt);
           return r;
         };
         let res = await send();
@@ -194,15 +204,16 @@ export async function createContext(
         // session.refresh: renew in place (e.g. a rotated session token) before
         // treating the session as dead. Not a reconnect attempt. If it fails,
         // or the retry still looks dead, the dead path below runs unchanged.
-        if (session?.refresh && (await matchesRefresh(res, session))) {
-          const refreshed = await refreshCookieSession({
+        if (session?.refresh && (await matchesRefresh(res, session, url))) {
+          const target = {
             userId,
             integration,
             sel,
             session,
-            origin: connectionOrigin(integrationConfig.auth, parsedConfig),
+            origin: cookieOrigin(integrationConfig.auth, instanceUrl),
             allowed,
-          });
+          };
+          const refreshed = await refreshCookieSession(target);
           if (refreshed) {
             const fresh = await getCookies(userId, integration, sel);
             if (fresh) cookieData = fresh;
@@ -211,6 +222,9 @@ export async function createContext(
             if (!isReplayableBody(init?.body)) return res;
             await res.body?.cancel().catch(() => undefined);
             res = await send();
+            // A refresh that worked but did not cure this response: hold
+            // further refreshes for a while instead of one per call.
+            if (await matchesRefresh(res, session, url)) await refreshNotCured(target);
           }
         }
         if (!session || !matchesDead(res, session.dead, url)) return res;

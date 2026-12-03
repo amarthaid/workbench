@@ -12,7 +12,8 @@ import { registry } from "../src/plugins/registry";
 import { storeCookies, getCookies } from "../src/auth/cookie";
 import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/state";
 import { createContext } from "../src/plugins/context";
-import { parseSetCookie, mergeCookies } from "../src/auth/set-cookie";
+import { parseSetCookie, mergeCookies, buildCookieHeader, pathMatch } from "../src/auth/set-cookie";
+import { matchesRefresh, refreshCookieSession, REFRESH_HOLD_MS, __resetRefreshState } from "../src/auth/cookie-refresh";
 import { stripInvalidRecipe } from "../src/plugins/loader";
 
 const U = "user-ctx-refresh";
@@ -42,6 +43,7 @@ const withAuth = (auth: object) => vi.spyOn(registry, "getIntegration").mockRetu
 
 beforeEach(async () => {
   reconnect.mockReset();
+  __resetRefreshState();
   await db.run("DELETE FROM connections WHERE user_id = ?", [U]);
   await storeCookies(U, I, jar([{ name: "grafana_session", value: "old" }, { name: "pref", value: "dark" }]));
   fetchMock = vi.fn();
@@ -94,6 +96,41 @@ describe("mergeCookies", () => {
     expect(r.cookies.map((k) => `${k.name}=${k.value}@${k.path}`)).toEqual(["s=2@/", "p=x@/", "s=other-path@/api"]);
     expect(mergeCookies(r.cookies, [{ cookie: c("p", "x"), remove: false }]).changed).toBe(false);
     expect(mergeCookies(r.cookies, [{ cookie: c("gone", ""), remove: true }]).changed).toBe(false);
+  });
+});
+
+describe("Cookie header path rules (RFC 6265 5.4)", () => {
+  const c = (name: string, value: string, path: string) => ({ name, value, domain: HOST, path, expires: 9999999999 });
+
+  it("path-match: equal, or a prefix ending at a / boundary", () => {
+    expect(pathMatch("/api/x", "/")).toBe(true);
+    expect(pathMatch("/api/x", "/api")).toBe(true);
+    expect(pathMatch("/api/x", "/api/")).toBe(true);
+    expect(pathMatch("/apix", "/api")).toBe(false);
+    expect(pathMatch("/api", "/api/session")).toBe(false);
+  });
+
+  it("longer paths first, then stored order; non-matching paths are left out", () => {
+    const data = { domain: HOST, capturedAt: 1, cookies: [c("s", "root", "/"), c("p", "1", "/"), c("s", "renewed", "/api/session")] };
+    expect(buildCookieHeader(data, HOST, "/api/x")).toBe("s=root; p=1");
+    expect(buildCookieHeader(data, HOST, "/api/session/renew")).toBe("s=renewed; s=root; p=1");
+  });
+
+  it("a Set-Cookie without Path at /api/session/renew is not sent to /api/x; on its own path it goes first", async () => {
+    withAuth(baseAuth);
+    fetchMock
+      .mockResolvedValueOnce(res(200, "{}", ["grafana_session=renewed"]))
+      .mockResolvedValueOnce(res(200, "ok"))
+      .mockResolvedValueOnce(res(200, "ok"));
+    const ctx = await createContext(U, I);
+    await ctx.http(`https://${HOST}/api/session/renew`);
+    // Stored beside the captured Path=/ cookie, with the default path.
+    const kept = (await getCookies(U, I))!.cookies.filter((k) => k.name === "grafana_session").map((k) => `${k.value}@${k.path}`);
+    expect(kept.sort()).toEqual(["old@/", "renewed@/api/session"]);
+    await ctx.http(`https://${HOST}/api/x`);
+    expect(cookieSent(fetchMock.mock.calls[1])).toBe("grafana_session=old; pref=dark");
+    await ctx.http(`https://${HOST}/api/session/other`);
+    expect(cookieSent(fetchMock.mock.calls[2])).toBe("grafana_session=renewed; grafana_session=old; pref=dark");
   });
 });
 
@@ -285,5 +322,63 @@ describe("ctx.http session.refresh", () => {
     expect(out.status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect((await getReconnectState(U, I)).deadAt).toBeTypeOf("number");
+  });
+
+  it("without `when`, only the full session.dead rule triggers a refresh (redirectTo included)", async () => {
+    const session = { dead: { status: [302], redirectTo: "/login" }, refresh: { path: "/api/renew" } };
+    const url = `https://${HOST}/api/x`;
+    const redirect = (to: string) => new Response(null, { status: 302, headers: { location: to } });
+    expect(await matchesRefresh(redirect("/dashboards"), session, url)).toBe(false);
+    expect(await matchesRefresh(redirect("/login?next=x"), session, url)).toBe(true);
+    expect(await matchesRefresh(res(401, ""), session, url)).toBe(false);
+    // With `when`, its own statuses decide (bodyIncludes optional).
+    expect(await matchesRefresh(res(401, "x"), { ...session, refresh: { path: "/r", when: { status: [401] } } }, url)).toBe(true);
+  });
+
+  it("a good refresh that does not cure the response holds refreshes for this connection for a while", async () => {
+    withAuth(withRefresh);
+    fetchMock.mockImplementation(async (u: string) => (u.endsWith("/rotate") ? res(200, "{}") : res(401, rotateBody)));
+    const ctx = await createContext(U, I);
+    await ctx.http(`https://${HOST}/api/1`);
+    const rotations = () => fetchMock.mock.calls.filter((c) => String(c[0]).endsWith("/rotate")).length;
+    expect(rotations()).toBe(1);
+    await ctx.http(`https://${HOST}/api/2`);
+    await ctx.http(`https://${HOST}/api/3`);
+    expect(rotations()).toBe(1);
+    // After the hold, a refresh is tried again.
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + REFRESH_HOLD_MS + 1);
+    await ctx.http(`https://${HOST}/api/4`);
+    expect(rotations()).toBe(2);
+  });
+
+  it("the refresh request carries a timeout signal", async () => {
+    withAuth(withRefresh);
+    fetchMock
+      .mockResolvedValueOnce(res(401, rotateBody))
+      .mockResolvedValueOnce(res(200, "{}", ["grafana_session=rotated; Path=/"]))
+      .mockResolvedValueOnce(res(200, "ok"));
+    await (await createContext(U, I)).http(`https://${HOST}/api/search`);
+    expect(fetchMock.mock.calls[1][1].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("a call without a selection and one naming the same row by id share one flight", async () => {
+    const row = await db.get<{ id: number }>("SELECT id FROM connections WHERE user_id = ?", [U]);
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let rotations = 0;
+    fetchMock.mockImplementation(async () => {
+      rotations++;
+      await gate;
+      return res(200, "{}");
+    });
+    const t = { userId: U, integration: I, session: withRefresh.session, origin: `https://${HOST}`, allowed: [HOST] };
+    const a = refreshCookieSession(t);
+    const b = refreshCookieSession({ ...t, sel: { connectionId: row!.id } });
+    await vi.waitFor(() => expect(rotations).toBe(1));
+    await new Promise((r) => setTimeout(r, 10));
+    release();
+    expect(await Promise.all([a, b])).toEqual([true, true]);
+    expect(rotations).toBe(1);
   });
 });
