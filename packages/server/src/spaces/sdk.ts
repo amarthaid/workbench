@@ -3,15 +3,20 @@
 // step. It defines window.workbench and speaks the wire protocol in
 // docs/superpowers/specs/2026-11-07-spaces-design.md:
 //
-// - The shell posts { __wb: 1, type: "port" } with a MessagePort exactly once,
-//   to the frame's contentWindow. The SDK accepts that port only from
+// - The shell posts { __wb: 1, type: "port", route } with a MessagePort exactly
+//   once, to the frame's contentWindow. The SDK accepts that port only from
 //   window.parent and only once; everything after travels over the port.
+//   `route` is the route the Space was opened with (absent means "/").
 // - Calls made before the port arrives are queued and flushed in order.
 // - Requests are { __wb: 1, id, type, payload }; replies are
 //   { __wb: 1, id, ok: true, result } or { __wb: 1, id, ok: false, error }.
 // - Each request rejects with TIMEOUT after 120 s.
 // - The SDK never sends a `confirmed` field: confirmation is the shell's
 //   decision alone.
+// - The shell also sends events, which are not replies and carry no id:
+//   { __wb: 1, type: "event", name: "route", route } when the viewer goes Back,
+//   Forward or edits the address. See
+//   docs/findings/2026-12-03-space-routing-and-links.md.
 
 export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/spaces. */
 (function () {
@@ -31,6 +36,7 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
   }
 
   var port = null;
+  var connectWatchers = [];
   var queue = [];
   var pending = new Map();
   var nextId = 1;
@@ -68,6 +74,15 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     }
   }
 
+  function onPortMessage(ev) {
+    var msg = ev.data;
+    if (msg && msg.__wb === 1 && msg.type === "event") {
+      if (msg.name === "route") routeEvent(msg.route);
+      return;
+    }
+    settle(msg);
+  }
+
   function onWindowMessage(event) {
     if (port) return;
     // The handshake comes from the shell, which is our parent. Anything else
@@ -79,13 +94,20 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     if (!p) return;
     port = p;
     window.removeEventListener("message", onWindowMessage);
-    port.onmessage = function (ev) { settle(ev.data); };
+    // The initial route is known before any reply can arrive, so a page sees
+    // the right route.current as soon as its first request resolves. A push or
+    // replace made before this point wins: it is queued behind it.
+    if (!routeSetLocally) currentRoute = normaliseRoute(msg.route) || "/";
+    port.onmessage = onPortMessage;
     if (typeof port.start === "function") port.start();
     var queued = queue;
     queue = [];
     for (var i = 0; i < queued.length; i++) {
       if (pending.has(queued[i].id)) send(queued[i]);
     }
+    var watchers = connectWatchers;
+    connectWatchers = [];
+    for (var j = 0; j < watchers.length; j++) watchers[j]();
   }
   window.addEventListener("message", onWindowMessage);
 
@@ -169,11 +191,150 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     },
   });
 
+  // A route is the Space's own screen address, kept after "#" in the portal
+  // address. Text only: never parsed or interpreted by the portal. At most
+  // 1000 characters after a leading "/" is added, no control characters.
+  var MAX_ROUTE = 1000;
+  var MAX_TITLE = 200;
+  var CONTROL = /[\u0000-\u001f\u007f]/;
+  var currentRoute = "/";
+  var routeSetLocally = false;
+  var routeListeners = [];
+
+  function normaliseRoute(r) {
+    if (typeof r !== "string" || CONTROL.test(r)) return null;
+    var out = r.charAt(0) === "/" ? r : "/" + r;
+    return out.length > MAX_ROUTE ? null : out;
+  }
+
+  function routeEvent(r) {
+    var next = normaliseRoute(r);
+    if (next === null) return;
+    currentRoute = next;
+    var list = routeListeners.slice();
+    for (var i = 0; i < list.length; i++) {
+      try {
+        list[i](next);
+      } catch (err) {
+        // A broken listener must not stop the others; report it like an
+        // uncaught error without throwing out of the port handler.
+        if (typeof window.reportError === "function") window.reportError(err);
+        else if (typeof console !== "undefined") console.error(err);
+      }
+    }
+  }
+
+  function navigate(type, r) {
+    var next = normaliseRoute(r);
+    if (next === null) return invalid("route must be text of at most " + MAX_ROUTE + " characters with no control characters");
+    currentRoute = next;
+    if (!port) routeSetLocally = true;
+    return request(type, { route: next }).then(function () { return undefined; });
+  }
+
+  function onRouteChange(cb) {
+    if (typeof cb !== "function") throw new WorkbenchError("INVALID_ARGS", "onChange needs a function");
+    var entry = function (r) { cb(r); };
+    routeListeners.push(entry);
+    return function () {
+      var i = routeListeners.indexOf(entry);
+      if (i !== -1) routeListeners.splice(i, 1);
+    };
+  }
+
+  // Mirror the Space's own location.hash with the route, both ways, so a hash
+  // router needs no other code. Writing the hash fires hashchange (later, in a
+  // browser), and the browser may store it percent-encoded, so the hash the
+  // SDK wrote last is remembered and that one change is not pushed back.
+  function syncHash() {
+    var loc = window.location;
+    var stopped = false;
+    var writing = false;
+    var written = null;
+
+    function hashRoute() {
+      var h = loc.hash || "";
+      if (h.charAt(0) === "#") h = h.slice(1);
+      return h === "" ? "/" : normaliseRoute(h);
+    }
+    function apply(r) {
+      if (stopped || hashRoute() === r) return;
+      writing = true;
+      try {
+        loc.hash = r;
+      } finally {
+        writing = false;
+      }
+      written = loc.hash;
+    }
+    function onHashChange() {
+      if (stopped || writing) return;
+      var h = loc.hash;
+      if (written !== null && h === written) {
+        written = null;
+        return;
+      }
+      written = null;
+      // Before the bridge connects the shared route is not known yet; it is
+      // applied on connect and must not be overwritten by a router's start.
+      if (!port) return;
+      var r = hashRoute();
+      if (r === null || r === currentRoute) return;
+      navigate("route.push", r).catch(function () {});
+    }
+
+    window.addEventListener("hashchange", onHashChange);
+    var off = onRouteChange(apply);
+    if (port) apply(currentRoute);
+    else connectWatchers.push(function () { apply(currentRoute); });
+    return function stop() {
+      if (stopped) return;
+      stopped = true;
+      off();
+      window.removeEventListener("hashchange", onHashChange);
+    };
+  }
+
+  var route = Object.freeze({
+    // The route the Space was opened with, then the latest one pushed,
+    // replaced or reported by the portal. Set once the bridge connects; "/"
+    // until then. onChange does not fire for this initial route.
+    get current() { return currentRoute; },
+    push: function (r) { return navigate("route.push", r); },
+    replace: function (r) { return navigate("route.replace", r); },
+    title: function (text) {
+      if (typeof text !== "string" || text.length > MAX_TITLE) return invalid("title must be text of at most " + MAX_TITLE + " characters");
+      return request("route.title", { title: text }).then(function () { return undefined; });
+    },
+    onChange: onRouteChange,
+    syncHash: syncHash,
+  });
+
+  // Asks the portal to open a link. A workbench path ("/s/other#/x") or an
+  // https:// URL; the portal checks outside hosts against the Links list and
+  // the viewer confirms. Resolves { opened: true } or { opened: false }.
+  function openLink(url, options) {
+    if (
+      typeof url !== "string" || url.length < 1 || url.length > 2048 || CONTROL.test(url) ||
+      !((url.charAt(0) === "/" && url.charAt(1) !== "/" && url.charAt(1) !== "\\") || url.indexOf("https://") === 0)
+    ) {
+      return invalid("url must be a workbench path starting with / or an https:// URL, of at most 2048 characters");
+    }
+    if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
+      return invalid("options must be an object");
+    }
+    var newTab = options ? options.newTab : undefined;
+    if (newTab !== undefined && typeof newTab !== "boolean") return invalid("options.newTab must be a boolean");
+    return request("link.open", { url: url, newTab: newTab === true });
+  }
+
   var workbench = Object.freeze({
     call: call,
     me: function () { return request("me", {}); },
     store: store,
     video: video,
+    route: route,
+    openLink: openLink,
     WorkbenchError: WorkbenchError,
   });
 
