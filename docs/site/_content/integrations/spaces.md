@@ -39,7 +39,7 @@ The metadata is saved at once. A new Space is not visible to anyone until its fi
 
 ## Upload
 
-Uploads work exactly like [jot uploads](jots.md#deploy-upload-serve), with the same limits (`JOTS_MAX_BYTES`, `JOTS_MAX_FILES`, `JOTS_UPLOAD_TTL_SECONDS`) and error codes:
+Uploads work exactly like [jot uploads](jots.md#deploy-upload-serve), with the same token lifetime (`JOTS_UPLOAD_TTL_SECONDS`) and error codes, but their own size limits: `SPACES_MAX_BYTES` (50 MiB by default) and `SPACES_MAX_FILES` (1000). Like the jot limits, the byte cap applies to the whole decompressed bundle and so to any one file in it, and a patch's merged tree is measured again. Over either cap the upload is 413 `TOO_LARGE` or `TOO_MANY_FILES` and the live Space is untouched. `deploy_space` and `update_space` return the cap in force as `maxBytes`.
 
 ```bash
 tar czf - -C <dir> . | curl --data-binary @- \
@@ -164,8 +164,11 @@ Content-Security-Policy: sandbox allow-scripts allow-forms; default-src 'none';
 X-Content-Type-Options: nosniff
 Cross-Origin-Resource-Policy: cross-origin
 Referrer-Policy: no-referrer
-Cache-Control: private, no-store
+Cache-Control: private, no-store            (HTML)
+Cache-Control: private, max-age=3600        (everything else, capped at the sig's remaining life)
 ```
+
+Files are streamed from disk, never read whole into memory, with `Accept-Ranges: bytes`, a weak `ETag` and `Last-Modified`. A single `Range` is answered with 206 (and 416 when it starts past the end), `If-None-Match` and `If-Modified-Since` with 304, and `If-Range` serves the range only while the file is unchanged. HTML is never stored because it is the document the shell frames. Scripts, styles, images, media and fonts may be kept privately for an hour, or for what is left of the `sig` when that is less, so a cached copy never outlives the URL that fetched it. The portal mints a new `sig`, and so a new URL, every time the Space is opened, so a redeploy is picked up on the next open.
 
 `<origins>` is the origin of `SERVER_PUBLIC_URL` plus the origin of `PORTAL_URL` when it differs (the portal frames the page, and in dev or a split deployment the files and SDK are fetched through it). Out of the box no remote host is allowed anywhere, and `connect-src` is `'none'` always, so a Space cannot `fetch` anything: its data comes through the SDK only. An admin can open specific hosts for every Space, as described next.
 
@@ -184,7 +187,7 @@ The images, media and fonts and the styles and scripts hosts are appended to the
 
 - **Styles and scripts is a code grant.** A host allowed for it can run script and restyle every Space that can reach the bridge, so list only a vetted CDN, pinned to a path prefix when the host serves other people's files too. A path that ends in `/` is a prefix; a path without it matches that one file. A bare `/` path is not kept, because CSP would then match only the host's root document.
 - **Entries are strict.** https only, no credentials, query, fragment or wildcard, no IP address, `localhost` or single-label host, at most 200 characters per entry and 100 entries, at least one use, no duplicates. Internationalised hosts are entered as punycode. Anything that could end a CSP source (a space, `;`, `,`, a quote, a control character) is refused.
-- **Removal takes effect on the next load.** Space files are `private, no-store`, and other workers pick the change up within `INSTANCE_SETTINGS_POLL_SECONDS`. A Space that is already open keeps what it loaded until it is reopened.
+- **Removal takes effect on the next load.** A Space's HTML is `private, no-store` (the policy rides on it), and other workers pick the change up within `INSTANCE_SETTINGS_POLL_SECONDS`. A Space that is already open keeps what it loaded until it is reopened.
 - **Audited.** Each add, removal and change of uses is one audit row (`SPACE_ORIGIN_ADD`, `SPACE_ORIGIN_REMOVE`, `SPACE_ORIGIN_UPDATE`) with the origin and its uses.
 - **Viewers.** A Space can load content from the hosts the admin allowed for media and code, the portal can play video from the hosts allowed for video and embeds, and it can open the hosts allowed for links in a new tab. Those hosts can see the viewer's IP address. Adding or removing a host does not ask anyone to approve again, because it is not a property of the Space.
 
@@ -205,6 +208,24 @@ thumbnail.addEventListener("click", () => {
 `workbench.video.open(url)` returns a promise that resolves `{ opened: true }` once the viewer has the portal's player open over the Space (it does not wait for the player to close). The player is the portal's, outside the Space's sandbox; the viewer's browser contacts the video host only after the player opens, not when the page loads. The intended pattern is an image with a click handler as the thumbnail, so the viewer presses Play on purpose.
 
 Supported links: YouTube (`watch`, `youtu.be`, `embed` and `shorts`), Vimeo, Google Drive file links, Loom share links, and any https URL whose origin is on the admin list with the video and embeds use. An admin must have allowed the host: otherwise the promise rejects with `EMBED_NOT_ALLOWED`. The URL must be a string of 1 to 2048 characters starting with `https://`, or it rejects with `INVALID_ARGS` without a round trip. `GET /api/spaces/embed-origins` returns the allowed origins to the portal (see Portal API below).
+
+### Videos and large files in a Space
+
+A Space can ship its own video, for example an explainer next to the tool it explains:
+
+```html
+<video src="explainer.mp4" controls playsinline>
+  <track kind="captions" src="explainer.vtt" srclang="en" label="English" default>
+</video>
+```
+
+- **Size.** The limit (`SPACES_MAX_BYTES`, 50 MiB by default) is the unzipped total of the whole bundle, and so also the largest single file. Video is already compressed, so the gzip upload does not make it smaller: count the video at its full size.
+- **Encoding.** H.264 video in an MP4 file plays in every browser. As a guide, a 720p screen recording is about 1 to 3 MB per minute and 1080p about 3 to 6 MB per minute, so a few minutes of explainer fits easily. A screen recording rarely needs more than 30 frames per second.
+- **Captions.** Add a WebVTT file (`.vtt`, served as `text/vtt`) with a `<track>` element, as above.
+- **Seeking.** Files are streamed with Range support, so the player can start before the whole file arrives and can jump anywhere; Safari needs this to play MP4 at all.
+- **Hosted videos.** A video that already lives on YouTube, Vimeo, Google Drive or Loom does not belong in the bundle: play it with [`workbench.video.open`](#playing-a-video), which opens the portal's player.
+
+Served types include `mp4` and `m4v` (`video/mp4`), `webm`, `mov` (`video/quicktime`), `ogv`, `mp3`, `m4a` (`audio/mp4`), `wav`, `ogg` and `oga`, `vtt`, `webp`, `avif` and `woff2`. Anything unknown is `application/octet-stream` with `nosniff`.
 
 ## Routing and shareable links
 
@@ -315,6 +336,8 @@ The key-value store holds JSON values of at most 64 KiB each and 256 KiB per vie
 | Variable | Default | Purpose |
 |---|---|---|
 | `SPACES_DIR` | `spaces/` next to the SQLite file | Where Space files live |
-| `JOTS_MAX_BYTES`, `JOTS_MAX_FILES`, `JOTS_UPLOAD_TTL_SECONDS` | see [Jots](jots.md#limits) | Upload limits, shared with jots |
+| `SPACES_MAX_BYTES` | `52428800` (50 MiB) | Per-file and total decompressed size cap on an upload and on a patch's merged tree |
+| `SPACES_MAX_FILES` | `1000` | Maximum files in a Space |
+| `JOTS_UPLOAD_TTL_SECONDS` | see [Jots](jots.md#limits) | Upload token lifetime, shared with jots |
 
 See [Building a Space](../guides/spaces.md) for a worked example.

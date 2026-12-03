@@ -127,6 +127,16 @@ boot.
 | `JOTS_MAX_FILES` | positive integer | `1000` | no | Maximum files in one archive, enforced during extraction |
 | `JOTS_UPLOAD_TTL_SECONDS` | positive integer | `300` | no | Lifetime of a single-use upload token |
 
+## Spaces
+
+| Variable | Type / validation | Default | Required | Purpose |
+|---|---|---|---|---|
+| `SPACES_DIR` | string | `dirname(DATABASE_URL)/spaces` | no | Root for deployed Space files |
+| `SPACES_MAX_BYTES` | positive integer | `52428800` (50 MiB) | no | Per-file and total decompressed size cap on a Space upload, and on a patch's merged tree |
+| `SPACES_MAX_FILES` | positive integer | `1000` | no | Maximum files in one Space, enforced during extraction and after a patch |
+
+Space uploads use `JOTS_UPLOAD_TTL_SECONDS` for their token lifetime.
+
 ## Cluster
 
 | Variable | Type / validation | Default | Required | Purpose |
