@@ -100,6 +100,14 @@ describe("static/send-file ranges", () => {
     expect(res.headers["accept-ranges"]).toBe("bytes");
   });
 
+  it("treats the range unit case-insensitively", async () => {
+    for (const range of ["Bytes=0-1", "BYTES=0-1"]) {
+      const res = await get("/f/clip.mp4", { range });
+      expect(res.statusCode, range).toBe(206);
+      expect(res.body, range).toBe("01");
+    }
+  });
+
   it("clamps an end past the file", async () => {
     const res = await get("/f/clip.mp4", { range: "bytes=18-999" });
     expect(res.statusCode).toBe(206);
@@ -208,9 +216,12 @@ describe("static/send-file conditional requests", () => {
     const first = await get("/f/clip.mp4");
     const etag = first.headers["etag"] as string;
     const lm = first.headers["last-modified"] as string;
-    const ok = await get("/f/clip.mp4", { range: "bytes=0-1", "if-range": etag });
-    expect(ok.statusCode).toBe(206);
-    expect(ok.body).toBe("01");
+    // If-Range needs a strong comparison: our weak ETag can never satisfy it.
+    const weak = await get("/f/clip.mp4", { range: "bytes=0-1", "if-range": etag });
+    expect(weak.statusCode).toBe(200);
+    expect(weak.body).toBe(BODY);
+    const stripped = await get("/f/clip.mp4", { range: "bytes=0-1", "if-range": etag.replace(/^W\//, "") });
+    expect(stripped.statusCode).toBe(200);
     const okDate = await get("/f/clip.mp4", { range: "bytes=0-1", "if-range": lm });
     expect(okDate.statusCode).toBe(206);
     const stale = await get("/f/clip.mp4", { range: "bytes=0-1", "if-range": '"stale"' });

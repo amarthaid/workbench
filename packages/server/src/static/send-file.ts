@@ -35,7 +35,7 @@ type Range = { start: number; end: number } | "unsatisfiable" | null;
  */
 export function parseRange(header: string | undefined, size: number): Range {
   if (typeof header !== "string") return null;
-  const m = /^bytes=(\d*)-(\d*)$/.exec(header);
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(header);
   if (!m) return null;
   const [, a, b] = m;
   if (a === "" && b === "") return null;
@@ -106,94 +106,91 @@ export function sendFile(
   } catch {
     return null;
   }
-  let stat: fs.Stats;
+  // The stream owns fd once created (it closes it on end, error or destroy).
+  // Until then, anything that returns or throws closes it here.
+  let handedOff = false;
   try {
-    stat = fs.fstatSync(fd);
-  } catch {
-    fs.closeSync(fd);
-    return null;
-  }
-  if (!stat.isFile()) {
-    fs.closeSync(fd);
-    return null;
-  }
-  // From here every path either hands fd to a stream (which closes it) or
-  // closes it before returning.
-  const useLastModified = opts.lastModified !== false;
-  const etag = weakEtag(stat);
-  const mtimeSeconds = Math.floor(stat.mtimeMs / 1000);
-  const lastModified = new Date(mtimeSeconds * 1000).toUTCString();
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return null;
 
-  // Validators and caching only for an answer that carries (or confirms) the
-  // file: 200, 206, 304. A 416 is not something to cache.
-  const success = (): void => {
-    reply.header("etag", etag);
-    if (useLastModified) reply.header("last-modified", lastModified);
-    if (opts.cacheControl) reply.header("cache-control", opts.cacheControl);
-  };
-  reply.header("accept-ranges", "bytes");
+    const useLastModified = opts.lastModified !== false;
+    const etag = weakEtag(stat);
+    const mtimeSeconds = Math.floor(stat.mtimeMs / 1000);
+    const lastModified = new Date(mtimeSeconds * 1000).toUTCString();
 
-  const headers = req.headers;
-  const inm = headers["if-none-match"];
-  const ims = headers["if-modified-since"];
-  let notModified = false;
-  if (typeof inm === "string") {
-    notModified = noneMatch(inm, etag);
-  } else if (useLastModified && typeof ims === "string") {
-    const since = httpDateSeconds(ims);
-    notModified = since !== null && mtimeSeconds <= since;
-  }
-  if (notModified) {
-    fs.closeSync(fd);
+    // Validators and caching only for an answer that carries (or confirms)
+    // the file: 200, 206, 304. A 416 is not something to cache.
+    const success = (): void => {
+      reply.header("etag", etag);
+      if (useLastModified) reply.header("last-modified", lastModified);
+      if (opts.cacheControl) reply.header("cache-control", opts.cacheControl);
+    };
+    reply.header("accept-ranges", "bytes");
+
+    const headers = req.headers;
+    const inm = headers["if-none-match"];
+    const ims = headers["if-modified-since"];
+    let notModified = false;
+    if (typeof inm === "string") {
+      notModified = noneMatch(inm, etag);
+    } else if (useLastModified && typeof ims === "string") {
+      const since = httpDateSeconds(ims);
+      notModified = since !== null && mtimeSeconds <= since;
+    }
+    if (notModified) {
+      success();
+      return reply.code(304).send();
+    }
+
+    let range = parseRange(headers["range"] as string | undefined, stat.size);
+    const ifRange = headers["if-range"];
+    if (range !== null && typeof ifRange === "string") {
+      // If-Range uses the strong comparison (RFC 9110 13.1.5). Our ETag is
+      // weak, so an entity-tag form never matches and the whole file is sent;
+      // the date form matches an unchanged Last-Modified.
+      const v = ifRange.trim();
+      const isTag = v.startsWith('"') || v.startsWith("W/");
+      const matches = isTag ? false : useLastModified && httpDateSeconds(v) === mtimeSeconds;
+      if (!matches) range = null;
+    }
+
+    if (range === "unsatisfiable") {
+      reply.header("content-range", `bytes */${stat.size}`);
+      return reply.code(416).send();
+    }
+
     success();
-    return reply.code(304).send();
-  }
+    reply.header("content-type", opts.contentType);
+    const start = range ? range.start : 0;
+    const end = range ? range.end : stat.size - 1;
+    const length = stat.size === 0 ? 0 : end - start + 1;
+    reply.header("content-length", String(length));
+    if (range) {
+      reply.code(206);
+      reply.header("content-range", `bytes ${start}-${end}/${stat.size}`);
+    } else {
+      reply.code(200);
+    }
 
-  let range = parseRange(headers["range"] as string | undefined, stat.size);
-  const ifRange = headers["if-range"];
-  if (range !== null && typeof ifRange === "string") {
-    const v = ifRange.trim();
-    const matches =
-      v.startsWith('"') || v.startsWith("W/")
-        ? v === etag
-        : useLastModified && httpDateSeconds(v) === mtimeSeconds;
-    if (!matches) range = null;
-  }
+    if (req.method === "HEAD" || length === 0) {
+      // An empty stream keeps our Content-Length: Fastify's HEAD handler
+      // rewrites it to 0 for an undefined or string payload, not for a stream.
+      return reply.send(Readable.from([]));
+    }
 
-  if (range === "unsatisfiable") {
-    fs.closeSync(fd);
-    reply.header("content-range", `bytes */${stat.size}`);
-    return reply.code(416).send();
+    // autoClose closes fd when the stream ends or is destroyed. Fastify
+    // destroys the payload stream when the response closes early (client
+    // abort), and the listener below does the same in case the stream has
+    // not been piped yet.
+    const stream = fs.createReadStream("", { fd, start, end, autoClose: true });
+    handedOff = true;
+    reply.raw.once("close", () => {
+      if (!stream.destroyed && !stream.readableEnded) stream.destroy();
+    });
+    return reply.send(stream);
+  } finally {
+    if (!handedOff) fs.closeSync(fd);
   }
-
-  success();
-  reply.header("content-type", opts.contentType);
-  const start = range ? range.start : 0;
-  const end = range ? range.end : stat.size - 1;
-  const length = stat.size === 0 ? 0 : end - start + 1;
-  reply.header("content-length", String(length));
-  if (range) {
-    reply.code(206);
-    reply.header("content-range", `bytes ${start}-${end}/${stat.size}`);
-  } else {
-    reply.code(200);
-  }
-
-  if (req.method === "HEAD" || length === 0) {
-    fs.closeSync(fd);
-    // An empty stream keeps our Content-Length: Fastify's HEAD handler
-    // rewrites it to 0 for an undefined or string payload, not for a stream.
-    return reply.send(Readable.from([]));
-  }
-
-  // autoClose closes fd when the stream ends or is destroyed. Fastify destroys
-  // the payload stream when the response closes early (client abort), and the
-  // listener below does the same in case the stream has not been piped yet.
-  const stream = fs.createReadStream("", { fd, start, end, autoClose: true });
-  reply.raw.once("close", () => {
-    if (!stream.destroyed && !stream.readableEnded) stream.destroy();
-  });
-  return reply.send(stream);
 }
 
 /**

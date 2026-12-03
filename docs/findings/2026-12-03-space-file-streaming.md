@@ -84,8 +84,9 @@ download and across 304, 416 and HEAD responses.
   shared cache, start caching heuristically. They get only the weak `ETag`, which adds
   304 revalidation without changing how long anything is kept.
 
-`If-Range` uses the same validators: the range is served only while the `ETag` (as sent)
-or the `Last-Modified` date matches, otherwise the whole file is sent with 200.
+`If-Range` uses the strong comparison the spec requires. The `ETag` is weak, so an
+entity-tag `If-Range` never matches and the whole file is sent with 200; the date form
+serves the range only while `Last-Modified` is unchanged.
 
 ## 5. Separate Space limits
 
