@@ -1261,60 +1261,133 @@ describe("SpaceShell routes", () => {
 
 describe("SpaceShell link.open", () => {
   let open: ReturnType<typeof vi.spyOn>;
+  const nav = navigator as Navigator & { userActivation?: { isActive: boolean } };
+  const hadActivation = "userActivation" in navigator;
+  const originalActivation = nav.userActivation;
+  const setActivation = (value: { isActive: boolean } | undefined) =>
+    Object.defineProperty(navigator, "userActivation", { configurable: true, get: () => value });
+
   beforeEach(() => {
     open = vi.spyOn(window, "open").mockImplementation(() => null);
+    setActivation({ isActive: true });
   });
-  afterEach(() => open.mockRestore());
+  afterEach(() => {
+    open.mockRestore();
+    if (hadActivation) setActivation(originalActivation);
+    else delete (navigator as unknown as Record<string, unknown>).userActivation;
+  });
 
-  const prompt = () => screen.findByRole("dialog", { name: "Open link" });
+  const OUTSIDE = "https://docs.example.com/guides/" + "deep/".repeat(30) + "page?ref=space";
+  const promptShown = () => screen.queryByRole("dialog", { name: "Open link" });
 
-  it("asks first, then opens a workbench link in this tab through the router", async () => {
+  it("opens a listed outside link at once in a new tab, with no prompt, while the click is still active", async () => {
     renderShell();
     const { send } = await handshake();
-    const reply = send("link.open", { url: "/apps/github" });
-    const dialog = await prompt();
-    expect(dialog).toHaveTextContent("Open /apps/github in this tab?");
-    expect(screen.getByTitle("PR timeline")).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
-    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+    expect(await send("link.open", { url: OUTSIDE })).toMatchObject({ ok: true, result: { opened: true } });
+    expect(open).toHaveBeenCalledWith(OUTSIDE, "_blank", "noopener,noreferrer");
+    expect(promptShown()).not.toBeInTheDocument();
+  });
+
+  it("opens a workbench link in this tab through the router, with no prompt", async () => {
+    renderShell();
+    const { send } = await handshake();
+    expect(await send("link.open", { url: "/apps/github" })).toMatchObject({ ok: true, result: { opened: true } });
     expect(await screen.findByRole("heading", { name: "App page" })).toBeInTheDocument();
     expect(open).not.toHaveBeenCalled();
+    expect(promptShown()).not.toBeInTheDocument();
   });
 
-  it("names a Space it knows instead of its path", async () => {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    qc.setQueryData(["spaces"], [{ name: "sales-board", title: "Sales board" }]);
-    renderShell(qc);
+  it("opens a workbench link in a new tab at once when asked", async () => {
+    renderShell();
     const { send } = await handshake();
-    void send("link.open", { url: "/s/sales-board#/q3" });
-    expect(await prompt()).toHaveTextContent("Open Sales board in this tab?");
+    expect(await send("link.open", { url: "/apps/github", newTab: true })).toMatchObject({ ok: true, result: { opened: true } });
+    expect(open).toHaveBeenCalledWith(`${window.location.origin}/apps/github`, "_blank", "noopener,noreferrer");
+    expect(screen.getByTitle("PR timeline")).toBeInTheDocument();
+    expect(promptShown()).not.toBeInTheDocument();
   });
 
-  it("opens a workbench link in a new tab from the Open click when asked", async () => {
+  it("opens directly in a browser without userActivation", async () => {
+    setActivation(undefined);
+    delete (navigator as unknown as Record<string, unknown>).userActivation;
+    renderShell();
+    const { send } = await handshake();
+    expect(await send("link.open", { url: OUTSIDE })).toMatchObject({ ok: true, result: { opened: true } });
+    expect(open).toHaveBeenCalledWith(OUTSIDE, "_blank", "noopener,noreferrer");
+    expect(promptShown()).not.toBeInTheDocument();
+  });
+
+  it("without an active click, asks for one in the portal and opens from that click", async () => {
+    setActivation({ isActive: false });
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("link.open", { url: OUTSIDE });
+    const dialog = await screen.findByRole("dialog", { name: "Open link" });
+    expect(open).not.toHaveBeenCalled();
+    expect(within(dialog).getByText("docs.example.com")).toBeInTheDocument();
+    expect(within(dialog).getByTitle(OUTSIDE)).toHaveTextContent("...");
+    expect(dialog).not.toHaveTextContent(/trust|leaving/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open link" }));
+    expect(open).toHaveBeenCalledWith(OUTSIDE, "_blank", "noopener,noreferrer");
+    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+    expect(promptShown()).not.toBeInTheDocument();
+  });
+
+  it("a workbench new-tab link without an active click also asks for the click", async () => {
+    setActivation({ isActive: false });
     renderShell();
     const { send } = await handshake();
     const reply = send("link.open", { url: "/apps/github", newTab: true });
-    const dialog = await prompt();
-    expect(dialog).toHaveTextContent("Open /apps/github in a new tab?");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
+    const dialog = await screen.findByRole("dialog", { name: "Open link" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open link" }));
     expect(open).toHaveBeenCalledWith(`${window.location.origin}/apps/github`, "_blank", "noopener,noreferrer");
     expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
-    expect(screen.getByTitle("PR timeline")).toBeInTheDocument();
   });
 
-  it("shows an allowed outside link's host and full address, then opens it in a new tab", async () => {
+  it("a same-tab workbench link never needs a click", async () => {
+    setActivation({ isActive: false });
     renderShell();
     const { send } = await handshake();
-    const url = "https://docs.example.com/guides/" + "deep/".repeat(30) + "page?ref=space";
-    const reply = send("link.open", { url });
-    const dialog = await prompt();
-    expect(within(dialog).getByText("docs.example.com")).toBeInTheDocument();
-    expect(within(dialog).getByTitle(url)).toHaveTextContent("...");
-    expect(dialog).toHaveTextContent("You are leaving PR timeline. Only continue if you trust this site.");
+    expect(await send("link.open", { url: "/apps/github" })).toMatchObject({ ok: true, result: { opened: true } });
+    expect(await screen.findByRole("heading", { name: "App page" })).toBeInTheDocument();
+    expect(promptShown()).not.toBeInTheDocument();
+  });
+
+  it("Cancel in the fallback answers opened false and opens nothing", async () => {
+    setActivation({ isActive: false });
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("link.open", { url: "https://docs.example.com/a" });
+    fireEvent.click(within(await screen.findByRole("dialog", { name: "Open link" })).getByRole("button", { name: "Cancel" }));
+    expect(await reply).toMatchObject({ ok: true, result: { opened: false } });
     expect(open).not.toHaveBeenCalled();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
-    expect(open).toHaveBeenCalledWith(url, "_blank", "noopener,noreferrer");
-    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+    expect(promptShown()).not.toBeInTheDocument();
+  });
+
+  it("Escape in the fallback answers opened false", async () => {
+    setActivation({ isActive: false });
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("link.open", { url: "https://docs.example.com/a" });
+    await screen.findByRole("dialog", { name: "Open link" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(await reply).toMatchObject({ ok: true, result: { opened: false } });
+  });
+
+  it("one fallback prompt at a time: a second request answers the first opened false", async () => {
+    setActivation({ isActive: false });
+    renderShell();
+    const { send } = await handshake();
+    const first = send("link.open", { url: "https://docs.example.com/first" });
+    await screen.findByRole("dialog", { name: "Open link" });
+    const second = send("link.open", { url: "https://docs.example.com/second" });
+    expect(await first).toMatchObject({ ok: true, result: { opened: false } });
+    const dialogs = await screen.findAllByRole("dialog", { name: "Open link" });
+    expect(dialogs).toHaveLength(1);
+    await waitFor(() => expect(within(dialogs[0]).getByTitle("https://docs.example.com/second")).toBeInTheDocument());
+    fireEvent.click(within(dialogs[0]).getByRole("button", { name: "Open link" }));
+    expect(await second).toMatchObject({ ok: true, result: { opened: true } });
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith("https://docs.example.com/second", "_blank", "noopener,noreferrer");
   });
 
   it("refuses an outside host that is not allowed, with no prompt", async () => {
@@ -1324,64 +1397,25 @@ describe("SpaceShell link.open", () => {
       ok: false,
       error: { code: "LINK_NOT_ALLOWED", message: "An admin has not allowed links to evil.example." },
     });
-    expect(screen.queryByRole("dialog", { name: "Open link" })).not.toBeInTheDocument();
+    expect(promptShown()).not.toBeInTheDocument();
     expect(open).not.toHaveBeenCalled();
   });
 
-  it("Cancel answers opened false and opens nothing", async () => {
+  it("a malformed link is INVALID_ARGS", async () => {
     renderShell();
     const { send } = await handshake();
-    const reply = send("link.open", { url: "https://docs.example.com/a" });
-    fireEvent.click(within(await prompt()).getByRole("button", { name: "Cancel" }));
-    expect(await reply).toMatchObject({ ok: true, result: { opened: false } });
+    expect(await send("link.open", { url: "javascript:alert(1)" })).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
     expect(open).not.toHaveBeenCalled();
-    expect(screen.queryByRole("dialog", { name: "Open link" })).not.toBeInTheDocument();
-  });
-
-  it("Escape answers opened false", async () => {
-    renderShell();
-    const { send } = await handshake();
-    const reply = send("link.open", { url: "/apps/github" });
-    await prompt();
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(await reply).toMatchObject({ ok: true, result: { opened: false } });
-  });
-
-  it("a second request answers the first one opened false and takes its place", async () => {
-    renderShell();
-    const { send } = await handshake();
-    const first = send("link.open", { url: "/apps/github" });
-    await prompt();
-    const second = send("link.open", { url: "https://docs.example.com/b" });
-    expect(await first).toMatchObject({ ok: true, result: { opened: false } });
-    const dialogs = await screen.findAllByRole("dialog", { name: "Open link" });
-    expect(dialogs).toHaveLength(1);
-    await waitFor(() => expect(dialogs[0]).toHaveTextContent("docs.example.com"));
-    fireEvent.click(within(dialogs[0]).getByRole("button", { name: "Open" }));
-    expect(await second).toMatchObject({ ok: true, result: { opened: true } });
-    expect(open).toHaveBeenCalledTimes(1);
   });
 
   it("a link to a screen of this same Space keeps it running and hands it the route", async () => {
     renderInBrowser("/s/pr-timeline");
     const { send, events, iframe, post } = await handshake();
-    const reply = send("link.open", { url: "/s/pr-timeline#/report/9" });
-    const dialog = await prompt();
-    expect(dialog).toHaveTextContent("Open PR timeline in this tab?");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
-    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+    expect(await send("link.open", { url: "/s/pr-timeline#/report/9" })).toMatchObject({ ok: true, result: { opened: true } });
     await waitFor(() => expect(window.location.hash).toBe("#/report/9"));
     await waitFor(() => expect(events).toEqual([{ __wb: 1, type: "event", name: "route", route: "/report/9" }]));
     expect(await frame()).toBe(iframe);
     expect(post).toHaveBeenCalledTimes(1);
     window.history.replaceState(null, "", "/");
-  });
-
-  it("is not a tool confirmation", async () => {
-    renderShell();
-    const { send } = await handshake();
-    void send("link.open", { url: "/apps/github" });
-    await prompt();
-    expect(screen.queryByRole("dialog", { name: "Allow this action?" })).not.toBeInTheDocument();
   });
 });

@@ -18,7 +18,6 @@ import {
   type DelegationOff,
   type SpaceDetail,
   type SpaceSharing,
-  type SpaceSummary,
   type SpaceTool,
   fetchSpaceEmbedOrigins,
 } from "../spaces-api";
@@ -161,21 +160,19 @@ interface PendingLink extends LinkPrompt {
   resolve: (opened: boolean) => void;
 }
 
-/** The title of a Space a workbench path points at, when the portal already knows it. */
-function knownSpaceTitle(
-  path: string,
-  current: SpaceDetail,
-  lookup: (name: string) => string | undefined
-): string | undefined {
-  const m = /^\/s\/([^/?#]+)(?:[/?#]|$)/.exec(path);
-  if (!m) return undefined;
-  let name: string;
-  try {
-    name = decodeURIComponent(m[1]);
-  } catch {
-    return undefined;
-  }
-  return name === current.name ? current.title : lookup(name);
+/**
+ * Whether the browser would open a tab from this script right now. A click in
+ * the Space's frame activates the portal too (activation reaches ancestor
+ * frames). A browser without the API is not asked: it just tries.
+ */
+function canOpenTab(): boolean {
+  const activation = (navigator as Navigator & { userActivation?: { isActive: boolean } }).userActivation;
+  return activation ? activation.isActive : true;
+}
+
+function openTab(url: string) {
+  // With noopener the return value is null even on success, so it says nothing.
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 
 function SpaceRunner({
@@ -198,6 +195,8 @@ function SpaceRunner({
   const { user } = useAuth();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   // Choices made in View tools but not applied yet. Nothing is sent until Apply.
   const [draft, setDraft] = useState<Record<string, ApprovalMode>>({});
   const [applying, setApplying] = useState(false);
@@ -291,20 +290,34 @@ function SpaceRunner({
       },
       portalOrigin: window.location.origin,
       linkOrigins: async () => (await trustedOrigins()).link_origins,
-      openLink: (target: LinkTarget, newTab: boolean) =>
-        new Promise<boolean>((resolve) => {
+      // The bridge has already checked the link: a workbench link, or an
+      // outside one on the admin's list. It opens at once.
+      openLink: (target: LinkTarget, newTab: boolean) => {
+        if (target.kind === "workbench" && !newTab) {
+          // Same tab through the router, so Back returns to this Space.
+          // Navigating unmounts the Space and closes its port, so it waits one
+          // task for the { opened: true } reply to go out first. A link to this
+          // same page changes only the hash: the Space hears about it as for Back.
+          setTimeout(() => {
+            navigateRef.current(target.path);
+            bridgeRef.current?.routeChanged(routeFromHash(window.location.hash));
+          }, 0);
+          return Promise.resolve(true);
+        }
+        const url = target.kind === "outside" ? target.url : `${window.location.origin}${target.path}`;
+        if (canOpenTab()) {
+          openTab(url);
+          return Promise.resolve(true);
+        }
+        // No recent click: the browser would block the tab, so ask for a click
+        // in the portal. One prompt at a time: a newer one answers this false.
+        return new Promise<boolean>((resolve) => {
           linkRef.current?.resolve(false);
-          const label =
-            target.kind === "workbench"
-              ? knownSpaceTitle(target.path, spaceRef.current, (n) =>
-                  queryClient.getQueryData<SpaceDetail>(["space", n])?.title ??
-                  queryClient.getQueryData<SpaceSummary[]>(["spaces"])?.find((sp) => sp.name === n)?.title
-                )
-              : undefined;
-          const ask: PendingLink = { target, newTab, ...(label ? { label } : {}), resolve };
+          const ask: PendingLink = { url, host: new URL(url).host, resolve };
           linkRef.current = ask;
           setLinkAsk(ask);
-        }),
+        });
+      },
       confirm: (request) =>
         new Promise<boolean>((resolve) => {
           const p = { request, resolve };
@@ -360,33 +373,15 @@ function SpaceRunner({
     ask?.resolve(false);
   }, []);
 
-  // window.open runs inside this click handler: the browser opens a tab only
-  // from a click in the portal, and noopener keeps the new page from reaching back.
+  // window.open runs inside this click handler, which is what lets the browser
+  // open the tab, and noopener keeps the new page from reaching back.
   const openLink = () => {
     const ask = linkRef.current;
     if (!ask) return;
     linkRef.current = null;
     setLinkAsk(null);
-    const { target } = ask;
-    if (target.kind === "outside") {
-      window.open(target.url, "_blank", "noopener,noreferrer");
-      ask.resolve(true);
-      return;
-    }
-    if (ask.newTab) {
-      window.open(`${window.location.origin}${target.path}`, "_blank", "noopener,noreferrer");
-      ask.resolve(true);
-      return;
-    }
+    openTab(ask.url);
     ask.resolve(true);
-    // Same tab through the router, so Back returns to this Space. Navigating
-    // unmounts the Space and closes its port, so it waits one task for the
-    // { opened: true } reply to go out first. A link to this same page changes
-    // only the hash: the Space hears about it as for Back.
-    setTimeout(() => {
-      navigate(target.path);
-      bridgeRef.current?.routeChanged(routeFromHash(window.location.hash));
-    }, 0);
   };
 
   const settle = useCallback((allowed: boolean) => {
@@ -520,7 +515,6 @@ function SpaceRunner({
 
       <LinkPromptModal
         prompt={linkAsk}
-        spaceTitle={space.title}
         onOpen={openLink}
         onCancel={cancelLink}
       />

@@ -70,9 +70,9 @@ export interface BridgeOptions {
   /** Origins the admin has allowed for links (the `link` use). */
   linkOrigins(): Promise<string[]>;
   /**
-   * Show the link prompt; resolves true once the viewer pressed Open (and the
-   * link was opened from that click), false on Cancel. One prompt at a time:
-   * a newer request answers an open one false.
+   * Open a link the bridge has already allowed (a workbench link, or an
+   * outside one on the admin list). Resolves true once it is open, false if
+   * the viewer cancelled (only possible when a tab needed a click in the portal).
    */
   openLink(target: LinkTarget, newTab: boolean): Promise<boolean>;
   onNotConnected?(integration: string, integrationName: string): void;

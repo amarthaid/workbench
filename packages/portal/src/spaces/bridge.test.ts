@@ -769,7 +769,7 @@ describe("route events", () => {
 });
 
 describe("link.open", () => {
-  it("opens a workbench path after the prompt, in this tab by default", async () => {
+  it("opens a workbench path, in this tab by default", async () => {
     const { space, opts } = started();
     const r = await space.send("link.open", { url: "/s/other#/report/1" }).reply;
     expect(r).toMatchObject({ ok: true, result: { opened: true } });
@@ -798,7 +798,7 @@ describe("link.open", () => {
     expect(await space.send("link.open", { url: "/files" }).reply).toMatchObject({ ok: true, result: { opened: false } });
   });
 
-  it("refuses an outside host the admin has not allowed, without a prompt", async () => {
+  it("refuses an outside host the admin has not allowed, without opening", async () => {
     const { space, opts } = started();
     const r = await space.send("link.open", { url: "https://evil.example/x" }).reply;
     expect(r).toMatchObject({ ok: false, error: { code: "LINK_NOT_ALLOWED", message: "An admin has not allowed links to evil.example." } });
@@ -826,7 +826,7 @@ describe("link.open", () => {
     [{ url: "https://user:pw@docs.example.com/" }],
     [{ url: "https://docs.example.com:8443/" }],
     [{ url: "/" + "a".repeat(2048) }],
-  ])("rejects %j as INVALID_ARGS without a prompt", async (payload) => {
+  ])("rejects %j as INVALID_ARGS without opening", async (payload) => {
     const { space, opts } = started();
     expect(await space.send("link.open", payload).reply).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
     expect(opts.openLink).not.toHaveBeenCalled();

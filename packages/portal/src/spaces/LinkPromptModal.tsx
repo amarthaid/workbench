@@ -1,31 +1,27 @@
 import { Modal } from "../components/ui/Modal";
 import { Button } from "../components/ui/Button";
-import { truncateMiddle, type LinkTarget } from "./links";
+import { truncateMiddle } from "./links";
 
+/** A link that is allowed but could not open on its own: the browser needs a click in the portal. */
 export interface LinkPrompt {
-  target: LinkTarget;
-  newTab: boolean;
-  /** For a workbench link to a Space the portal knows: its title, shown instead of the path. */
-  label?: string;
+  url: string;
+  host: string;
 }
 
 const SHOWN_URL = 72;
 
 // Drawn by the shell, outside the Space's frame, so the Space can neither paint
-// over it nor click it. Opening a tab only works from this click, which is why
-// the Space cannot open a link on its own. Closing it any way but Open is a Cancel.
+// over it nor click it. Shown only when a tab could not open without a click
+// (no recent click in the Space). Closing it any way but Open link is a Cancel.
 export function LinkPromptModal({
   prompt,
-  spaceTitle,
   onOpen,
   onCancel,
 }: {
   prompt: LinkPrompt | null;
-  spaceTitle: string;
   onOpen: () => void;
   onCancel: () => void;
 }) {
-  const target = prompt?.target;
   return (
     <Modal
       open={prompt !== null}
@@ -35,23 +31,16 @@ export function LinkPromptModal({
       footer={
         <>
           <Button variant="outline" onClick={onCancel}>Cancel</Button>
-          <Button onClick={onOpen}>Open</Button>
+          <Button onClick={onOpen}>Open link</Button>
         </>
       }
     >
-      {target?.kind === "workbench" && (
-        <p className="space-link-ask">
-          Open <strong className="space-link-dest">{prompt?.label ?? target.path}</strong>{" "}
-          {prompt?.newTab ? "in a new tab" : "in this tab"}?
-        </p>
-      )}
-      {target?.kind === "outside" && (
+      {prompt && (
         <div className="space-link">
-          <p className="space-link-host">{target.host}</p>
-          <p className="space-link-url" title={target.url}>
-            {truncateMiddle(target.url, SHOWN_URL)}
+          <p className="space-link-host">{prompt.host}</p>
+          <p className="space-link-url" title={prompt.url}>
+            {truncateMiddle(prompt.url, SHOWN_URL)}
           </p>
-          <p className="space-link-note">You are leaving {spaceTitle}. Only continue if you trust this site.</p>
         </div>
       )}
     </Modal>
