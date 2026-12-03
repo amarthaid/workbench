@@ -171,6 +171,20 @@ export interface CookieConfig {
   cookieDomains?: string[];
   session?: CookieSessionConfig;
   reconnect?: CookieReconnectConfig;
+  // Per-connection instance (e.g. one Grafana per environment). When set, the
+  // portal asks for an https origin at connect time and the connection keeps
+  // it as config.instanceUrl. The fields above then describe the default
+  // instance: targetDomain and cookieDomains become the chosen host, and
+  // absolute URLs on the default host (loginUrl, reconnect goto/waitUrl) get
+  // the chosen origin. reconnect.allowHosts (the identity provider) is kept.
+  instance?: {
+    // Portal field label, e.g. "Grafana URL".
+    label: string;
+    // Placeholder shown in the portal input.
+    placeholder?: string;
+    // Prefilled default origin, e.g. "https://grafana.example.com".
+    default: string;
+  };
 }
 
 export interface NoneConfig {
