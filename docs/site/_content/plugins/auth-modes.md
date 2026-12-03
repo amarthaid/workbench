@@ -156,6 +156,9 @@ export interface CookieConfig {
   loginUrl: string;
   targetDomain: string;
   cookieDomains?: string[];
+  session?: CookieSessionConfig;
+  reconnect?: CookieReconnectConfig;
+  instance?: { label: string; placeholder?: string; default: string };
 }
 ```
 
@@ -199,6 +202,7 @@ export const getHeaders = {
 | `loginUrl` | Where Chromium navigates when the user clicks Connect. |
 | `targetDomain` | The host tools call. Always part of the allowed set. |
 | `cookieDomains` | Additional domains cookies may be captured from and sent to. |
+| `instance` | Optional. Ask for an instance origin at connect time (see [Per-connection instance](#per-connection-instance)). |
 
 **No env vars needed.** There is no OAuth app to register.
 
@@ -358,6 +362,82 @@ A bad recipe is dropped at load with a warning naming the step. The integration
 still loads and manual connect keeps working. See the
 [browser sessions guide](../guides/browser-sessions.md) for how the underlying
 Chromium profile behaves.
+
+### Per-connection instance
+
+Some products run one deployment per environment: a Grafana for production,
+one for UAT, one for payments. Declare `instance` and each connection picks its
+own origin at connect time, like the OAuth [`auth.instance`](manifest.md):
+
+```ts
+auth: {
+  type: "cookie" as const,
+  loginUrl: "https://grafana.example.com/login",
+  targetDomain: "grafana.example.com",
+  cookieDomains: ["grafana.example.com"],
+  session: { probe: { path: "/api/user", alive: [200] }, dead: { status: [401] } },
+  instance: {
+    label: "Grafana URL",
+    placeholder: "https://grafana.example.com",
+    default: "https://grafana.example.com",
+  },
+},
+```
+
+The manifest fields describe the default instance. For a connection with
+another origin the server derives the auth it uses, everywhere cookie auth is
+read (connect, capture, `ctx.http()`, auto-reconnect):
+
+- `targetDomain` and `cookieDomains` become the instance host, so `ctx.http()`
+  sends the cookies to that host only and refuses every other one, including
+  the manifest default and another account's instance;
+- `loginUrl` and absolute `goto`/`waitUrl` URLs whose host is the default host
+  keep their path and get the instance origin;
+- `goto` and `waitUrl` paths starting with `/` resolve against the instance
+  origin;
+- `session.probe.path` is requested on the instance host;
+- `reconnect.allowHosts` is unchanged (the identity provider is shared).
+
+Tools read the origin as `ctx.getConfig().instanceUrl` and build URLs from it.
+A plugin without `instance`, or a connection without an instance URL, behaves
+exactly as before.
+
+**Validation.** The URL must be `https`, without `user:pass@`, and not a
+private or loopback address, the same rules as OAuth. The allow policy is
+looser than OAuth's on purpose: an OAuth instance receives the deployment's
+shared client secret, so it must be allow-listed, while a cookie instance only
+ever receives the person's own session for that host. So with
+`<PREFIX>_ALLOWED_INSTANCES` set (e.g. `GRAFANA_ALLOWED_INSTANCES`) the origin
+must be listed or be the default; with it unset any public https origin is
+accepted. Either way a host the agent browser guard refuses (the admin
+blocklist, internal names, names resolving to loopback) is refused, because
+`ctx.http()` makes server-side requests to it. The name check runs at connect
+time only, so set the allowlist when users must not reach hosts that could
+later resolve inside your network.
+
+### Several accounts
+
+With `MULTI_ACCOUNT_ENABLED` on, a cookie integration can hold several
+accounts, one connection row each, and each account can be a different
+instance. *Add account* in the portal asks for the instance, opens the live
+login view on that instance, and capture stores a new row labelled with the
+instance host. *Reconnect* on an account opens that account's own instance and
+stores the cookies back to its row; it never asks for a URL. Cookies, the
+instance URL, the auto-reconnect state and the vault bindings (`PUT
+/api/connections/:integration/reconnect?connectionId=<id>`; the portal panel
+edits the default account) all live on the row. Agents pick an account with
+`account`, as for OAuth: reads use the default, writes ask.
+
+**One account per host.** The capture browser profile is per person, so two
+identities on the same host would share one set of browser cookies. Adding a
+second account for an origin that already has one is refused (`409
+INSTANCE_ALREADY_CONNECTED`); reconnect the existing account instead. For a
+plugin without `instance` that means one account.
+
+With the flag off a cookie integration keeps one row as before; choosing an
+instance on reconnect replaces the stored one. Spaces and the curl proxy use
+the default account. A connect link carries no instance: it opens the default
+instance for a new account, or the account's own for a reconnect.
 
 ## `none`
 

@@ -153,6 +153,9 @@ export interface CookieConfig {
   loginUrl: string;
   targetDomain: string;
   cookieDomains?: string[];
+  session?: CookieSessionConfig;
+  reconnect?: CookieReconnectConfig;
+  instance?: { label: string; placeholder?: string; default: string };
 }
 
 export interface NoneConfig { type: "none"; }
@@ -216,6 +219,12 @@ function origin(ctx: any): string {
 ```
 
 Omit the `instance` block entirely for cloud-only integrations.
+
+`instance` is also accepted on a `cookie` config, for products that run one
+deployment per environment (a Grafana per environment, each its own account).
+The manifest's cookie fields then describe the default instance and the server
+swaps the host per connection; the allow policy differs from OAuth because no
+shared secret is involved. See [per-connection instance](auth-modes.md#per-connection-instance).
 
 > [!WARNING] The Zod `integrationSchema` is stale and unused
 > `packages/shared/src/schemas.ts` exports an `integrationSchema` that predates
