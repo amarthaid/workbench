@@ -1215,6 +1215,8 @@ export interface AccountInfo {
   remoteId: string | null;
   isDefault: boolean;
   connected: boolean;
+  /** Cookie integrations with an instance: the host this account is for. */
+  instanceHost?: string | null;
 }
 
 export class AccountApiError extends Error {

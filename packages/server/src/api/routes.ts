@@ -1243,6 +1243,17 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     const userId = await authenticatePortal(request, reply, "Accounts are managed from the portal only.");
     if (!userId) return;
     const accounts = await listAccounts(userId, request.params.integration);
+    // A cookie integration with an instance: each account's host, so the
+    // portal can tell which instances already have an account.
+    const auth = registry.getIntegration(request.params.integration)?.auth;
+    if (auth?.type === "cookie" && auth.instance) {
+      const rows = await db.all<{ id: number; config: string | null }>(
+        "SELECT id, config FROM connections WHERE user_id = ? AND integration = ?",
+        [userId, request.params.integration]
+      );
+      const hostOf = new Map(rows.map((r) => [r.id, connectionHost(auth, r.config)]));
+      return { accounts: accounts.map((a) => ({ ...accountView(a), instanceHost: hostOf.get(a.id) ?? null })) };
+    }
     return { accounts: accounts.map(accountView) };
   });
 

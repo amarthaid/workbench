@@ -40,7 +40,7 @@ export function useConnectFlow() {
 
   const [cookieAuth, setCookieAuth] = useState<CookieAuthState | null>(null);
   const [apiKeyAuth, setApiKeyAuth] = useState<ApiKeyAuthState | null>(null);
-  const [pendingInstance, setPendingInstance] = useState<{ integ: IntegrationSummary; intent?: AccountIntent } | null>(null);
+  const [pendingInstance, setPendingInstance] = useState<{ integ: IntegrationSummary; intent?: AccountIntent; prefill: boolean } | null>(null);
   const [pendingDisconnect, setPendingDisconnect] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -121,6 +121,23 @@ export function useConnectFlow() {
     }
   }
 
+  async function defaultInstanceTaken(integ: IntegrationSummary): Promise<boolean> {
+    const def = integ.instance?.default;
+    if (!def) return false;
+    let host: string;
+    try {
+      host = new URL(def).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    try {
+      const { accounts } = await listAccounts(integ.name);
+      return accounts.some((a) => a.instanceHost?.toLowerCase() === host);
+    } catch {
+      return false;
+    }
+  }
+
   async function connect(integ: IntegrationSummary, intent?: AccountIntent): Promise<boolean> {
     setError(null);
     if (intent === undefined && multiAccount && integ.authType === "cookie" && !integ.custom) {
@@ -132,7 +149,10 @@ export function useConnectFlow() {
     // opens that instance again, so there is nothing to ask.
     const fixedInstance = integ.authType === "cookie" && intent !== undefined && intent !== "add";
     if (integ.instance && !fixedInstance) {
-      setPendingInstance({ integ, intent });
+      // Adding a cookie account: when the default instance already has one,
+      // offer an empty field rather than a value that can only answer 409.
+      const prefill = !(intent === "add" && integ.authType === "cookie" && (await defaultInstanceTaken(integ)));
+      setPendingInstance({ integ, intent, prefill });
       return true;
     }
     return start(integ, undefined, intent);
@@ -164,6 +184,7 @@ export function useConnectFlow() {
         <InstanceUrlDialog
           open
           config={pendingInstance.integ.instance}
+          prefill={pendingInstance.prefill}
           onCancel={() => setPendingInstance(null)}
           onSubmit={(url) => {
             const { integ, intent } = pendingInstance;

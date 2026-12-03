@@ -139,7 +139,34 @@ describe("useConnectFlow, cookie accounts (multi-account on)", () => {
     fireEvent.change(field, { target: { value: "https://play.example.net" } });
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     await waitFor(() => expect(startAccountAuth).toHaveBeenCalledWith("grafana", "add", "https://play.example.net"));
-    expect(listAccounts).not.toHaveBeenCalled();
+  });
+
+  it("Add account when the default instance already has an account: the field starts empty, the default is only the placeholder", async () => {
+    vi.mocked(listAccounts).mockResolvedValue({ accounts: [{ ...account(1, true), instanceHost: "grafana.example.com" }] });
+    vi.mocked(startAccountAuth).mockResolvedValue(COOKIE_START);
+    renderIntent(COOKIE, "add");
+    fireEvent.click(screen.getByText("go"));
+
+    const field = (await screen.findByLabelText("Grafana URL")) as HTMLInputElement;
+    expect(field.value).toBe("");
+    expect(field.placeholder).toBe("https://grafana.example.com");
+    const cont = screen.getByRole("button", { name: "Continue" });
+    expect(cont).toBeDisabled();
+    fireEvent.click(cont);
+    expect(startAccountAuth).not.toHaveBeenCalled();
+    fireEvent.change(field, { target: { value: "https://play.example.net" } });
+    expect(cont).not.toBeDisabled();
+    fireEvent.click(cont);
+    await waitFor(() => expect(startAccountAuth).toHaveBeenCalledWith("grafana", "add", "https://play.example.net"));
+  });
+
+  it("Add account when only other instances have accounts: the default is still filled in", async () => {
+    vi.mocked(listAccounts).mockResolvedValue({ accounts: [{ ...account(1, true), instanceHost: "uat.example.org" }] });
+    renderIntent(COOKIE, "add");
+    fireEvent.click(screen.getByText("go"));
+    const field = (await screen.findByLabelText("Grafana URL")) as HTMLInputElement;
+    expect(field.value).toBe("https://grafana.example.com");
+    expect(screen.getByRole("button", { name: "Continue" })).not.toBeDisabled();
   });
 
   it("a 409 on add is shown as is, with no fallback to another route", async () => {

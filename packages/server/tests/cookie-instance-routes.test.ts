@@ -242,3 +242,14 @@ describe("session export of a non-default host needs a portal session", () => {
     expect(ok.json().session.cookies[0].value).toBe("tok-other");
   });
 });
+
+describe("account list for a cookie integration with an instance", () => {
+  it("names each account's host, so the portal knows which instances are taken", async () => {
+    await fresh(true);
+    await addCookieAccount(USER, I, jar("tok", "grafana.example.com"), { instanceUrl: PROD, label: "Production" });
+    await addCookieAccount(USER, I, jar("tok", "uat.example.org"), { instanceUrl: "https://uat.example.org:8443", label: "uat.example.org" });
+    const r = await app.inject({ method: "GET", url: `/api/connections/${I}/accounts`, headers: portal });
+    expect(r.statusCode).toBe(200);
+    expect(r.json().accounts.map((a: { instanceHost: string }) => a.instanceHost)).toEqual(["grafana.example.com", "uat.example.org"]);
+  });
+});
