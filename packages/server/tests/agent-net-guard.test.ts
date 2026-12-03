@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { config } from "../src/config";
 import { installBrowserNetGuard, isBlockedAgentRequest, createDnsResolver, __netGuard } from "../src/auth/agent-net-guard";
-import { suppressPasskeys, PASSKEY_AUTHENTICATOR_OPTIONS } from "../src/auth/passkey-suppress";
+import { suppressPasskeys, PASSKEY_AUTHENTICATOR_OPTIONS, __passkey } from "../src/auth/passkey-suppress";
 import { isAgentNavigableUrl, registerDebugPort, unregisterDebugPort } from "../src/auth/browser-url";
 
 // Fake CDP client: records frames, lets the test fire events.
@@ -307,6 +307,30 @@ describe("passkey suppression", () => {
     await flush();
     expect(methods(f, "S1")).toEqual(["Fetch.enable", "Target.setAutoAttach", "WebAuthn.enable", "Runtime.runIfWaitingForDebugger"]);
     expect(f.frames.find((x) => x.method === "Target.closeTarget")).toBeUndefined();
+  });
+
+  it("a WebAuthn call that never answers is bounded: the target is resumed anyway", async () => {
+    const saved = __passkey.timeoutMs;
+    __passkey.timeoutMs = 30;
+    try {
+      const f = fakeCdp();
+      const send = f.cdp.send;
+      f.cdp.send = async (m: string, p: any = {}, s?: string) => {
+        if (m === "WebAuthn.enable") {
+          f.frames.push({ method: m, params: p, sessionId: s });
+          return new Promise(() => {}); // never answers
+        }
+        return send(m, p, s);
+      };
+      await installBrowserNetGuard(f.cdp, hooks().hooks, { suppressPasskeys: true });
+      f.emit("Target.attachedToTarget", { sessionId: "S1", targetInfo: { type: "page", targetId: "AGENT" }, waitingForDebugger: true });
+      await vi.waitFor(() => expect(methods(f, "S1")).toContain("Runtime.runIfWaitingForDebugger"), { timeout: 1000 });
+      expect(methods(f, "S1")).not.toContain("WebAuthn.addVirtualAuthenticator");
+      expect(__passkey.timeoutMs).toBeLessThanOrEqual(30);
+    } finally {
+      __passkey.timeoutMs = saved;
+    }
+    expect(__passkey.timeoutMs).toBe(2_000);
   });
 
   it("flag off (the default for the guard): no WebAuthn call at all", async () => {

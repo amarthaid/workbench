@@ -33,6 +33,7 @@ import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/s
 import { fillSelector, StepError } from "../src/auth/reconnect/dom";
 import { reconnectSession, __deps } from "../src/auth/reconnect/runner";
 import { CDP_ORIGIN } from "../src/auth/cdp-origin";
+import { __passkey } from "../src/auth/passkey-suppress";
 
 const ENABLED = process.env.TEST_CHROMIUM === "1";
 
@@ -546,6 +547,51 @@ describe.skipIf(!ENABLED)("cookie auto-reconnect against a real chromium", () =>
       } finally {
         await closeTab(u, agent.tab.id);
         await closePrivateTab(u, priv.tab.id);
+        await closeBrowserSession(u);
+      }
+    }, 60_000);
+
+    it("get() and create() with userVerification required, preferred and discouraged all reject, and no credential is stored", async () => {
+      config.BROWSER_DISABLE_PASSKEYS = true;
+      const seen: Array<{ cdp: { send: (m: string, p?: any, s?: string) => Promise<any> }; sessionId?: string; id: string }> = [];
+      __passkey.observe = (cdp, sessionId, id) => seen.push({ cdp: cdp as never, sessionId, id });
+      const u = freshUser();
+      try {
+        const def = (await defaultTab(u)) as unknown as T;
+        for (const uv of ["required", "preferred", "discouraged"]) {
+          for (const which of ["get", "create"] as const) {
+            await def.cdp.send("Page.navigate", { url: `http://localhost:${port}/login` });
+            await new Promise((r) => setTimeout(r, 800));
+            const call =
+              which === "get"
+                ? `navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), timeout: 60000, userVerification: "${uv}" } })`
+                : `navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { name: "acme" },
+                    user: { id: new Uint8Array(16), name: "dev@example.com", displayName: "Test User" },
+                    pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+                    authenticatorSelection: { residentKey: "preferred", userVerification: "${uv}" }, timeout: 60000 } })`;
+            const expression = `(async () => { const t0 = performance.now();
+              const res = await Promise.race([${call}.then((c) => "OK:" + (c && c.type), (e) => e.name),
+                new Promise((r) => setTimeout(() => r("PENDING"), 5000))]);
+              return { name: res, ms: Math.round(performance.now() - t0) }; })()`;
+            const r = (await def.cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true })).result
+              ?.value as { name: string; ms: number };
+            expect(r.name, `${which} ${uv}`).toBe("NotAllowedError");
+            expect(r.ms, `${which} ${uv}`).toBeLessThan(2_000);
+          }
+        }
+        expect(seen.length).toBeGreaterThan(0);
+        let read = 0;
+        for (const a of seen) {
+          const creds = await a.cdp.send("WebAuthn.getCredentials", { authenticatorId: a.id }, a.sessionId).catch(() => null);
+          // A target that went away has no authenticator left to hold anything.
+          if (!creds) continue;
+          read++;
+          expect(creds.credentials, a.id).toEqual([]);
+        }
+        // At least the default tab's authenticator was read.
+        expect(read).toBeGreaterThan(0);
+      } finally {
+        __passkey.observe = undefined;
         await closeBrowserSession(u);
       }
     }, 60_000);

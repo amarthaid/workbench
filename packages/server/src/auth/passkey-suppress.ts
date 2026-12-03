@@ -38,14 +38,42 @@ export const PASSKEY_AUTHENTICATOR_OPTIONS = {
 export const PASSKEY_TARGET_TYPES = new Set(["page", "iframe"]);
 
 /**
+ * The guard awaits this before it resumes a target paused at start, so the
+ * WebAuthn calls are bounded: a target whose WebAuthn domain never answers
+ * (a renderer stuck in startup, a target closing) is resumed without them
+ * rather than left paused. Overall bound for both calls; a test seam.
+ */
+export const __passkey: {
+  timeoutMs: number;
+  /** Test hook: called with each authenticator added (real-chromium tests read its credentials). */
+  observe?: (cdp: Pick<CdpLike, "send">, sessionId: string | undefined, authenticatorId: string) => void;
+} = { timeoutMs: 2_000 };
+
+function bounded<T>(p: Promise<T>, deadline: number): Promise<T> {
+  const remaining = deadline - Date.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expiry = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error("WebAuthn call timed out")), Math.max(remaining, 0));
+  });
+  p.catch(() => {}); // the loser may still settle later
+  return Promise.race([p, expiry]).finally(() => clearTimeout(timer));
+}
+
+/**
  * Turn off chromium's native passkey UI on one attached target (`sessionId`,
  * a flatten session) and give it an empty virtual authenticator. Resolves
- * true on success, false when any step failed; never rejects.
+ * true on success, false when any step failed or the calls took longer than
+ * __passkey.timeoutMs; never rejects.
  */
 export async function suppressPasskeys(cdp: Pick<CdpLike, "send">, sessionId?: string): Promise<boolean> {
+  const deadline = Date.now() + __passkey.timeoutMs;
   try {
-    await cdp.send("WebAuthn.enable", { enableUI: false }, sessionId);
-    await cdp.send("WebAuthn.addVirtualAuthenticator", { options: { ...PASSKEY_AUTHENTICATOR_OPTIONS } }, sessionId);
+    await bounded(cdp.send("WebAuthn.enable", { enableUI: false }, sessionId), deadline);
+    const added = (await bounded(
+      cdp.send("WebAuthn.addVirtualAuthenticator", { options: { ...PASSKEY_AUTHENTICATOR_OPTIONS } }, sessionId),
+      deadline
+    )) as { authenticatorId?: string } | undefined;
+    if (__passkey.observe && added?.authenticatorId) __passkey.observe(cdp, sessionId, added.authenticatorId);
     return true;
   } catch (e) {
     console.debug(`[browser] passkey suppression skipped: ${(e as Error)?.message ?? e}`);
