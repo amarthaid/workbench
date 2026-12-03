@@ -8,6 +8,7 @@ import { matchesDead } from "../auth/reconnect/dead";
 import { reconnectSession } from "../auth/reconnect/runner";
 import { updateReconnectState } from "../auth/reconnect/state";
 import { resolveCookieAuth, instanceUrlFromConfig, cookieOrigin, instanceRequestError } from "../auth/cookie-instance";
+import { normalizeInstanceUrl } from "../auth/instance-url";
 
 // A login bounce means the upstream never processed the request, so it is
 // safe to re-send, but only a body we still hold. A stream is spent.
@@ -166,7 +167,15 @@ export async function createContext(
           ...(cookieAuth.cookieDomains ?? []),
         ].map((d) => d.replace(/^\./, "").toLowerCase());
 
-        if (!allowed.some((d) => targetHost === d || targetHost.endsWith("." + d))) {
+        // With an instance the row is that one origin (scheme, host, port):
+        // not its subdomains, not another port on it. Without one, the
+        // manifest's targetDomain + cookieDomains suffix rule, as always.
+        const instanceOrigin = cookieAuth !== integrationConfig.auth && instanceUrl ? normalizeInstanceUrl(instanceUrl) : null;
+        if (instanceOrigin) {
+          if (normalizeInstanceUrl(reqUrl.origin) !== instanceOrigin) {
+            throw new Error(`Cookie auth: URL origin ${reqUrl.origin} is not this connection's instance ${instanceOrigin}`);
+          }
+        } else if (!allowed.some((d) => targetHost === d || targetHost.endsWith("." + d))) {
           throw new Error(
             `Cookie auth: URL host ${targetHost} not in declared cookieDomains`
           );

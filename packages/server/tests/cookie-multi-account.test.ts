@@ -357,11 +357,11 @@ for (const backend of backends) {
         await ctx.http(`${UAT}/api/search`);
         expect(new Headers(fetchMock.mock.calls[0][1].headers).get("cookie")).toBe("sid=tok-uat");
         // The other account's host (and the manifest default) is refused.
-        await expect(ctx.http(`${PROD}/api/search`)).rejects.toThrow(/not in declared cookieDomains/);
+        await expect(ctx.http(`${PROD}/api/search`)).rejects.toThrow(/not this connection's instance/);
         expect(fetchMock).toHaveBeenCalledTimes(1);
 
         const prodCtx = await createContext(U, I, { connectionId: prod });
-        await expect(prodCtx.http(`${UAT}/api/search`)).rejects.toThrow(/not in declared cookieDomains/);
+        await expect(prodCtx.http(`${UAT}/api/search`)).rejects.toThrow(/not this connection's instance/);
       });
 
       it("a dead response marks only that account dead", async () => {
@@ -607,6 +607,36 @@ for (const backend of backends) {
         };
         expect(await reconnectSession(U, I, { connectionId: uat })).toEqual({ ok: false, reason: "HOST_NOT_ALLOWED" });
         expect(h.navigated).toEqual([]);
+      });
+    });
+
+    describe("ctx.http origin rules", () => {
+      it("a row with an instance reaches that exact origin only: no subdomain, other port or http", async () => {
+        await fresh(true);
+        const { uat } = await twoAccounts();
+        fetchMock.mockResolvedValue(new Response("ok", { status: 200 }));
+        const ctx = await createContext(U, I, { connectionId: uat });
+        for (const bad of [
+          "https://api.uat-grafana.example.org/x",
+          "https://uat-grafana.example.org:8443/x",
+          "http://uat-grafana.example.org/x",
+        ]) {
+          await expect(ctx.http(bad), bad).rejects.toThrow(/not this connection's instance/);
+        }
+        expect(fetchMock).not.toHaveBeenCalled();
+        expect((await ctx.http(`${UAT}:443/x`)).status).toBe(200);
+        expect((await ctx.http(`https://UAT-grafana.example.org./x`)).status).toBe(200);
+        expect(new Headers(fetchMock.mock.calls[1][1].headers).get("cookie")).toBe("sid=tok-uat");
+      });
+
+      it("a row without an instance keeps the manifest suffix rule (subdomains of cookieDomains)", async () => {
+        await fresh(false);
+        await storeCookies(U, I, jar("tok-old", "grafana.example.com"));
+        fetchMock.mockResolvedValue(new Response("ok", { status: 200 }));
+        const ctx = await createContext(U, I);
+        expect((await ctx.http("https://api.grafana.example.com/x")).status).toBe(200);
+        expect((await ctx.http("https://grafana.example.com:8443/x")).status).toBe(200);
+        await expect(ctx.http(`${UAT}/x`)).rejects.toThrow(/not in declared cookieDomains/);
       });
     });
 
