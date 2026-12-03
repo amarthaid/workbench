@@ -64,6 +64,7 @@ import { pinnedConnection, pinsValid, resolveOwnerPins, runsAsFor, viewerAccount
 import { config } from "../config";
 import { takeOwnerToken, takeToken } from "./rate-limit";
 import { getSettings } from "../settings/instance-settings";
+import type { SpaceOriginUse } from "../settings/space-origins";
 
 // The portal API behind the Space shell. Portal session only: the shell is the
 // one place a human drives a Space, and an agent credential (API key, OAuth
@@ -272,7 +273,9 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
       // trusted origins that carry the embed use. From the in-memory snapshot.
       scope.get("/embed-origins", async (_request, reply) => {
         reply.header("cache-control", "private, max-age=30");
-        return { origins: getSettings().space_origins.filter((e) => e.uses.includes("embed")).map((e) => e.origin) };
+        const list = getSettings().space_origins;
+        const withUse = (use: SpaceOriginUse) => list.filter((e) => e.uses.includes(use)).map((e) => e.origin);
+        return { origins: withUse("embed"), link_origins: withUse("link") };
       });
 
       scope.get("/", async (request) => {

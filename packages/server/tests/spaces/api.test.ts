@@ -149,7 +149,7 @@ afterEach(async () => {
 
 describe("GET /api/spaces/embed-origins", () => {
   const url = "/api/spaces/embed-origins";
-  const entry = (origin: string, uses: ("embed" | "media" | "code")[]) => ({ origin, uses, added_by: null, added_at: null });
+  const entry = (origin: string, uses: ("embed" | "media" | "code" | "link")[]) => ({ origin, uses, added_by: null, added_at: null });
   afterEach(() => resetSettingsForTest());
 
   it("needs a portal session", async () => {
@@ -161,7 +161,7 @@ describe("GET /api/spaces/embed-origins", () => {
   it("answers an empty list when nothing is allowed", async () => {
     const res = await app.inject({ method: "GET", url, headers: as("u2") });
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ origins: [] });
+    expect(res.json()).toEqual({ origins: [], link_origins: [] });
     expect(res.headers["cache-control"]).toBe("private, max-age=30");
   });
 
@@ -174,7 +174,25 @@ describe("GET /api/spaces/embed-origins", () => {
       ],
     });
     const res = await app.inject({ method: "GET", url, headers: as("u2") });
-    expect(res.json()).toEqual({ origins: ["https://www.youtube-nocookie.com", "https://player.example.com/v/"] });
+    expect(res.json()).toEqual({ origins: ["https://www.youtube-nocookie.com", "https://player.example.com/v/"], link_origins: [] });
+  });
+
+  it("lists entries with the link use in link_origins, separately from embed", async () => {
+    setSettingsForTest({
+      space_origins: [
+        entry("https://www.youtube-nocookie.com", ["embed"]),
+        entry("https://docs.example.com", ["link"]),
+        entry("https://cdn.example.com", ["media", "code"]),
+        entry("https://player.example.com/v/", ["embed", "link"]),
+      ],
+    });
+    const res = await app.inject({ method: "GET", url, headers: as("u2") });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers["cache-control"]).toBe("private, max-age=30");
+    expect(res.json()).toEqual({
+      origins: ["https://www.youtube-nocookie.com", "https://player.example.com/v/"],
+      link_origins: ["https://docs.example.com", "https://player.example.com/v/"],
+    });
   });
 });
 
