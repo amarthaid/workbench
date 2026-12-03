@@ -266,3 +266,26 @@ describe("account list for a cookie integration with an instance", () => {
     expect(r.json().accounts.map((a: { instanceHost: string }) => a.instanceHost)).toEqual(["grafana.example.com", "uat.example.org"]);
   });
 });
+
+describe("account list carries each account's own auto-reconnect state", () => {
+  it("reports bindings, outcome and dead flag per row, not the default's for all", async () => {
+    await fresh(true);
+    await addCookieAccount(USER, I, jar("tok", "grafana.example.com"), { instanceUrl: PROD, label: "Production" });
+    await addCookieAccount(USER, I, jar("tok", "uat.example.org"), { instanceUrl: "https://uat.example.org", label: "UAT" });
+    const [prod, uat] = await listAccounts(USER, I);
+    await updateReconnectState(USER, I, { last: { at: 1000, ok: true } }, { connectionId: prod.id });
+    await updateReconnectState(USER, I, { last: { at: 2000, ok: false, error: "login form changed" }, deadAt: 2000 }, { connectionId: uat.id });
+    const r = await app.inject({ method: "GET", url: `/api/connections/${I}/accounts`, headers: portal });
+    expect(r.statusCode).toBe(200);
+    const byLabel = Object.fromEntries(
+      r.json().accounts.map((a: { label: string; autoReconnect: unknown }) => [a.label, a.autoReconnect])
+    );
+    expect(byLabel.Production).toEqual({ bindings: {}, missing: [], last: { at: 1000, ok: true }, dead: false });
+    expect(byLabel.UAT).toEqual({
+      bindings: {},
+      missing: [],
+      last: { at: 2000, ok: false, error: "login form changed" },
+      dead: true,
+    });
+  });
+});

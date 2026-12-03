@@ -442,6 +442,7 @@ describe("API routes", () => {
         email: "test@example.com",
         isAdmin: false,
         canCreateCustomApps: false,
+        sessionTransferEnabled: false,
       });
     });
 

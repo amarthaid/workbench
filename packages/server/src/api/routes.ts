@@ -86,6 +86,7 @@ import { AccountPendingError, isRecentlyDeclined } from "../approvals/signup";
 import { getUserStatus } from "../auth/user-status";
 import { setWaitingCookie, readWaitingCookie, verifyWaitingValue, waitingRateOk, type WaitingProvider } from "../auth/waiting-cookie";
 import { listAgents, revokeAgent } from "../auth/oauth-server/agents";
+import { getSettings } from "../settings/instance-settings";
 import { ensureSession, defaultTab, navigate } from "../auth/browser-session";
 import {
   auditStored,
@@ -343,7 +344,11 @@ async function autoReconnectStatus(userId: string, name: string) {
   if (!r) return undefined;
   const row = await db.get("SELECT 1 AS one FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1", [userId, name]);
   if (!row) return undefined;
-  const st = await getReconnectState(userId, name);
+  return reconnectView(r, await getReconnectState(userId, name));
+}
+
+// One connection row's auto-reconnect state, in the shape the portal reads.
+function reconnectView(r: NonNullable<ReturnType<typeof recipeOf>>, st: Awaited<ReturnType<typeof getReconnectState>>) {
   const bindings = st.bindings ?? {};
   return {
     bindings,
@@ -522,6 +527,9 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       canCreateCustomApps: await can(profile.id, "custom_apps.create"),
       // Additive: lets the portal show account management only when it is on.
       multiAccountEnabled: config.MULTI_ACCOUNT_ENABLED,
+      // Additive: an admin's instance setting; the portal shows the session
+      // export/import section only when it is on.
+      sessionTransferEnabled: getSettings().session_transfer_enabled,
     };
   });
 
@@ -1258,19 +1266,33 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
   app.get<{ Params: { integration: string } }>("/api/connections/:integration/accounts", async (request, reply) => {
     const userId = await authenticatePortal(request, reply, "Accounts are managed from the portal only.");
     if (!userId) return;
-    const accounts = await listAccounts(userId, request.params.integration);
+    const integration = request.params.integration;
+    const accounts = await listAccounts(userId, integration);
+    const auth = registry.getIntegration(integration)?.auth;
+    if (auth?.type !== "cookie") return { accounts: accounts.map(accountView) };
     // A cookie integration with an instance: each account's host, so the
-    // portal can tell which instances already have an account.
-    const auth = registry.getIntegration(request.params.integration)?.auth;
-    if (auth?.type === "cookie" && auth.instance) {
-      const rows = await db.all<{ id: number; config: string | null }>(
-        "SELECT id, config FROM connections WHERE user_id = ? AND integration = ?",
-        [userId, request.params.integration]
-      );
-      const hostOf = new Map(rows.map((r) => [r.id, connectionHost(auth, r.config)]));
-      return { accounts: accounts.map((a) => ({ ...accountView(a), instanceHost: hostOf.get(a.id) ?? null })) };
-    }
-    return { accounts: accounts.map(accountView) };
+    // portal can tell which instances already have an account (and show it on
+    // the row). With a reconnect recipe: each account's own auto-reconnect
+    // state, since bindings and outcomes live on the connection row.
+    const rows = auth.instance
+      ? await db.all<{ id: number; config: string | null }>(
+          "SELECT id, config FROM connections WHERE user_id = ? AND integration = ?",
+          [userId, integration]
+        )
+      : [];
+    const hostOf = new Map(rows.map((r) => [r.id, auth.instance ? connectionHost(auth, r.config) : null]));
+    const recipe = recipeOf(integration);
+    return {
+      accounts: await Promise.all(
+        accounts.map(async (a) => ({
+          ...accountView(a),
+          ...(auth.instance ? { instanceHost: hostOf.get(a.id) ?? null } : {}),
+          ...(recipe
+            ? { autoReconnect: reconnectView(recipe, await getReconnectState(userId, integration, { connectionId: a.id })) }
+            : {}),
+        }))
+      ),
+    };
   });
 
   const ownedAccountId = (raw: string): number | null => (/^\d{1,12}$/.test(raw) ? Number(raw) : null);

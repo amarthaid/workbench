@@ -11,6 +11,8 @@ export interface InstanceSettings {
   browser_allowed_domains: string[];
   /** Hosts every Space may load from, by use. Feeds the Space CSP. */
   space_origins: SpaceOrigin[];
+  /** Show the cookie session export/import section on app pages. The HTTP API is unaffected. */
+  session_transfer_enabled: boolean;
 }
 
 const DEFAULTS: InstanceSettings = {
@@ -18,6 +20,7 @@ const DEFAULTS: InstanceSettings = {
   browser_blocked_domains: [],
   browser_allowed_domains: [],
   space_origins: [],
+  session_transfer_enabled: false,
 };
 
 // The registry and the request path read these synchronously, so they read a
@@ -75,11 +78,18 @@ export async function loadSettings(): Promise<void> {
     browser_blocked_domains: parseBlockedDomains(byKey.get("browser_blocked_domains")),
     browser_allowed_domains: parseBlockedDomains(byKey.get("browser_allowed_domains")),
     space_origins: parseSpaceOrigins(parseJson(byKey.get("space_origins"))),
+    // Anything but a stored JSON true (a corrupt row included) is off.
+    session_transfer_enabled: parseJson(byKey.get("session_transfer_enabled")) === true,
   };
 }
 
 export async function saveSetting(
-  key: "disabled_integrations" | "browser_blocked_domains" | "browser_allowed_domains" | "space_origins",
+  key:
+    | "disabled_integrations"
+    | "browser_blocked_domains"
+    | "browser_allowed_domains"
+    | "space_origins"
+    | "session_transfer_enabled",
   value: unknown,
   updatedBy: string
 ): Promise<void> {

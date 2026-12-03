@@ -79,6 +79,7 @@ beforeEach(async () => {
 const WRITES = [
   ["GET", "/api/admin/config", undefined],
   ["PUT", "/api/admin/config/integrations/acme-cfg", { enabled: false }],
+  ["PUT", "/api/admin/config/session-transfer", { enabled: true }],
 ] as const;
 
 describe.each(WRITES)("%s %s gate", (method, url, payload) => {
@@ -252,4 +253,46 @@ describe("PUT /api/admin/config/browser-blocked-domains with allow exceptions", 
       expect(JSON.parse((await call("PUT", URL, body)).body).error).toBe("invalid_body");
     }
   );
+});
+
+describe("PUT /api/admin/config/session-transfer", () => {
+  const URL = "/api/admin/config/session-transfer";
+
+  it("is off by default and shows in the view", async () => {
+    const body = JSON.parse((await call("GET", "/api/admin/config")).body);
+    expect(body.session_transfer_enabled).toBe(false);
+    expect(getSettings().session_transfer_enabled).toBe(false);
+  });
+
+  it("an admin turns it on and off; each change is stored, shown and audited", async () => {
+    expect((await call("PUT", URL, { enabled: true })).statusCode).toBe(200);
+    expect(getSettings().session_transfer_enabled).toBe(true);
+    expect(JSON.parse((await call("GET", "/api/admin/config")).body).session_transfer_enabled).toBe(true);
+    const row = await db.get<{ value: string; updated_by: string }>(
+      "SELECT value, updated_by FROM instance_settings WHERE key = 'session_transfer_enabled'"
+    );
+    expect(row).toEqual({ value: "true", updated_by: "user-admin" });
+
+    expect((await call("PUT", URL, { enabled: false })).statusCode).toBe(200);
+    expect(getSettings().session_transfer_enabled).toBe(false);
+
+    const audit = await db.all<{ action: string; tool: string }>(
+      "SELECT action, tool FROM audit_log WHERE action = 'ADMIN_SESSION_TRANSFER_SET' ORDER BY id"
+    );
+    expect(audit.map((a) => a.tool)).toEqual([
+      "admin.config.session-transfer enabled",
+      "admin.config.session-transfer disabled",
+    ]);
+  });
+
+  it("a non-admin cannot change it", async () => {
+    expect((await call("PUT", URL, { enabled: true }, DEV)).statusCode).toBe(403);
+    expect(getSettings().session_transfer_enabled).toBe(false);
+  });
+
+  it.each([[{}], [{ enabled: "yes" }], [null]])("400 for a body without a boolean enabled: %j", async (body) => {
+    const res = await call("PUT", URL, body);
+    expect(res.statusCode).toBe(400);
+    expect(getSettings().session_transfer_enabled).toBe(false);
+  });
 });

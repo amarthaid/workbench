@@ -29,6 +29,7 @@ describe("instance settings", () => {
       browser_blocked_domains: [],
       browser_allowed_domains: [],
       space_origins: [],
+      session_transfer_enabled: false,
     });
     expect(isIntegrationDisabled("acme")).toBe(false);
   });
@@ -54,6 +55,15 @@ describe("instance settings", () => {
     await db.run("INSERT INTO instance_settings (key, value) VALUES (?, ?)", ["disabled_integrations", "not json"]);
     await loadSettings();
     expect(getSettings().disabled_integrations).toEqual([]);
+  });
+
+  it("session transfer is on only for a stored JSON true", async () => {
+    for (const [raw, on] of [["true", true], ["false", false], ['"true"', false], ["1", false], ["not json", false]] as const) {
+      await db.exec("DELETE FROM instance_settings");
+      await db.run("INSERT INTO instance_settings (key, value) VALUES (?, ?)", ["session_transfer_enabled", raw]);
+      await loadSettings();
+      expect(getSettings().session_transfer_enabled).toBe(on);
+    }
   });
 
   it("a wrongly shaped stored value falls back to the default", async () => {

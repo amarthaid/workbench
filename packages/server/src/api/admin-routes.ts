@@ -7,7 +7,13 @@ import { registerAdminApprovalRoutes } from "../approvals/routes";
 import { listUsers, disableUser, enableUser, revokeUserKey } from "../admin/users";
 import { searchAdminSpaces, listAdminSpaces } from "../admin/spaces";
 import { getUserPermissions, grantPermission, resetPermission } from "../admin/permissions";
-import { getConfigView, setIntegrationEnabled, setBrowserBlockedDomains, setSpaceOrigins } from "../admin/config";
+import {
+  getConfigView,
+  setIntegrationEnabled,
+  setBrowserBlockedDomains,
+  setSessionTransferEnabled,
+  setSpaceOrigins,
+} from "../admin/config";
 import { getInstanceInfo } from "../admin/instance";
 import { adminActivity, adminActivityPayload } from "../admin/activity";
 import { getConnectionStats } from "../admin/connections";
@@ -92,6 +98,11 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     scope.put<{ Body: unknown }>("/config/browser-blocked-domains", async (request, reply) => {
       const result = await setBrowserBlockedDomains(adminActor(request), request.body);
       if (!result.ok) return reply.status(result.status).send({ error: result.error, invalid: result.invalid });
+      return { ok: true };
+    });
+    scope.put<{ Body: unknown }>("/config/session-transfer", async (request, reply) => {
+      const result = await setSessionTransferEnabled(adminActor(request), request.body);
+      if (!result.ok) return reply.status(result.status).send({ error: result.error });
       return { ok: true };
     });
     scope.put<{ Body: unknown }>("/space-origins", async (request, reply) => {
