@@ -229,6 +229,19 @@ unrelated cookies stay. `Max-Age` and `Expires` set the expiry; `Max-Age=0` or
 a past `Expires` deletes the cookie. The row is written only when something
 changed. Cookies for any other host are dropped.
 
+Sending follows RFC 6265 too: a cookie goes only to request paths its `Path`
+matches, longer paths first. A `Set-Cookie` without `Path` gets the request's
+directory as its path (`/api/session` for a response to
+`/api/session/renew`), so it is kept beside a captured `Path=/` cookie of the
+same name and is not sent to `/api/x`, exactly as a browser would do.
+
+Writes to one connection's cookies never lose a newer jar: a merge and a full
+store (capture, import, reconnect) take turns in one process, and across
+processes the merge only lands if the row still holds what it read (it is
+redone once on the newer row otherwise). A response to a request that was sent
+with an older jar than the one stored since (a capture landed meanwhile)
+deletes nothing.
+
 > [!WARNING] `loginUrl` must be reachable from the server
 > The login runs in Chromium on the workbench host, not on the user's machine. If
 > the service is only reachable over a VPN, the workbench host needs that VPN.
@@ -400,18 +413,23 @@ session: {
 },
 ```
 
-When a `ctx.http()` response has a status in `when.status` (default:
-`dead.status`) and, if `bodyIncludes` is set, its body contains that text, the
-server:
+When a `ctx.http()` response has a status in `when.status` and, if
+`bodyIncludes` is set, its body contains that text (without `when`: when it
+matches the whole `session.dead` rule, `redirectTo` included), the server:
 
 1. sends the refresh request to the connection's own origin (its instance, else
-   `targetDomain`) with the stored cookies and `redirect: "manual"`;
+   the default instance or `targetDomain`, port included) with the stored
+   cookies, `redirect: "manual"` and a 10 second timeout;
 2. keeps the cookies it sets, by the rules above;
 3. on a 2xx, ends any dead spell (as a fresh capture does) and retries the
    original call once with the new cookies. A streamed body is not re-sent:
    the original response is returned and the session is not marked dead.
 
-Concurrent calls on one connection share one refresh request. A refresh is not
+Concurrent calls on one connection share one refresh request (a call with no
+account named and one naming the same row share it too). When a refresh
+answers 2xx but the retried call still matches `when`, the refresh cannot cure
+that response: no refresh is sent for that connection for the next 60 seconds,
+so a run of such calls does not refresh (and re-send its body) each time. A refresh is not
 a reconnect: it types nothing, is not an attempt and does not touch the
 cooldown. If the refresh fails, or the retry still matches `session.dead`, the
 dead path runs as before (mark dead, then the recipe when there is one). The
@@ -452,7 +470,8 @@ read (connect, capture, `ctx.http()`, auto-reconnect):
   keep their path and get the instance origin;
 - `goto` and `waitUrl` paths starting with `/` resolve against the instance
   origin;
-- `session.probe.path` and `session.refresh.path` are requested on the instance host;
+- `session.probe.path` and `session.refresh.path` are requested on the instance
+  origin, port included (`https://host:8443`);
 - `reconnect.allowHosts` is unchanged (the identity provider is shared).
 
 Tools read the origin as `ctx.getConfig().instanceUrl` and build URLs from it.
@@ -460,17 +479,56 @@ A plugin without `instance`, or a connection without an instance URL, behaves
 exactly as before.
 
 **Validation.** The URL must be `https`, without `user:pass@`, and not a
-private or loopback address, the same rules as OAuth. The allow policy is
-looser than OAuth's on purpose: an OAuth instance receives the deployment's
+private or loopback address literal, the same rules as OAuth. The allow policy
+is looser than OAuth's on purpose: an OAuth instance receives the deployment's
 shared client secret, so it must be allow-listed, while a cookie instance only
 ever receives the person's own session for that host. So with
 `<PREFIX>_ALLOWED_INSTANCES` set (e.g. `GRAFANA_ALLOWED_INSTANCES`) the origin
-must be listed or be the default; with it unset any public https origin is
-accepted. Either way a host the agent browser guard refuses (the admin
-blocklist, internal names, names resolving to loopback) is refused, because
-`ctx.http()` makes server-side requests to it. The name check runs at connect
-time only, so set the allowlist when users must not reach hosts that could
-later resolve inside your network.
+must be listed or be the default; with it unset any https origin whose name
+resolves to public addresses only is accepted. An origin that is neither listed
+nor the default is resolved and refused when any address it resolves to is
+loopback, private (RFC 1918), link-local, CGNAT (100.64.0.0/10), unique local,
+unspecified, multicast or reserved, including IPv4-mapped and NAT64
+(`64:ff9b::/96`) forms of those, and a host the agent browser guard refuses
+(the admin blocklist, internal names) is refused too, because `ctx.http()`
+makes server-side requests to it.
+
+**The allowlist is the control for internal instances.** A listed origin, and
+the manifest default, skip the address checks: list a Grafana on an internal
+network in `GRAFANA_ALLOWED_INSTANCES` to use it (by name; an IP address
+literal is never accepted).
+
+The checks that need no network (shape, allowlist membership when set, browser
+blocklist) run again before every `ctx.http()` call, refresh and reconnect probe
+on a stored instance, so an allowlist or blocklist change applies to accounts
+connected before it, and an unlisted name is resolved and checked again each
+time. Residual: `fetch` resolves the name once more for the connection, so a
+DNS answer that changes between the check and the request (rebinding) is not
+caught. Set the allowlist where that matters.
+
+**Who may choose the instance.** Where a session is sent (and, on
+auto-reconnect, where the vault password is typed) is the person's decision.
+An API key or OAuth bearer may start a plain reconnect of an existing
+connection, but a connect start that names `instanceUrl`, and a capture that
+would add an account on an origin other than the default or move the one
+connection to another origin, need a portal session (`403
+PORTAL_SESSION_REQUIRED`), with the flag on or off and whatever the number of
+accounts. When a connection moves to another origin its auto-reconnect state
+for the old host (bindings, last run, cooldown, dead mark) is dropped. A
+session export of a connection on a host other than the manifest's default
+also needs a portal session.
+
+**Known limits.**
+
+- An instance sets `cookieDomains` to its own host and keeps only the origin
+  of the URL, so cookies on a parent domain (a single sign-on cookie on
+  `.example.com` shared by `grafana.example.com`) are not captured or sent for
+  that instance, and a deployment under a sub-path (`https://host/grafana`) is
+  not supported: give it its own host.
+- The one-account-per-host check at *Add account* is a check followed by an
+  insert, so two portal adds for one host started at the same moment can both
+  create a row. It needs a person racing themselves in two tabs; delete the
+  extra account.
 
 ### Several accounts
 

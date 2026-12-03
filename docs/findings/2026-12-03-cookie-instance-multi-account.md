@@ -210,3 +210,113 @@ and its `create()` with `NotAllowedError` without any of this; the hook covers
 iframe targets anyway. A person whose only sign-in is a passkey still cannot
 log in in the capture browser; they now get the site's fallback instead of a
 frozen page.
+
+## Review fixes
+
+A review of the branch found the gaps below. Each is fixed with tests unless
+it is listed under known limits.
+
+- **An agent could choose the instance (security).** `refusedWithoutPortal`
+  only gates with the flag on and two or more accounts, and the connect start
+  and capture routes take an API key. With the flag off, or with 0 or 1
+  accounts, an agent could pass `instanceUrl=https://<host it controls>`:
+  capture rewrote `config.instanceUrl` and kept the reconnect bindings, so the
+  next auto-reconnect typed the vault password into that host. Or
+  `instanceUrl=https://<a site the person is signed in to>`: capture took that
+  site's cookies from the profile, and session export (API key accepted) handed
+  them out. Now (`api/routes.ts`): a connect start that carries `instanceUrl`
+  needs a portal session (`refusedInstanceWithoutPortal`), in both flag states
+  and whatever the account count; a capture whose plan would add an account on
+  an origin other than the manifest default, or move the one row (flag off) to
+  another origin, needs one too (`planMovesInstance` in `cookie-connect.ts`,
+  `refusedPlanWithoutPortal`, on `/api/auth/cookie/:i/capture` and
+  `/api/connect/capture`). An agent can still start and capture a plain
+  reconnect of the row it has, and a first account on the default origin.
+  `POST /api/auth/plugin/:i/start` was portal-only already. When a row's origin
+  changes, `setConnectionInstanceUrl` drops `bindings`, `last`, `recipeAt` and
+  `deadAt` (`clearedAt` stays). Session export of a row whose host is not the
+  manifest default answers `403 PORTAL_SESSION_REQUIRED` to anything but a
+  portal session.
+- **Ports were dropped.** `connectionOrigin` rebuilt `https://<targetDomain>`,
+  so refresh and the reconnect probe went to `:443` for an instance on `:8443`.
+  `cookieOrigin(auth, instanceUrl)` returns the full origin: the instance, else
+  the default instance, else the `loginUrl` origin when it is on
+  `targetDomain`, else `https://targetDomain`. Used for refresh and the probe.
+  Chosen over an `origin` field on the resolved `CookieConfig` so the shared
+  manifest type does not grow a field plugins could set. The one-account check
+  compares hosts (`connectionHost`), since cookies ignore the port.
+- **The private-address check was incomplete.** `isPrivateHost` missed CGNAT,
+  NAT64 and more, and connect time only asked whether the name resolved to
+  loopback. `isPrivateAddress` (`instance-url.ts`, a `net.BlockList`) covers
+  this network, RFC 1918, CGNAT, loopback, link-local, IETF and documentation
+  ranges, benchmarking, multicast, reserved, unspecified, unique local,
+  site-local, discard, and IPv4-mapped, IPv4-compatible, NAT64 (`64:ff9b::/96`,
+  and `64:ff9b:1::/48` as private) and 6to4 forms judged by their IPv4 address.
+  `isPrivateHost` uses it for literals (OAuth and the custom-app SSRF check get
+  the wider ranges too). A cookie instance that is neither listed nor the
+  default is resolved (`dns.lookup`, all addresses) and refused if any address
+  is private or the name does not resolve. Listed origins skip it: the
+  allowlist is the documented way to use an internal instance. The sync checks
+  (shape, allowlist membership when set, browser blocklist) plus the resolve
+  run again before every `ctx.http()` call on a stored instance (once per call,
+  covering its refresh and retry), before the reconnect probe, and before a
+  recipe types anything (`HOST_NOT_ALLOWED`, no run recorded). DNS is not
+  pinned: undici is not a direct dependency of the server, and threading a
+  dispatcher with a custom `lookup` through every `fetch` was more than this
+  fix needed. Residual: a rebinding answer between the check and fetch's own
+  lookup. The error text no longer promises "any public https origin" and
+  names the allowlist.
+- **Set-Cookie without Path.** The default path made a second cookie of the same
+  name, and the header builder sent every path in stored order. Now the header
+  follows RFC 6265 5.4: only cookies whose path matches the request path, longer
+  paths first, then stored order (a replaced cookie keeps its place). A
+  `Path`-less refresh cookie set at `/api/session/renew` is not sent to `/api/x`
+  (a browser would not either) and goes before the older `Path=/` copy where
+  both match. Grafana sets `Path=/`, so its rotation is unaffected.
+- **Refresh default trigger.** Without `when`, `matchesRefresh` used
+  `dead.status` alone, so any 302 (not only the login redirect) triggered a
+  refresh and a body re-send. It now uses the full `matchesDead` predicate.
+  After a refresh that answered 2xx but whose retry still matched `when`,
+  refreshes for that row stop for 60 s (`REFRESH_HOLD_MS`, per process).
+- **Absorb raced store.** `absorbSetCookies` read, merged and wrote the row,
+  so a capture landing in between was overwritten with the old jar. Now a
+  per user+integration lock in the process is shared by `storeCookies` and
+  `absorbSetCookies`, and the merge's UPDATE is a compare-and-swap on the
+  ciphertext it read (`WHERE id = ? AND cookies = ?`; each encryption has a
+  fresh IV, so any other write changes it), redone once on a fresh read.
+  `updated_at` is in seconds, too coarse for a CAS, and no version column was
+  needed, so there is no migration. Each full store stamps `storedAt` (ms) in
+  the encrypted jar JSON; `ctx.http()` and refresh pass the `storedAt` of the
+  jar the request carried, and deletions (`Max-Age<=0`, past `Expires`) in a
+  response to an older jar than the stored one are skipped. New values from
+  such a response still land.
+- **Refresh robustness.** The refresh fetch has `AbortSignal.timeout(10_000)`.
+  The single-flight key is the resolved row id, so a call with no selection and
+  one naming the default row by id share one flight.
+- **Default row mismatch.** `getCookies` and the reconnect state used
+  `ORDER BY is_default DESC, id ASC LIMIT 1` while `getConnectionConfig` used
+  `resolveConnectionId`, which answers none for several accounts and no
+  default (flag on). Cookies, config, absorb and reconnect state now all use
+  `resolveConnectionId` (`cookieRowId`, `state.ts readRow`); the state update
+  writes by the id it read.
+- **Passkey calls could hold a target paused.** `suppressPasskeys` runs before
+  `Runtime.runIfWaitingForDebugger`; both WebAuthn calls now share a 2 s bound
+  (`__passkey.timeoutMs`), after which the target is resumed without them.
+  The real-chromium test adds get() and create() with `userVerification`
+  required, preferred and discouraged (each rejects with NotAllowedError in
+  under 2 s) and reads `WebAuthn.getCredentials` on every authenticator the
+  session added: none holds a credential.
+- **Portal add prompt.** *Add account* pre-filled `instance.default` even when
+  that host already had an account, so Continue went straight to 409. The
+  accounts list now carries `instanceHost` for cookie integrations with an
+  instance; when the default's host is taken the field starts empty with the
+  default as placeholder and Continue is disabled until a URL is typed. The
+  first connect still pre-fills.
+
+### Known limits (documented, not changed)
+
+- An instance forces `cookieDomains` to its own host and keeps only the origin
+  of the URL: parent-domain SSO cookies and sub-path deployments
+  (`https://host/app`) are not supported.
+- `assertOriginFree` is a check followed by an insert, so two portal adds for
+  one host at the same moment can create two rows. Portal-only and rare.

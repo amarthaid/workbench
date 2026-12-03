@@ -209,6 +209,12 @@ the URL, and no private or loopback address literals. The manifest's cloud defau
 always allowed — with the variable unset, it is the *only* allowed origin. This is
 what stops a shared client secret being POSTed to an attacker-chosen host.
 
+For a cookie plugin with `instance` the variable works differently: unset, any
+https origin whose name resolves to public addresses only is accepted; set, only
+listed origins and the default. Listed origins skip the private-address check,
+so the list is how an instance on an internal network is used. See
+[Per-connection instance](../plugins/auth-modes.md#per-connection-instance).
+
 New Relic's key, region, and account ID are entered per user in the portal — the
 running server never reads them from the environment. The one exception is the
 shipped verification script, below.
