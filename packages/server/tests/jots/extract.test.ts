@@ -87,6 +87,32 @@ describe("jots/extract", () => {
     await expect(run(entries)).rejects.toMatchObject({ code: "TOO_MANY_FILES" });
   });
 
+  describe("path collisions reject instead of crashing", () => {
+    // Each case used to throw EEXIST/ENOTDIR from a stream callback: an
+    // uncaught exception and a promise that never settled.
+    const cases: Array<[string, Entry[]]> = [
+      ["a file, then a file under it", [{ name: "a", content: "1" }, { name: "a/b", content: "2" }]],
+      ["a file under a path, then a file at that path", [{ name: "a/b", content: "2" }, { name: "a", content: "1" }]],
+      ["a file, then a directory entry with its name", [{ name: "a", content: "1" }, { name: "a/", type: "directory" }, { name: "z", content: "3" }]],
+      ["deeper: a file, then a file two levels under it", [{ name: "a", content: "1" }, { name: "a/b/c", content: "2" }]],
+    ];
+    for (const [label, entries] of cases) {
+      it(label, async () => {
+        const uncaught: unknown[] = [];
+        const onUncaught = (e: unknown) => uncaught.push(e);
+        process.on("uncaughtException", onUncaught);
+        try {
+          const settled = run(entries, path.join(tmp, "out"), { maxBytes: 5000, maxFiles: 10 });
+          await expect(settled).rejects.toMatchObject({ code: "BAD_ARCHIVE" });
+          await new Promise((r) => setTimeout(r, 50));
+          expect(uncaught).toEqual([]);
+        } finally {
+          process.off("uncaughtException", onUncaught);
+        }
+      });
+    }
+  });
+
   it("rejects an empty archive", async () => {
     await expect(run([])).rejects.toMatchObject({ code: "NO_FILES" });
   });

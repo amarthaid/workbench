@@ -175,6 +175,24 @@ describe("spaces/routes upload", () => {
     }
   });
 
+  it("400s an archive whose paths collide, cleans up and keeps serving", async () => {
+    await seedSpace();
+    writeSpaceFiles(tmp, "s1", { "index.html": "live", a: "file" });
+    const full = await mint({ owner: "u1", name: "s1" });
+    const r1 = await upload(full.token, [{ name: "index.html", content: "x" }, { name: "b", content: "1" }, { name: "b/c", content: "2" }]);
+    expect(r1.statusCode).toBe(400);
+    expect(r1.json()).toEqual({ error: "BAD_ARCHIVE" });
+    // A patch whose file sits under a live file.
+    const patch = await mint({ owner: "u1", name: "s1", mode: "patch" });
+    const r2 = await upload(patch.token, [{ name: "a/b", content: "2" }]);
+    expect(r2.statusCode).toBe(400);
+    expect(r2.json()).toEqual({ error: "BAD_ARCHIVE" });
+    expect(fs.readdirSync(tmp).filter((d) => d.includes(".up-"))).toEqual([]);
+    expect(fs.readFileSync(path.join(tmp, "s1", "index.html"), "utf8")).toBe("live");
+    const again = await app.inject({ method: "GET", url: `/s/s1/app/${mintSig("s1", "u1")}/` });
+    expect(again.statusCode).toBe(200);
+  });
+
   it("patch overlays, applies deletes, and keeps unmentioned files", async () => {
     await seedSpace();
     writeSpaceFiles(tmp, "s1", { "index.html": "old", "keep.js": "k", "gone.js": "g" });

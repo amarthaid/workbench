@@ -516,3 +516,22 @@ describe("jots/routes upload limits", () => {
     }
   });
 });
+
+describe("jots/routes colliding archive paths", () => {
+  it("400s, cleans up and keeps serving", async () => {
+    deployJot({ name: "live", owner: "u1", access: "public", files: [{ path: "index.html", content: "live" }, { path: "a", content: "file" }] });
+    const post = async (token: string, files: { name: string; content: string }[]) =>
+      app.inject({ method: "POST", url: `/j/upload/${token}`, payload: await tarGz(files), headers: { "content-type": "application/gzip" } });
+    const full = await mint({ owner: "u1", name: "fresh", access: "public" });
+    const r1 = await post(full.token, [{ name: "index.html", content: "x" }, { name: "b", content: "1" }, { name: "b/c", content: "2" }]);
+    expect(r1.statusCode).toBe(400);
+    expect(r1.json()).toEqual({ error: "BAD_ARCHIVE" });
+    const patch = await mint({ owner: "u1", name: "live", mode: "patch" });
+    const r2 = await post(patch.token, [{ name: "a/b", content: "2" }]);
+    expect(r2.statusCode).toBe(400);
+    expect(fs.readdirSync(tmp).filter((d) => d.includes(".up-"))).toEqual([]);
+    const again = await app.inject({ method: "GET", url: "/j/live/" });
+    expect(again.statusCode).toBe(200);
+    expect(again.body).toBe("live");
+  });
+});

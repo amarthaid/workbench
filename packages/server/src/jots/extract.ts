@@ -1,6 +1,6 @@
 import { createGunzip } from "node:zlib";
 import { extract as tarExtract } from "tar-stream";
-import { createWriteStream, mkdirSync } from "node:fs";
+import { createWriteStream, mkdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { safeRelPath } from "./paths";
@@ -63,6 +63,21 @@ export function extractTarGzToDir(
         return;
       }
       if (header.type === "directory") {
+        // Directories are created from file paths, so the entry is skipped,
+        // but one that names an already written file is a broken archive.
+        const dirRel = safeRelPath(header.name)?.replace(/\/+$/, "");
+        if (dirRel && dirRel !== ".") {
+          let clash = false;
+          try {
+            clash = !statSync(join(destDir, dirRel)).isDirectory();
+          } catch {
+            /* not there yet: fine */
+          }
+          if (clash) {
+            stream.resume();
+            return fail("BAD_ARCHIVE");
+          }
+        }
         stream.on("end", next);
         stream.resume();
         return;
@@ -79,8 +94,18 @@ export function extractTarGzToDir(
       }
       fileCount++;
       const dest = join(destDir, rel);
-      mkdirSync(dirname(dest), { recursive: true });
-      const ws = createWriteStream(dest);
+      // mkdir throws synchronously when a parent is an already written file
+      // (an entry `a`, then `a/b`). This runs in a stream callback, so an
+      // uncaught throw here would kill the process and leave the promise
+      // pending: turn it into a rejection like every other failure.
+      let ws: import("node:fs").WriteStream;
+      try {
+        mkdirSync(dirname(dest), { recursive: true });
+        ws = createWriteStream(dest);
+      } catch {
+        stream.resume();
+        return fail("BAD_ARCHIVE");
+      }
       activeWs = ws;
       ws.on("error", () => fail("BAD_ARCHIVE"));
       stream.on("error", () => fail("BAD_ARCHIVE"));
