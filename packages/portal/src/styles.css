@@ -1968,6 +1968,14 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .space-confirm-raw summary { cursor: pointer; font-size: 13px; color: var(--text-2); }
 .space-confirm-raw pre { margin-top: var(--s-8); max-height: 240px; overflow: auto; }
 
+/* Link prompt: the destination is the point, so it is the biggest thing in it. */
+.space-link-ask { margin: 0; font-size: 14px; color: var(--text-2); overflow-wrap: anywhere; }
+.space-link-dest { color: var(--text); font-weight: 600; }
+.space-link { display: grid; gap: var(--s-4); }
+.space-link-host { margin: 0; font-size: 18px; font-weight: 600; color: var(--text); overflow-wrap: anywhere; }
+.space-link-url { margin: 0; font-family: var(--mono); font-size: 12px; color: var(--text-3); overflow-wrap: anywhere; }
+.space-link-note { margin: var(--s-8) 0 0; font-size: 13px; color: var(--text-2); }
+
 /* ── Approvals (maker-checker) ───────────────────────────────────────────
    One request row, shared by Admin > Approvals, the gallery's Requests list
    and the sharing dialog. Message text is user input: it wraps and keeps its

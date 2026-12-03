@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
-import { MemoryRouter, Routes, Route } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Routes, Route } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import SpaceShell from "./SpaceShell";
 import type { SpaceDetail } from "../spaces-api";
@@ -17,7 +17,7 @@ vi.mock("../spaces-api", async (importOriginal) => {
     grantSpaceConsent: vi.fn(async () => undefined),
     revokeSpaceConsent: vi.fn(async () => undefined),
     callSpaceTool: vi.fn(async () => ({ prs: ["#1"] })),
-    fetchSpaceEmbedOrigins: vi.fn(async () => ["https://www.youtube-nocookie.com"]),
+    fetchSpaceEmbedOrigins: vi.fn(async () => ({ origins: ["https://www.youtube-nocookie.com"], link_origins: ["https://docs.example.com"] })),
     fetchSpaceKvKeys: vi.fn(async () => []),
     fetchSpaceKv: vi.fn(async () => undefined),
     putSpaceKv: vi.fn(async () => undefined),
@@ -86,16 +86,32 @@ beforeEach(() => {
   vi.mocked(fetchSpace).mockResolvedValue(space());
 });
 
-function renderShell() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderShell(qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/s/pr-timeline"]}>
         <Routes>
           <Route path="/s/:name" element={<SpaceShell />} />
           <Route path="/spaces" element={<h1>Gallery</h1>} />
+          <Route path="/apps/:name" element={<h1>App page</h1>} />
         </Routes>
       </MemoryRouter>
+    </QueryClientProvider>
+  );
+}
+
+/** The real router, on the real (jsdom) address, as the portal runs it. */
+function renderInBrowser(address: string) {
+  window.history.replaceState(null, "", address);
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <BrowserRouter>
+        <Routes>
+          <Route path="/s/:name" element={<SpaceShell />} />
+          <Route path="/spaces" element={<h1>Gallery</h1>} />
+        </Routes>
+      </BrowserRouter>
     </QueryClientProvider>
   );
 }
@@ -110,13 +126,17 @@ async function handshake() {
   const post = vi.spyOn(iframe.contentWindow!, "postMessage");
   fireEvent.load(iframe);
   expect(post).toHaveBeenCalledTimes(1);
-  const [msg, origin, transfer] = post.mock.calls[0] as unknown as [unknown, string, MessagePort[]];
-  expect(msg).toEqual({ __wb: 1, type: "port" });
+  const [msg, origin, transfer] = post.mock.calls[0] as unknown as [Record<string, unknown>, string, MessagePort[]];
+  expect(msg).toMatchObject({ __wb: 1, type: "port" });
   expect(origin).toBe("*");
   const port = transfer[0];
   ports.push(port);
   const replies = new Map<string, (r: Record<string, unknown>) => void>();
-  port.onmessage = (e: MessageEvent) => replies.get(e.data.id)?.(e.data);
+  const events: Array<Record<string, unknown>> = [];
+  port.onmessage = (e: MessageEvent) => {
+    if (e.data?.type === "event") events.push(e.data);
+    else replies.get(e.data.id)?.(e.data);
+  };
   let n = 0;
   const send = (type: string, payload?: unknown, extra: Record<string, unknown> = {}) => {
     const id = `q${++n}`;
@@ -124,7 +144,7 @@ async function handshake() {
     port.postMessage({ __wb: 1, id, type, payload, ...extra });
     return reply;
   };
-  return { iframe, post, send };
+  return { iframe, post, send, msg, events };
 }
 
 describe("SpaceShell video.open", () => {
@@ -1110,3 +1130,258 @@ describe("SpaceShell", () => {
   });
 });
 
+
+describe("SpaceShell routes", () => {
+  const settle = () => new Promise((r) => setTimeout(r, 20));
+  let originalTitle = "";
+  beforeEach(() => {
+    originalTitle = document.title;
+    document.title = "workbench";
+  });
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+    document.title = originalTitle;
+  });
+
+  it("hands the Space the route from the portal hash in the handshake", async () => {
+    renderInBrowser("/s/pr-timeline?x=1#/report/42?tab=chart");
+    const { msg } = await handshake();
+    expect(msg).toEqual({ __wb: 1, type: "port", route: "/report/42?tab=chart" });
+  });
+
+  it("hands the Space / when the address has no hash", async () => {
+    renderInBrowser("/s/pr-timeline");
+    const { msg } = await handshake();
+    expect(msg).toEqual({ __wb: 1, type: "port", route: "/" });
+  });
+
+  it("decodes what the hash had to encode", async () => {
+    renderInBrowser("/s/pr-timeline#/a%20b/caf%C3%A9");
+    const { msg } = await handshake();
+    expect(msg).toMatchObject({ route: "/a b/café" });
+  });
+
+  it("keeps the hash through the consent screen and hands it over after Approve", async () => {
+    vi.mocked(fetchSpace).mockResolvedValue(connectedSpace());
+    renderInBrowser("/s/pr-timeline#/report/7");
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(window.location.hash).toBe("#/report/7");
+    const { msg } = await handshake();
+    expect(msg).toMatchObject({ route: "/report/7" });
+  });
+
+  it("route.push adds a history entry, keeping the path and search", async () => {
+    renderInBrowser("/s/pr-timeline?x=1");
+    const { send } = await handshake();
+    const before = window.history.length;
+    expect(await send("route.push", { route: "/report/42?tab=chart" })).toMatchObject({ ok: true, result: undefined });
+    expect(window.location.pathname).toBe("/s/pr-timeline");
+    expect(window.location.search).toBe("?x=1");
+    expect(window.location.hash).toBe("#/report/42?tab=chart");
+    expect(window.history.length).toBe(before + 1);
+  });
+
+  it("route.replace updates the address without a new entry", async () => {
+    renderInBrowser("/s/pr-timeline");
+    const { send } = await handshake();
+    const before = window.history.length;
+    expect(await send("route.replace", { route: "/a b" })).toMatchObject({ ok: true });
+    expect(window.location.hash).toBe("#/a%20b");
+    expect(window.history.length).toBe(before);
+  });
+
+  it("an invalid route is INVALID_ARGS and leaves the address alone", async () => {
+    renderInBrowser("/s/pr-timeline#/keep");
+    const { send } = await handshake();
+    expect(await send("route.push", { route: "/a\u0000" })).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
+    expect(window.location.hash).toBe("#/keep");
+  });
+
+  it("turns a flood of pushes into replaces", async () => {
+    renderInBrowser("/s/pr-timeline");
+    const { send } = await handshake();
+    const before = window.history.length;
+    for (let i = 0; i < 30; i++) await send("route.push", { route: `/p${i}` });
+    expect(window.location.hash).toBe("#/p29");
+    expect(window.history.length - before).toBeLessThanOrEqual(10);
+  });
+
+  it("posts a route event on Back/Forward and on an edited address", async () => {
+    renderInBrowser("/s/pr-timeline");
+    const { events } = await handshake();
+    window.history.pushState(null, "", "/s/pr-timeline#/from/back");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    window.history.replaceState(null, "", "/s/pr-timeline#/typed");
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await settle();
+    expect(events).toEqual([
+      { __wb: 1, type: "event", name: "route", route: "/from/back" },
+      { __wb: 1, type: "event", name: "route", route: "/typed" },
+    ]);
+  });
+
+  it("does not echo the Space's own pushes, and sends one event for a popstate plus hashchange pair", async () => {
+    renderInBrowser("/s/pr-timeline");
+    const { send, events } = await handshake();
+    await send("route.push", { route: "/mine" });
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await settle();
+    expect(events).toEqual([]);
+    window.history.replaceState(null, "", "/s/pr-timeline");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await settle();
+    expect(events).toEqual([{ __wb: 1, type: "event", name: "route", route: "/" }]);
+  });
+
+  it("a hash change does not remount the Space or restart the bridge", async () => {
+    renderInBrowser("/s/pr-timeline");
+    const { iframe, post } = await handshake();
+    window.history.pushState(null, "", "/s/pr-timeline#/elsewhere");
+    window.dispatchEvent(new PopStateEvent("popstate"));
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    await settle();
+    expect(await frame()).toBe(iframe);
+    expect(iframe.isConnected).toBe(true);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Space stopped")).not.toBeInTheDocument();
+  });
+
+  it("route.title sets the tab title and the old one comes back on unmount", async () => {
+    const { unmount } = renderInBrowser("/s/pr-timeline");
+    const { send } = await handshake();
+    expect(await send("route.title", { title: "Report\u0007 42" })).toMatchObject({ ok: true, result: undefined });
+    expect(document.title).toBe("Report 42 · PR timeline");
+    expect(await send("route.title", { title: 5 })).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
+    unmount();
+    expect(document.title).toBe("workbench");
+  });
+});
+
+describe("SpaceShell link.open", () => {
+  let open: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    open = vi.spyOn(window, "open").mockImplementation(() => null);
+  });
+  afterEach(() => open.mockRestore());
+
+  const prompt = () => screen.findByRole("dialog", { name: "Open link" });
+
+  it("asks first, then opens a workbench link in this tab through the router", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("link.open", { url: "/apps/github" });
+    const dialog = await prompt();
+    expect(dialog).toHaveTextContent("Open /apps/github in this tab?");
+    expect(screen.getByTitle("PR timeline")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
+    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+    expect(await screen.findByRole("heading", { name: "App page" })).toBeInTheDocument();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("names a Space it knows instead of its path", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(["spaces"], [{ name: "sales-board", title: "Sales board" }]);
+    renderShell(qc);
+    const { send } = await handshake();
+    void send("link.open", { url: "/s/sales-board#/q3" });
+    expect(await prompt()).toHaveTextContent("Open Sales board in this tab?");
+  });
+
+  it("opens a workbench link in a new tab from the Open click when asked", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("link.open", { url: "/apps/github", newTab: true });
+    const dialog = await prompt();
+    expect(dialog).toHaveTextContent("Open /apps/github in a new tab?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
+    expect(open).toHaveBeenCalledWith(`${window.location.origin}/apps/github`, "_blank", "noopener,noreferrer");
+    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+    expect(screen.getByTitle("PR timeline")).toBeInTheDocument();
+  });
+
+  it("shows an allowed outside link's host and full address, then opens it in a new tab", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const url = "https://docs.example.com/guides/" + "deep/".repeat(30) + "page?ref=space";
+    const reply = send("link.open", { url });
+    const dialog = await prompt();
+    expect(within(dialog).getByText("docs.example.com")).toBeInTheDocument();
+    expect(within(dialog).getByTitle(url)).toHaveTextContent("...");
+    expect(dialog).toHaveTextContent("You are leaving PR timeline. Only continue if you trust this site.");
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
+    expect(open).toHaveBeenCalledWith(url, "_blank", "noopener,noreferrer");
+    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+  });
+
+  it("refuses an outside host that is not allowed, with no prompt", async () => {
+    renderShell();
+    const { send } = await handshake();
+    expect(await send("link.open", { url: "https://evil.example/x" })).toMatchObject({
+      ok: false,
+      error: { code: "LINK_NOT_ALLOWED", message: "An admin has not allowed links to evil.example." },
+    });
+    expect(screen.queryByRole("dialog", { name: "Open link" })).not.toBeInTheDocument();
+    expect(open).not.toHaveBeenCalled();
+  });
+
+  it("Cancel answers opened false and opens nothing", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("link.open", { url: "https://docs.example.com/a" });
+    fireEvent.click(within(await prompt()).getByRole("button", { name: "Cancel" }));
+    expect(await reply).toMatchObject({ ok: true, result: { opened: false } });
+    expect(open).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Open link" })).not.toBeInTheDocument();
+  });
+
+  it("Escape answers opened false", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("link.open", { url: "/apps/github" });
+    await prompt();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(await reply).toMatchObject({ ok: true, result: { opened: false } });
+  });
+
+  it("a second request answers the first one opened false and takes its place", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const first = send("link.open", { url: "/apps/github" });
+    await prompt();
+    const second = send("link.open", { url: "https://docs.example.com/b" });
+    expect(await first).toMatchObject({ ok: true, result: { opened: false } });
+    const dialogs = await screen.findAllByRole("dialog", { name: "Open link" });
+    expect(dialogs).toHaveLength(1);
+    await waitFor(() => expect(dialogs[0]).toHaveTextContent("docs.example.com"));
+    fireEvent.click(within(dialogs[0]).getByRole("button", { name: "Open" }));
+    expect(await second).toMatchObject({ ok: true, result: { opened: true } });
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it("a link to a screen of this same Space keeps it running and hands it the route", async () => {
+    renderInBrowser("/s/pr-timeline");
+    const { send, events, iframe, post } = await handshake();
+    const reply = send("link.open", { url: "/s/pr-timeline#/report/9" });
+    const dialog = await prompt();
+    expect(dialog).toHaveTextContent("Open PR timeline in this tab?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open" }));
+    expect(await reply).toMatchObject({ ok: true, result: { opened: true } });
+    await waitFor(() => expect(window.location.hash).toBe("#/report/9"));
+    await waitFor(() => expect(events).toEqual([{ __wb: 1, type: "event", name: "route", route: "/report/9" }]));
+    expect(await frame()).toBe(iframe);
+    expect(post).toHaveBeenCalledTimes(1);
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("is not a tool confirmation", async () => {
+    renderShell();
+    const { send } = await handshake();
+    void send("link.open", { url: "/apps/github" });
+    await prompt();
+    expect(screen.queryByRole("dialog", { name: "Allow this action?" })).not.toBeInTheDocument();
+  });
+});

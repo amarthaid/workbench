@@ -326,9 +326,18 @@ export async function callSpaceTool(name: string, body: SpaceCallBody): Promise<
 }
 
 /** Origins an admin has allowed for the `embed` use: the only hosts the portal's video player will show. */
-export async function fetchSpaceEmbedOrigins(): Promise<string[]> {
-  const data = await request<{ origins?: string[] }>("/api/spaces/embed-origins");
-  return data.origins ?? [];
+/** Trusted origins a Space may use from the shell: `origins` for video and embeds, `link_origins` for links. */
+export interface SpaceShellOrigins {
+  origins: string[];
+  link_origins: string[];
+}
+
+export async function fetchSpaceEmbedOrigins(): Promise<SpaceShellOrigins> {
+  const data = await request<{ origins?: string[]; link_origins?: string[] }>("/api/spaces/embed-origins");
+  return {
+    origins: Array.isArray(data.origins) ? data.origins : [],
+    link_origins: Array.isArray(data.link_origins) ? data.link_origins : [],
+  };
 }
 
 export async function fetchSpaceKvKeys(name: string): Promise<string[]> {

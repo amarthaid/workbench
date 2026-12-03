@@ -11,6 +11,7 @@
 
 import { runsAsText } from "./RunsAs";
 import { isAllowedEmbed, toEmbedUrl } from "./video";
+import { MAX_LINK_URL, classifyLink, cleanTitle, matchesOrigins, normalizeRoute, type LinkTarget } from "./links";
 import { SpaceApiError, type DelegationOff, type SpaceCallBody, type SpaceDetail, type SpaceErrorBody, type SpaceTool } from "../spaces-api";
 
 export interface FrameLike {
@@ -58,6 +59,22 @@ export interface BridgeOptions {
   embedOrigins(): Promise<string[]>;
   /** Show the portal's own player for an allowed video. A newer request replaces an open player. */
   openVideo(video: { url: string; provider: string; host: string }): void;
+  /** The route handed to the Space in the handshake (from the portal hash). Read at the first load. */
+  initialRoute(): string;
+  /** Put a route the Space asked for in the portal address. `push` adds a history entry, `replace` does not. */
+  applyRoute(route: string, mode: "push" | "replace"): void;
+  /** The tab title for the current entry, already cleaned. */
+  setTitle(title: string): void;
+  /** The portal's own origin: links to it are workbench links. */
+  portalOrigin: string;
+  /** Origins the admin has allowed for links (the `link` use). */
+  linkOrigins(): Promise<string[]>;
+  /**
+   * Show the link prompt; resolves true once the viewer pressed Open (and the
+   * link was opened from that click), false on Cancel. One prompt at a time:
+   * a newer request answers an open one false.
+   */
+  openLink(target: LinkTarget, newTab: boolean): Promise<boolean>;
   onNotConnected?(integration: string, integrationName: string): void;
   /**
    * NOT_CONNECTED on a delegated call: the owner's connection is missing.
@@ -78,11 +95,23 @@ export interface BridgeOptions {
 
 export interface SpaceBridge {
   dispose(): void;
+  /**
+   * The portal route changed without the Space asking (Back, Forward, an
+   * edited address). Sent to the Space as a `route` event unless it is the
+   * route the Space already has.
+   */
+  routeChanged(route: string): void;
 }
 
 /** More than this many confirmation requests inside the window pauses the Space. */
 export const MAX_CONFIRMATIONS = 5;
 export const CONFIRMATION_WINDOW_MS = 10_000;
+
+/** At most this many history entries per window; extra pushes become replaces. */
+export const ROUTE_PUSH_LIMIT = 10;
+export const ROUTE_PUSH_WINDOW_MS = 1_000;
+/** A push this soon after the previous push request replaces it instead (a redirect chain is one entry). */
+export const ROUTE_COALESCE_MS = 50;
 
 type Reply = { __wb: 1; id: unknown; ok: true; result: unknown } | { __wb: 1; id: unknown; ok: false; error: SpaceErrorBody };
 
@@ -138,6 +167,10 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
   let paused = false;
   let confirmTimes: number[] = [];
   let confirmChain: Promise<unknown> = Promise.resolve();
+  // The route the Space holds, as far as the shell knows: events repeat none of it.
+  let currentRoute = "/";
+  let pushTimes: number[] = [];
+  let lastPushAt = -Infinity;
 
   function onLoad() {
     if (disposed) return;
@@ -150,9 +183,10 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
       port.onmessage = (event: MessageEvent) => {
         void handle(event.data);
       };
+      currentRoute = normalizeRoute(opts.initialRoute()) ?? "/";
       // The only message ever posted to contentWindow. The Space's origin is
       // opaque, so "*" is the only target origin that reaches it.
-      target.postMessage({ __wb: 1, type: "port" }, "*", [channel.port2]);
+      target.postMessage({ __wb: 1, type: "port", route: currentRoute }, "*", [channel.port2]);
       return;
     }
     dispose();
@@ -278,6 +312,66 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     return { opened: true };
   }
 
+  function routeOf(payload: unknown): string {
+    const route = isObject(payload) ? normalizeRoute(payload.route) : null;
+    if (route === null) fail("INVALID_ARGS", "A route is text up to 1000 characters with no control characters");
+    return route;
+  }
+
+  function runRoute(payload: unknown, asked: "push" | "replace"): undefined {
+    const route = routeOf(payload);
+    let mode = asked;
+    if (asked === "push") {
+      // Pushes are coalesced and rate limited so a Space cannot flood history:
+      // the extra ones still update the address, as replaces.
+      const t = now();
+      const coalescing = t - lastPushAt < ROUTE_COALESCE_MS;
+      lastPushAt = t;
+      pushTimes = pushTimes.filter((at) => t - at < ROUTE_PUSH_WINDOW_MS);
+      if (coalescing || pushTimes.length >= ROUTE_PUSH_LIMIT) mode = "replace";
+      else pushTimes.push(t);
+    }
+    opts.applyRoute(route, mode);
+    currentRoute = route;
+    return undefined;
+  }
+
+  function runTitle(payload: unknown): undefined {
+    const title = isObject(payload) ? cleanTitle(payload.title) : null;
+    if (title === null) fail("INVALID_ARGS", "route.title needs { title } (text up to 200 characters)");
+    opts.setTitle(title);
+    return undefined;
+  }
+
+  async function runLinkOpen(payload: unknown): Promise<{ opened: boolean }> {
+    if (
+      !isObject(payload) ||
+      typeof payload.url !== "string" ||
+      payload.url.length < 1 ||
+      payload.url.length > MAX_LINK_URL ||
+      (payload.newTab !== undefined && typeof payload.newTab !== "boolean")
+    ) {
+      fail("INVALID_ARGS", "link.open needs { url, newTab? } (a workbench path or an https link, up to 2048 characters)");
+    }
+    const target = classifyLink(payload.url, opts.portalOrigin);
+    if (!target) fail("INVALID_ARGS", "Not a link a Space can open: use a workbench path or an https link");
+    if (target.kind === "outside") {
+      const allowed = await opts.linkOrigins().catch(() => [] as string[]);
+      if (!matchesOrigins(target.url, allowed)) fail("LINK_NOT_ALLOWED", `An admin has not allowed links to ${target.host}.`);
+    }
+    // An outside link always opens in a new tab, so the Space keeps running.
+    const opened = await opts.openLink(target, target.kind === "outside" ? true : payload.newTab === true);
+    return { opened: opened === true };
+  }
+
+  function routeChanged(route: string) {
+    if (disposed || !port) return;
+    const next = normalizeRoute(route) ?? "/";
+    if (next === currentRoute) return;
+    currentRoute = next;
+    port.postMessage({ __wb: 1, type: "event", name: "route", route: next });
+  }
+
   async function dispatch(type: string, payload: unknown): Promise<unknown> {
     switch (type) {
       case "call":
@@ -286,6 +380,14 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
         return opts.me();
       case "video.open":
         return runVideoOpen(payload);
+      case "route.push":
+        return runRoute(payload, "push");
+      case "route.replace":
+        return runRoute(payload, "replace");
+      case "route.title":
+        return runTitle(payload);
+      case "link.open":
+        return runLinkOpen(payload);
       case "kv.get":
         return opts.api.kvGet(keyOf(payload));
       case "kv.set": {
@@ -372,5 +474,5 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
   }
 
   opts.frame.addEventListener("load", onLoad);
-  return { dispose };
+  return { dispose, routeChanged };
 }

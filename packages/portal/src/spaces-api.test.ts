@@ -5,6 +5,7 @@ import {
   deleteSpaceKv,
   fetchSpace,
   fetchSpaceKv,
+  fetchSpaceEmbedOrigins,
   fetchSpaceKvKeys,
   fetchSpaces,
   grantSpaceConsent,
@@ -42,6 +43,19 @@ function lastCall() {
 }
 
 describe("spaces api", () => {
+  it("fetchSpaceEmbedOrigins reads both lists", async () => {
+    fetchMock.mockResolvedValue(respond(200, { origins: ["https://v.example.com"], link_origins: ["https://docs.example.com"] }));
+    expect(await fetchSpaceEmbedOrigins()).toEqual({ origins: ["https://v.example.com"], link_origins: ["https://docs.example.com"] });
+    expect(lastCall().url).toBe("/api/spaces/embed-origins");
+  });
+
+  it("fetchSpaceEmbedOrigins treats a missing list as empty (an older server)", async () => {
+    fetchMock.mockResolvedValue(respond(200, { origins: ["https://v.example.com"] }));
+    expect(await fetchSpaceEmbedOrigins()).toEqual({ origins: ["https://v.example.com"], link_origins: [] });
+    fetchMock.mockResolvedValue(respond(200, {}));
+    expect(await fetchSpaceEmbedOrigins()).toEqual({ origins: [], link_origins: [] });
+  });
+
   it("fetchSpaces lists with the portal bearer only", async () => {
     fetchMock.mockResolvedValue(respond(200, { spaces: [{ name: "a" }] }));
     expect(await fetchSpaces()).toEqual([{ name: "a" }]);
