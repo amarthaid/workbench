@@ -28,7 +28,7 @@ import { config } from "../src/config";
 import { registry } from "../src/plugins/registry";
 import { putSecret } from "../src/vault/store";
 import { getCookies, storeCookies } from "../src/auth/cookie";
-import { openTab, closeTab, closeBrowserSession, getWarmSession, ensureSession } from "../src/auth/browser-session";
+import { openTab, closeTab, closeBrowserSession, getWarmSession, ensureSession, openPrivateTab, closePrivateTab, defaultTab } from "../src/auth/browser-session";
 import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/state";
 import { fillSelector, StepError } from "../src/auth/reconnect/dom";
 import { reconnectSession, __deps } from "../src/auth/reconnect/runner";
@@ -493,6 +493,72 @@ describe.skipIf(!ENABLED)("cookie auto-reconnect against a real chromium", () =>
       await withTab(`${origin}/login`, async ({ tab }) => {
         await expect(fillSelector(tab, "text=Sign in", PW, 1_000, ["127.0.0.1"])).rejects.toBeInstanceOf(StepError);
       });
+    }, 60_000);
+  });
+
+  // A login page's navigator.credentials call opens chromium's native passkey
+  // dialog: browser UI the live view never shows and nothing can dismiss.
+  // BROWSER_DISABLE_PASSKEYS (default on) makes it fail at once in every tab
+  // the session attaches (src/auth/passkey-suppress.ts). localhost, not
+  // 127.0.0.1: an IP address is not a valid WebAuthn RP ID.
+  describe("passkey prompts fail fast instead of hanging behind hidden UI", () => {
+    const savedPorts = config.BROWSER_LOOPBACK_ALLOW_PORTS;
+    const savedFlag = config.BROWSER_DISABLE_PASSKEYS;
+    beforeEach(() => { config.BROWSER_LOOPBACK_ALLOW_PORTS = [port]; });
+    afterEach(() => {
+      config.BROWSER_LOOPBACK_ALLOW_PORTS = savedPorts;
+      config.BROWSER_DISABLE_PASSKEYS = savedFlag;
+    });
+    type T = { cdp: { send: (m: string, p?: any) => Promise<any> } };
+    const CALLS = {
+      get: `navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), timeout: 60000, userVerification: "preferred" } })`,
+      create: `navigator.credentials.create({ publicKey: { challenge: new Uint8Array(32), rp: { name: "acme" },
+        user: { id: new Uint8Array(16), name: "dev@example.com", displayName: "Test User" },
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" }, timeout: 60000 } })`,
+    };
+    /** Error name and elapsed ms of one call, or "PENDING" past capMs. */
+    const tryCall = async (tab: T, which: keyof typeof CALLS, capMs: number) => {
+      await tab.cdp.send("Page.navigate", { url: `http://localhost:${port}/login` });
+      await new Promise((r) => setTimeout(r, 800));
+      const expression = `(async () => { const t0 = performance.now();
+        const res = await Promise.race([${CALLS[which]}.then((c) => "OK:" + (c && c.type), (e) => e.name),
+          new Promise((r) => setTimeout(() => r("PENDING"), ${capMs}))]);
+        return { name: res, ms: Math.round(performance.now() - t0) }; })()`;
+      return (await tab.cdp.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true, userGesture: true })).result?.value as { name: string; ms: number };
+    };
+
+    it("default tab, agent tab and private recipe tab: get() and create() reject with NotAllowedError within 2 s", async () => {
+      config.BROWSER_DISABLE_PASSKEYS = true;
+      const u = freshUser();
+      const def = await defaultTab(u);
+      const agent = await openTab(u);
+      const priv = await openPrivateTab(u);
+      if (!agent.ok || !priv.ok) throw new Error("no tab");
+      try {
+        for (const [label, tab] of [["default", def], ["agent", agent.tab], ["private", priv.tab]] as const) {
+          for (const which of ["get", "create"] as const) {
+            const r = await tryCall(tab, which, 5_000);
+            expect(r.name, `${label} ${which}`).toBe("NotAllowedError");
+            expect(r.ms, `${label} ${which}`).toBeLessThan(2_000);
+          }
+        }
+      } finally {
+        await closeTab(u, agent.tab.id);
+        await closePrivateTab(u, priv.tab.id);
+        await closeBrowserSession(u);
+      }
+    }, 60_000);
+
+    it("flag off: get() is still pending after 3 s (the hang this prevents)", async () => {
+      config.BROWSER_DISABLE_PASSKEYS = false;
+      const u = freshUser();
+      try {
+        const r = await tryCall(await defaultTab(u), "get", 3_000);
+        expect(r.name).toBe("PENDING");
+      } finally {
+        await closeBrowserSession(u);
+      }
     }, 60_000);
   });
 

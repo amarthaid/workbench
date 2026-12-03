@@ -134,6 +134,15 @@ export const configSchema = z.object({
         .map((x) => Number(x.trim()))
         .filter((n) => Number.isInteger(n) && n > 0 && n < 65536)
     ),
+  // Turn off chromium's native passkey (WebAuthn) dialog in every tab and
+  // give each page an empty virtual authenticator, so a login page's
+  // navigator.credentials.get/create fails at once (NotAllowedError) and the
+  // site offers its password path. The native dialog is browser UI: the live
+  // view never shows it and nothing can dismiss it (src/auth/passkey-suppress.ts).
+  BROWSER_DISABLE_PASSKEYS: z
+    .enum(["true", "false", "1", "0"])
+    .default("true")
+    .transform((v) => v === "true" || v === "1"),
   BROWSER_AUDIO_ENABLED: z
     .enum(["true", "false", "1", "0"])
     .default("false")

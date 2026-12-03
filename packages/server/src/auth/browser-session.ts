@@ -348,7 +348,7 @@ async function startSession(userId: string): Promise<WarmSession> {
       session.netGuard = await installBrowserNetGuard(browser, {
         isPrivate: (id) => session.privateIds.has(id),
         markPrivate: (id) => { session.privateIds.add(id); },
-      });
+      }, { suppressPasskeys: config.BROWSER_DISABLE_PASSKEYS });
     } catch (e) {
       // No guard, no browser: an agent tab must never run unguarded.
       try { spawned.proc.kill(); } catch { /* noop */ }

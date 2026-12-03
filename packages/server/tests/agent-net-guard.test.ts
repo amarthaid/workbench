@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { config } from "../src/config";
 import { installBrowserNetGuard, isBlockedAgentRequest, createDnsResolver, __netGuard } from "../src/auth/agent-net-guard";
+import { suppressPasskeys, PASSKEY_AUTHENTICATOR_OPTIONS } from "../src/auth/passkey-suppress";
 import { isAgentNavigableUrl, registerDebugPort, unregisterDebugPort } from "../src/auth/browser-url";
 
 // Fake CDP client: records frames, lets the test fire events.
@@ -226,6 +227,105 @@ describe("installBrowserNetGuard", () => {
     });
     await flush();
     expect(f.frames).toContainEqual({ method: "Page.navigate", params: { url: "about:blank" }, sessionId: "S0" });
+  });
+});
+
+describe("passkey suppression", () => {
+  const hooks = () => {
+    const priv = new Set<string>(["RECIPE"]);
+    return { priv, hooks: { isPrivate: (id: string) => priv.has(id), markPrivate: (id: string) => { priv.add(id); } } };
+  };
+  const ENABLE = { method: "WebAuthn.enable", params: { enableUI: false } };
+  const ADD = { method: "WebAuthn.addVirtualAuthenticator", params: { options: { ...PASSKEY_AUTHENTICATOR_OPTIONS } } };
+  const methods = (f: ReturnType<typeof fakeCdp>, sid: string) => f.frames.filter((x) => x.sessionId === sid).map((x) => x.method);
+
+  it("the authenticator holds no credential, simulates presence and always fails user verification", () => {
+    expect(PASSKEY_AUTHENTICATOR_OPTIONS).toEqual({
+      protocol: "ctap2", transport: "internal", hasResidentKey: true, hasUserVerification: true,
+      isUserVerified: false, automaticPresenceSimulation: true,
+    });
+  });
+
+  it("every page and iframe target (agent, popup, private recipe, frames) is covered before it is resumed", async () => {
+    const f = fakeCdp();
+    await installBrowserNetGuard(f.cdp, hooks().hooks, { suppressPasskeys: true });
+    f.emit("Target.attachedToTarget", { sessionId: "S1", targetInfo: { type: "page", targetId: "AGENT", url: "about:blank" }, waitingForDebugger: true });
+    f.emit("Target.attachedToTarget", { sessionId: "SP", targetInfo: { type: "page", targetId: "POP", openerId: "AGENT" }, waitingForDebugger: true });
+    f.emit("Target.attachedToTarget", { sessionId: "SR", targetInfo: { type: "page", targetId: "RECIPE" }, waitingForDebugger: true });
+    await flush();
+    f.emit("Target.attachedToTarget", { sessionId: "SF", targetInfo: { type: "iframe", targetId: "F1" }, waitingForDebugger: true }, "S1");
+    f.emit("Target.attachedToTarget", { sessionId: "SRF", targetInfo: { type: "iframe", targetId: "RF" }, waitingForDebugger: true }, "SR");
+    await flush();
+    for (const sid of ["S1", "SP", "SR", "SF", "SRF"]) {
+      const m = methods(f, sid);
+      expect(m, sid).toContain("WebAuthn.enable");
+      expect(m.indexOf("WebAuthn.enable"), sid).toBeLessThan(m.indexOf("WebAuthn.addVirtualAuthenticator"));
+      expect(m.indexOf("WebAuthn.addVirtualAuthenticator"), sid).toBeLessThan(m.indexOf("Runtime.runIfWaitingForDebugger"));
+    }
+    expect(f.frames).toContainEqual({ ...ENABLE, sessionId: "S1" });
+    expect(f.frames).toContainEqual({ ...ADD, sessionId: "S1" });
+    // The private recipe tab is still not intercepted: only the passkey calls and the resume.
+    expect(methods(f, "SR")).toEqual(["WebAuthn.enable", "WebAuthn.addVirtualAuthenticator", "Runtime.runIfWaitingForDebugger"]);
+  });
+
+  it("the tab that already exists at install (the default tab) is covered", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    let installed = false;
+    f.cdp.send = async (m: string, p: any = {}, s?: string) => {
+      const r = await send(m, p, s);
+      if (m === "Target.setAutoAttach" && !s && !installed) {
+        installed = true;
+        f.emit("Target.attachedToTarget", { sessionId: "S0", targetInfo: { type: "page", targetId: "T0", url: "about:blank" }, waitingForDebugger: false });
+      }
+      return r;
+    };
+    await installBrowserNetGuard(f.cdp, hooks().hooks, { suppressPasskeys: true });
+    expect(methods(f, "S0")).toEqual(expect.arrayContaining(["WebAuthn.enable", "WebAuthn.addVirtualAuthenticator"]));
+  });
+
+  it("workers and other target types get no passkey calls", async () => {
+    const f = fakeCdp();
+    await installBrowserNetGuard(f.cdp, hooks().hooks, { suppressPasskeys: true });
+    f.emit("Target.attachedToTarget", { sessionId: "S1", targetInfo: { type: "page", targetId: "AGENT" }, waitingForDebugger: true });
+    await flush();
+    f.emit("Target.attachedToTarget", { sessionId: "SW", targetInfo: { type: "worker", targetId: "W1" }, waitingForDebugger: true }, "S1");
+    f.emit("Target.attachedToTarget", { sessionId: "SS", targetInfo: { type: "service_worker", targetId: "SW1" }, waitingForDebugger: true });
+    await flush();
+    for (const sid of ["SW", "SS"]) expect(methods(f, sid).filter((m) => m.startsWith("WebAuthn.")), sid).toEqual([]);
+  });
+
+  it("a WebAuthn failure is swallowed: the target is still guarded and resumed, never closed", async () => {
+    const f = fakeCdp();
+    const send = f.cdp.send;
+    f.cdp.send = async (m: string, p: any = {}, s?: string) => {
+      if (m.startsWith("WebAuthn.")) { f.frames.push({ method: m, params: p, sessionId: s }); throw new Error("'WebAuthn.enable' wasn't found"); }
+      return send(m, p, s);
+    };
+    await installBrowserNetGuard(f.cdp, hooks().hooks, { suppressPasskeys: true });
+    f.emit("Target.attachedToTarget", { sessionId: "S1", targetInfo: { type: "page", targetId: "AGENT" }, waitingForDebugger: true });
+    await flush();
+    expect(methods(f, "S1")).toEqual(["Fetch.enable", "Target.setAutoAttach", "WebAuthn.enable", "Runtime.runIfWaitingForDebugger"]);
+    expect(f.frames.find((x) => x.method === "Target.closeTarget")).toBeUndefined();
+  });
+
+  it("flag off (the default for the guard): no WebAuthn call at all", async () => {
+    for (const opts of [undefined, { suppressPasskeys: false }]) {
+      const f = fakeCdp();
+      await installBrowserNetGuard(f.cdp, hooks().hooks, opts);
+      f.emit("Target.attachedToTarget", { sessionId: "S1", targetInfo: { type: "page", targetId: "AGENT" }, waitingForDebugger: true });
+      f.emit("Target.attachedToTarget", { sessionId: "SR", targetInfo: { type: "page", targetId: "RECIPE" }, waitingForDebugger: true });
+      await flush();
+      expect(f.frames.filter((x) => x.method.startsWith("WebAuthn."))).toEqual([]);
+    }
+  });
+
+  it("suppressPasskeys resolves true on success and false (never rejects) on failure", async () => {
+    const f = fakeCdp();
+    expect(await suppressPasskeys(f.cdp, "S9")).toBe(true);
+    expect(f.frames).toEqual([{ ...ENABLE, sessionId: "S9" }, { ...ADD, sessionId: "S9" }]);
+    const failing = { send: async () => { throw new Error("target closed"); } };
+    expect(await suppressPasskeys(failing, "S9")).toBe(false);
   });
 });
 
