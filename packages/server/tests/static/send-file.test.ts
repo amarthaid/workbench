@@ -133,6 +133,14 @@ describe("static/send-file ranges", () => {
     expect(all.headers["content-range"]).toBe("bytes 0-19/20");
   });
 
+  it("416 carries no cache-control, ETag or Last-Modified", async () => {
+    const res = await get("/f/clip.mp4", { range: "bytes=99-" });
+    expect(res.statusCode).toBe(416);
+    expect(res.headers["cache-control"]).toBeUndefined();
+    expect(res.headers["etag"]).toBeUndefined();
+    expect(res.headers["last-modified"]).toBeUndefined();
+  });
+
   it("416 with bytes */size for unsatisfiable ranges", async () => {
     for (const range of ["bytes=20-", "bytes=25-30", "bytes=-0"]) {
       const res = await get("/f/clip.mp4", { range });

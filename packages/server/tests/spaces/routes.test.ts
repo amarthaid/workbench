@@ -350,6 +350,28 @@ describe("spaces/routes streaming, ranges and caching", () => {
     expect(age).toBeGreaterThan(590);
   });
 
+  it("a 416 is private, no-store with no validators", async () => {
+    const sig = mintSig("s1", "u1");
+    const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/app.js`, headers: { range: "bytes=999999-" } });
+    expect(res.statusCode).toBe(416);
+    expect(res.headers["cache-control"]).toBe("private, no-store");
+    expect(res.headers["etag"]).toBeUndefined();
+    expect(res.headers["last-modified"]).toBeUndefined();
+  });
+
+  it.skipIf(process.getuid?.() === 0)("a file that stats but cannot be opened is a 404 with no-store", async () => {
+    const p = path.join(tmp, "s1", "app.js");
+    fs.chmodSync(p, 0o000);
+    try {
+      const res = await app.inject({ method: "GET", url: `/s/s1/app/${mintSig("s1", "u1")}/app.js` });
+      expect(res.statusCode).toBe(404);
+      expect(res.headers["cache-control"]).toBe("private, no-store");
+      expect(res.headers["etag"]).toBeUndefined();
+    } finally {
+      fs.chmodSync(p, 0o644);
+    }
+  });
+
   it("answers a matching If-None-Match with 304", async () => {
     const sig = mintSig("s1", "u1");
     const url = `/s/s1/app/${sig}/explainer.mp4`;

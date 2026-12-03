@@ -13,7 +13,10 @@ import type { FastifyReply, FastifyRequest } from "fastify";
 
 export interface SendFileOptions {
   contentType: string;
-  /** Sent on 200, 206 and 304 when given; left unset otherwise. */
+  /**
+   * Sent on 200, 206 and 304 only, when given. Every other answer (416, and the
+   * null return the caller turns into a 404) keeps whatever the caller set.
+   */
   cacheControl?: string;
   /**
    * Send Last-Modified and honour If-Modified-Since (default true). Off for
@@ -121,11 +124,14 @@ export function sendFile(
   const mtimeSeconds = Math.floor(stat.mtimeMs / 1000);
   const lastModified = new Date(mtimeSeconds * 1000).toUTCString();
 
-  reply.header("content-type", opts.contentType);
+  // Validators and caching only for an answer that carries (or confirms) the
+  // file: 200, 206, 304. A 416 is not something to cache.
+  const success = (): void => {
+    reply.header("etag", etag);
+    if (useLastModified) reply.header("last-modified", lastModified);
+    if (opts.cacheControl) reply.header("cache-control", opts.cacheControl);
+  };
   reply.header("accept-ranges", "bytes");
-  reply.header("etag", etag);
-  if (useLastModified) reply.header("last-modified", lastModified);
-  if (opts.cacheControl) reply.header("cache-control", opts.cacheControl);
 
   const headers = req.headers;
   const inm = headers["if-none-match"];
@@ -139,6 +145,7 @@ export function sendFile(
   }
   if (notModified) {
     fs.closeSync(fd);
+    success();
     return reply.code(304).send();
   }
 
@@ -159,6 +166,8 @@ export function sendFile(
     return reply.code(416).send();
   }
 
+  success();
+  reply.header("content-type", opts.contentType);
   const start = range ? range.start : 0;
   const end = range ? range.end : stat.size - 1;
   const length = stat.size === 0 ? 0 : end - start + 1;

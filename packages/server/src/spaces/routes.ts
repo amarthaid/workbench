@@ -254,7 +254,9 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     // resolveInside is string arithmetic; a symlink in the tree would pass it.
     if (!realpathInside(dir, target)) return notFound(reply);
     const type = contentType(target);
-    setSpaceHeaders(reply, spaceCacheControl(type, sig));
-    return sendFile(req, reply, target, { contentType: type }) ?? notFound(reply);
+    // no-store until sendFile decides on 200, 206 or 304: a 404 or 416 must
+    // not be cached.
+    setSpaceHeaders(reply);
+    return sendFile(req, reply, target, { contentType: type, cacheControl: spaceCacheControl(type, sig) }) ?? notFound(reply);
   });
 }
