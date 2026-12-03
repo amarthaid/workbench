@@ -65,8 +65,9 @@ import { getConnectionConfig } from "../src/auth/tokens";
 import { __resetRefreshState } from "../src/auth/cookie-refresh";
 import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/state";
 import { planCookieConnect, commitCookieConnect, CookieConnectError } from "../src/auth/cookie-connect";
-import { __deps as instanceDeps } from "../src/auth/cookie-instance";
+import { __deps as instanceDeps, __resetInstanceDnsCache } from "../src/auth/cookie-instance";
 import { createContext } from "../src/plugins/context";
+import { getWarmSession } from "../src/auth/browser-session";
 import { reconnectSession, __deps as runnerDeps, __resetRunMemory } from "../src/auth/reconnect/runner";
 import { selectAccount } from "../src/mcp/account-select";
 
@@ -132,6 +133,7 @@ for (const backend of backends) {
       h.tabUrl = null;
       instanceDeps.isBlockedRequest = async () => false;
       instanceDeps.lookupAll = async () => ["93.184.215.14"];
+      __resetInstanceDnsCache();
       runnerDeps.GOTO_SETTLE_MS = 0;
       __resetRunMemory();
       __resetRefreshState();
@@ -465,6 +467,7 @@ for (const backend of backends) {
 
     describe("non-default port", () => {
       beforeEach(() => fresh(true));
+
       const OPS = "https://ops-grafana.example.org:8443";
       const withRefresh = {
         ...auth,
@@ -522,6 +525,68 @@ for (const backend of backends) {
         process.env.GRAFANA_ALLOWED_INSTANCES = UAT;
         expect((await ctx.http(`${UAT}/api/search`)).status).toBe(200);
         expect(fetchMock).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    describe("a transient DNS failure is not a refusal", () => {
+      beforeEach(() => fresh(true));
+      const eaiAgain = async (): Promise<string[]> => {
+        throw Object.assign(new Error("temporary failure"), { code: "EAI_AGAIN" });
+      };
+
+      it("ctx.http answers INSTANCE_DNS_UNAVAILABLE and sends nothing; the next call looks up again", async () => {
+        const { uat } = await twoAccounts();
+        fetchMock.mockResolvedValue(new Response("ok", { status: 200 }));
+        const ctx = await createContext(U, I, { connectionId: uat });
+        instanceDeps.lookupAll = eaiAgain;
+        const err = await ctx.http(`${UAT}/api/search`).catch((e: Error) => e);
+        expect(String(err)).toMatch(/^Error: INSTANCE_DNS_UNAVAILABLE/);
+        expect(String(err)).not.toMatch(/INSTANCE_NOT_ALLOWED|private/);
+        expect(fetchMock).not.toHaveBeenCalled();
+        instanceDeps.lookupAll = async () => ["93.184.215.14"];
+        expect((await ctx.http(`${UAT}/api/search`)).status).toBe(200);
+      });
+
+      it("before the recipe: no credential is typed, no run or cooldown is recorded, a later try runs", async () => {
+        const { uat } = await twoAccounts();
+        runnerDeps.probe = async () => 200;
+        instanceDeps.lookupAll = eaiAgain;
+        expect(await reconnectSession(U, I, { connectionId: uat })).toEqual({ ok: false, reason: "INSTANCE_DNS_UNAVAILABLE" });
+        expect(h.navigated).toEqual([]);
+        const st = await getReconnectState(U, I, { connectionId: uat });
+        expect(st.deadAt).toBeTypeOf("number");
+        expect(st.last).toBeUndefined();
+        expect(st.recipeAt).toBeUndefined();
+        instanceDeps.lookupAll = async () => ["93.184.215.14"];
+        expect(await reconnectSession(U, I, { connectionId: uat })).toEqual({ ok: true });
+        expect(h.navigated).toEqual([`${UAT}/login`]);
+      });
+
+      it("in the fast path: the probe could not be sent, so the recipe does not run", async () => {
+        const { uat } = await twoAccounts();
+        vi.mocked(getWarmSession).mockReturnValueOnce({} as never);
+        let probes = 0;
+        runnerDeps.probe = async () => {
+          probes++;
+          return 200;
+        };
+        instanceDeps.lookupAll = eaiAgain;
+        expect(await reconnectSession(U, I, { connectionId: uat })).toEqual({ ok: false, reason: "INSTANCE_DNS_UNAVAILABLE" });
+        expect(h.captured).toEqual(["uat-grafana.example.org"]);
+        expect(probes).toBe(0);
+        expect(h.navigated).toEqual([]);
+        const st = await getReconnectState(U, I, { connectionId: uat });
+        expect(st.last).toBeUndefined();
+        expect(st.recipeAt).toBeUndefined();
+      });
+
+      it("ENOTFOUND is a refusal: HOST_NOT_ALLOWED before the recipe", async () => {
+        const { uat } = await twoAccounts();
+        instanceDeps.lookupAll = async () => {
+          throw Object.assign(new Error("nx"), { code: "ENOTFOUND" });
+        };
+        expect(await reconnectSession(U, I, { connectionId: uat })).toEqual({ ok: false, reason: "HOST_NOT_ALLOWED" });
+        expect(h.navigated).toEqual([]);
       });
     });
 

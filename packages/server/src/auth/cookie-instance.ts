@@ -133,7 +133,18 @@ export const __deps = {
   },
 };
 
-export type InstanceCheck = { ok: true; origin: string; vouched: boolean } | { ok: false; error: string };
+/**
+ * Why a request to an instance may not go. INSTANCE_NOT_ALLOWED is policy
+ * (shape, allowlist, blocklist, private address, a name that does not exist).
+ * INSTANCE_DNS_UNAVAILABLE is a lookup that failed for another reason
+ * (EAI_AGAIN, a timeout): nothing is known about the host, so the caller may
+ * retry and must not treat it as a verdict.
+ */
+export type InstanceRefusal = { code: "INSTANCE_NOT_ALLOWED" | "INSTANCE_DNS_UNAVAILABLE"; error: string };
+
+export type InstanceCheck =
+  | { ok: true; origin: string; vouched: boolean }
+  | { ok: false; error: string; code?: InstanceRefusal["code"] };
 
 function invalidShape(integration: string): string {
   const prefix = envVarPrefix(integration);
@@ -175,43 +186,98 @@ export function checkCookieInstanceSync(integration: string, auth: CookieConfig,
   return { ok: true, origin, vouched };
 }
 
+/** Lookup errors that answer the question: the name has no address. */
+const DEFINITIVE_LOOKUP_CODES = new Set(["ENOTFOUND", "ENODATA"]);
+
 /**
  * Resolve a host and refuse it when any address it resolves to is not public
  * unicast (isPrivateAddress: loopback, private, link-local, CGNAT, unique
  * local, NAT64 or IPv4-mapped forms of those, unspecified, multicast,
- * reserved). Null when it may be used, else the error. A name that does not
- * resolve is refused.
+ * reserved). Null when it may be used. A name that does not exist
+ * (ENOTFOUND, ENODATA) is refused; any other lookup failure is
+ * INSTANCE_DNS_UNAVAILABLE.
  */
-export async function privateResolutionError(host: string): Promise<string | null> {
+export async function privateResolutionError(host: string): Promise<InstanceRefusal | null> {
   let addrs: string[];
   try {
     addrs = await __deps.lookupAll(host);
-  } catch {
-    return `Instance host does not resolve: ${host}`;
+  } catch (e) {
+    const code = (e as { code?: unknown } | null)?.code;
+    if (typeof code === "string" && DEFINITIVE_LOOKUP_CODES.has(code)) {
+      return { code: "INSTANCE_NOT_ALLOWED", error: `Instance host does not resolve: ${host}` };
+    }
+    // Only a plain error code goes into the message, never a resolver's text.
+    const shown = typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? ` (${code})` : "";
+    return { code: "INSTANCE_DNS_UNAVAILABLE", error: `Instance host could not be looked up right now${shown}: ${host}. Try again shortly.` };
   }
-  if (!addrs.length) return `Instance host does not resolve: ${host}`;
+  if (!addrs.length) return { code: "INSTANCE_NOT_ALLOWED", error: `Instance host does not resolve: ${host}` };
   if (addrs.some((a) => isPrivateAddress(a))) {
-    return `Instance host resolves to a private or internal address: ${host}. List it in the integration's _ALLOWED_INSTANCES to use an internal instance.`;
+    return {
+      code: "INSTANCE_NOT_ALLOWED",
+      error: `Instance host resolves to a private or internal address: ${host}. List it in the integration's _ALLOWED_INSTANCES to use an internal instance.`,
+    };
   }
   return null;
 }
 
+/** How long a resolve verdict is reused before a request: allowed, refused. */
+export const DNS_ALLOWED_TTL_MS = 60_000;
+export const DNS_REFUSED_TTL_MS = 10_000;
+const DNS_CACHE_MAX = 1000;
+
+// Per host, in this process. Only verdicts are kept: a transient lookup
+// failure is never cached, so the next call looks up again. Entries end by
+// TTL alone; the sync checks (allowlist, blocklist) are not cached and run on
+// every call, so a policy change still applies at once.
+const dnsVerdicts = new Map<string, { refusal: InstanceRefusal | null; until: number }>();
+
+/** Test seam: forget every cached resolve verdict. */
+export function __resetInstanceDnsCache(): void {
+  dnsVerdicts.clear();
+}
+
+async function cachedResolutionError(host: string, now = Date.now()): Promise<InstanceRefusal | null> {
+  const hit = dnsVerdicts.get(host);
+  if (hit && hit.until > now) return hit.refusal;
+  if (hit) dnsVerdicts.delete(host);
+  const refusal = await privateResolutionError(host);
+  if (refusal?.code === "INSTANCE_DNS_UNAVAILABLE") return refusal;
+  if (dnsVerdicts.size >= DNS_CACHE_MAX) {
+    const t = Date.now();
+    for (const [k, v] of dnsVerdicts) if (v.until <= t) dnsVerdicts.delete(k);
+    // Still full: drop the oldest insertions (Map keeps insertion order).
+    for (const k of dnsVerdicts.keys()) {
+      if (dnsVerdicts.size < DNS_CACHE_MAX) break;
+      dnsVerdicts.delete(k);
+    }
+  }
+  dnsVerdicts.set(host, { refusal, until: Date.now() + (refusal ? DNS_REFUSED_TTL_MS : DNS_ALLOWED_TTL_MS) });
+  return refusal;
+}
+
 /**
  * Before a server-side request to a connection's stored instance: the sync
- * checks again, and for an origin no admin vouched for, the resolve-and-check.
- * Null when the request may go, else the error. A row without an instance (or
- * a manifest without `instance`) is the manifest's own host: nothing to check.
+ * checks again, and for an origin no admin vouched for, the resolve-and-check
+ * (its verdict cached per host: DNS_ALLOWED_TTL_MS when allowed,
+ * DNS_REFUSED_TTL_MS when refused, a transient failure not at all). Null when
+ * the request may go. A row without an instance (or a manifest without
+ * `instance`) is the manifest's own host: nothing to check.
  *
  * Residual: fetch resolves the name again, so a DNS answer that flips between
- * this lookup and the connection (rebinding) is not caught. The allowlist is
- * the control where that matters.
+ * this lookup and the connection (rebinding) is not caught, and an allowed
+ * verdict is reused for up to DNS_ALLOWED_TTL_MS. The allowlist is the control
+ * where that matters.
  */
-export async function instanceRequestError(integration: string, auth: CookieConfig, instanceUrl: string | undefined | null): Promise<string | null> {
+export async function instanceRequestError(
+  integration: string,
+  auth: CookieConfig,
+  instanceUrl: string | undefined | null
+): Promise<InstanceRefusal | null> {
   if (!auth.instance || !instanceUrl) return null;
   const check = checkCookieInstanceSync(integration, auth, instanceUrl);
-  if (!check.ok) return check.error;
+  if (!check.ok) return { code: "INSTANCE_NOT_ALLOWED", error: check.error };
   if (check.vouched) return null;
-  return privateResolutionError(new URL(check.origin).hostname);
+  return cachedResolutionError(new URL(check.origin).hostname.toLowerCase());
 }
 
 /**
@@ -242,7 +308,9 @@ export async function validateCookieInstance(
   if (await __deps.isBlockedRequest(`${check.origin}/`)) {
     return { ok: false, error: `Instance host is not reachable from the browser: ${host}` };
   }
-  const err = await privateResolutionError(host);
-  if (err) return { ok: false, error: err };
+  // Connect time always looks up afresh (no cache): it is rare, and the
+  // verdict decides what gets stored.
+  const refusal = await privateResolutionError(host);
+  if (refusal) return { ok: false, error: refusal.error, code: refusal.code };
   return check;
 }

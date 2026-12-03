@@ -33,7 +33,11 @@ async function rowsWithConfig(userId: string, integration: string): Promise<Arra
 
 async function checkedInstance(integration: string, auth: CookieConfig, raw: string | undefined): Promise<string> {
   const check = await validateCookieInstance(integration, auth, raw);
-  if (!check.ok) throw new CookieConnectError(400, "INVALID_INSTANCE", check.error);
+  if (!check.ok) {
+    // A lookup that failed for a transient reason says nothing about the host: retryable, not a refusal.
+    if (check.code === "INSTANCE_DNS_UNAVAILABLE") throw new CookieConnectError(503, "INSTANCE_DNS_UNAVAILABLE", check.error);
+    throw new CookieConnectError(400, "INVALID_INSTANCE", check.error);
+  }
   return check.origin;
 }
 

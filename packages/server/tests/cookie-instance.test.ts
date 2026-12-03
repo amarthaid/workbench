@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { CookieConfig } from "@a-workbench/shared";
 import {
   resolveCookieAuth,
@@ -8,6 +8,9 @@ import {
   cookieOrigin,
   instanceRequestError,
   __deps,
+  __resetInstanceDnsCache,
+  DNS_ALLOWED_TTL_MS,
+  DNS_REFUSED_TTL_MS,
 } from "../src/auth/cookie-instance";
 import { isPrivateAddress, isPrivateHost } from "../src/auth/instance-url";
 import { resetSettingsForTest, setSettingsForTest } from "../src/settings/instance-settings";
@@ -153,6 +156,7 @@ describe("validateCookieInstance", () => {
     delete process.env[ENV];
     __deps.isBlockedRequest = async () => false;
     dns.clear();
+    __resetInstanceDnsCache();
     __deps.lookupAll = async (host) => {
       const a = dns.get(host);
       if (a) return a;
@@ -253,15 +257,102 @@ describe("validateCookieInstance", () => {
     expect(await instanceRequestError("grafana", withInstance, "https://uat.example.org")).toBeNull();
     // An allowlist set later refuses rows stored before it.
     process.env[ENV] = "https://payments.example.org";
-    expect(await instanceRequestError("grafana", withInstance, "https://uat.example.org")).toContain("GRAFANA_ALLOWED_INSTANCES");
+    expect((await instanceRequestError("grafana", withInstance, "https://uat.example.org"))?.error).toContain("GRAFANA_ALLOWED_INSTANCES");
     delete process.env[ENV];
     // So does a later blocklist entry.
     setSettingsForTest({ browser_blocked_domains: ["example.org"] });
-    expect(await instanceRequestError("grafana", withInstance, "https://uat.example.org")).toContain("blocked");
+    expect((await instanceRequestError("grafana", withInstance, "https://uat.example.org"))?.error).toContain("blocked");
     resetSettingsForTest();
-    // A name that now resolves privately (rebinding at rest) is refused.
+    // A name that now resolves privately (rebinding at rest) is refused once
+    // the cached "allowed" verdict has run out.
     dns.set("uat.example.org", ["100.64.0.9"]);
-    expect(await instanceRequestError("grafana", withInstance, "https://uat.example.org")).toContain("private");
+    __resetInstanceDnsCache();
+    expect(await instanceRequestError("grafana", withInstance, "https://uat.example.org")).toMatchObject({
+      code: "INSTANCE_NOT_ALLOWED",
+      error: expect.stringContaining("private"),
+    });
+  });
+
+  describe("resolve verdict cache before a request", () => {
+    afterEach(() => vi.useRealTimers());
+
+    it("reuses an allowed verdict for DNS_ALLOWED_TTL_MS, then looks up again", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      let lookups = 0;
+      __deps.lookupAll = async () => {
+        lookups++;
+        return lookups === 1 ? ["93.184.215.14"] : ["10.0.0.7"];
+      };
+      const url = "https://uat.example.org";
+      expect(await instanceRequestError("grafana", withInstance, url)).toBeNull();
+      expect(await instanceRequestError("grafana", withInstance, url)).toBeNull();
+      expect(lookups).toBe(1);
+      vi.setSystemTime(Date.now() + DNS_ALLOWED_TTL_MS + 1);
+      expect((await instanceRequestError("grafana", withInstance, url))?.code).toBe("INSTANCE_NOT_ALLOWED");
+      expect(lookups).toBe(2);
+    });
+
+    it("reuses a refused verdict for the shorter DNS_REFUSED_TTL_MS", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      expect(DNS_REFUSED_TTL_MS).toBeLessThan(DNS_ALLOWED_TTL_MS);
+      let lookups = 0;
+      __deps.lookupAll = async () => {
+        lookups++;
+        return lookups === 1 ? ["10.0.0.7"] : ["93.184.215.14"];
+      };
+      const url = "https://uat.example.org";
+      expect((await instanceRequestError("grafana", withInstance, url))?.code).toBe("INSTANCE_NOT_ALLOWED");
+      expect((await instanceRequestError("grafana", withInstance, url))?.code).toBe("INSTANCE_NOT_ALLOWED");
+      expect(lookups).toBe(1);
+      vi.setSystemTime(Date.now() + DNS_REFUSED_TTL_MS + 1);
+      expect(await instanceRequestError("grafana", withInstance, url)).toBeNull();
+      expect(lookups).toBe(2);
+    });
+
+    it("the sync checks still run on a cached host: an allowlist set later applies at once", async () => {
+      const url = "https://uat.example.org";
+      expect(await instanceRequestError("grafana", withInstance, url)).toBeNull();
+      process.env[ENV] = "https://payments.example.org";
+      expect((await instanceRequestError("grafana", withInstance, url))?.error).toContain(ENV);
+    });
+
+    it("a transient lookup failure is INSTANCE_DNS_UNAVAILABLE, not a policy refusal, and is not cached", async () => {
+      let lookups = 0;
+      __deps.lookupAll = async () => {
+        lookups++;
+        if (lookups === 1) throw Object.assign(new Error("temporary failure"), { code: "EAI_AGAIN" });
+        return ["93.184.215.14"];
+      };
+      const url = "https://uat.example.org";
+      const first = await instanceRequestError("grafana", withInstance, url);
+      expect(first?.code).toBe("INSTANCE_DNS_UNAVAILABLE");
+      expect(first?.error).toContain("EAI_AGAIN");
+      expect(first?.error).not.toContain("private");
+      expect(first?.error).not.toContain("not allowed");
+      expect(await instanceRequestError("grafana", withInstance, url)).toBeNull();
+      expect(lookups).toBe(2);
+    });
+
+    it("ENOTFOUND and ENODATA are a refusal (the name does not exist)", async () => {
+      for (const code of ["ENOTFOUND", "ENODATA"]) {
+        __resetInstanceDnsCache();
+        __deps.lookupAll = async () => {
+          throw Object.assign(new Error("nx"), { code });
+        };
+        expect(await instanceRequestError("grafana", withInstance, "https://uat.example.org"), code).toMatchObject({
+          code: "INSTANCE_NOT_ALLOWED",
+          error: expect.stringContaining("does not resolve"),
+        });
+      }
+    });
+  });
+
+  it("connect time: a transient lookup failure is retryable, not an invalid instance", async () => {
+    __deps.lookupAll = async () => {
+      throw Object.assign(new Error("temporary failure"), { code: "EAI_AGAIN" });
+    };
+    const r = await validateCookieInstance("grafana", withInstance, "https://uat.example.org");
+    expect(r).toMatchObject({ ok: false, code: "INSTANCE_DNS_UNAVAILABLE" });
   });
 
   it("an integration without instance support takes no instance URL", async () => {

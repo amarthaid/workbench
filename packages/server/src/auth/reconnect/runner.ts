@@ -5,7 +5,7 @@ import { readSecretValue, touchUsed } from "../../vault/store";
 import { openPrivateTab, closePrivateTab, getWarmSession, captureLiveCookies, pressKey, type PageHandle } from "../browser-session";
 import { storeCookies, getCookies, hasValidCookies, isCookieExpired, type CookieData, type CookieSel } from "../cookie";
 import { getReconnectState, updateReconnectState, getConnectionConfigObject, type ReconnectState } from "./state";
-import { resolveCookieAuth, instanceUrlFromConfig, cookieOrigin, instanceRequestError } from "../cookie-instance";
+import { resolveCookieAuth, instanceUrlFromConfig, cookieOrigin, instanceRequestError, type InstanceRefusal } from "../cookie-instance";
 import { clickSelector, fillSelector, waitForSelector, waitForUrl, currentUrl, StepError, type ReconnectReason } from "./dom";
 import { mayOwnBrowser } from "./affinity";
 import { isConnectInProgress } from "./connect-lock";
@@ -17,7 +17,13 @@ const CRED_RE = /\{\{cred:([a-z0-9_]+)\}\}/g;
 
 export type ReconnectOutcome =
   | { ok: true }
-  | { ok: false; reason: ReconnectReason | "COOLDOWN" | "BUSY" | "NOT_OWNER" | "NO_RECIPE"; step?: number };
+  | {
+      ok: false;
+      // INSTANCE_DNS_UNAVAILABLE: the instance host could not be looked up for a
+      // transient reason. Nothing ran and nothing is recorded: retry later.
+      reason: ReconnectReason | "COOLDOWN" | "BUSY" | "NOT_OWNER" | "NO_RECIPE" | "INSTANCE_DNS_UNAVAILABLE";
+      step?: number;
+    };
 
 type RecipeAuth = CookieConfig & Required<Pick<CookieConfig, "session" | "reconnect">>;
 
@@ -108,7 +114,7 @@ export async function reconnectSession(userId: string, integration: string, sel?
   // The probe is a server-side request: to the instance's full origin (port
   // kept), and only while the instance still passes the checks.
   const origin = cookieOrigin(manifestAuth, instanceUrl);
-  const probeAllowed = async () => !(await instanceRequestError(integration, manifestAuth, instanceUrl));
+  const refusal = () => instanceRequestError(integration, manifestAuth, instanceUrl);
   // Keyed by host, not connection id: one account per host is the model, and
   // a host survives an agent deleting and re-importing the row, so the
   // in-memory cooldown copy still holds. Without an instance the host is the
@@ -116,7 +122,7 @@ export async function reconnectSession(userId: string, integration: string, sel?
   const key = `${userId}:${integration}:${auth.targetDomain.toLowerCase()}`;
   let p = locks.get(key);
   if (!p) {
-    p = attempt(userId, integration, auth, key, sel, { origin, probeAllowed });
+    p = attempt(userId, integration, auth, key, sel, { origin, refusal });
     locks.set(key, p);
     // .finally() chains a second promise; swallow its rejection or a failed
     // run becomes an unhandled rejection.
@@ -200,15 +206,23 @@ function cookieHeaderFor(cookies: { name: string; value: string }[]): string {
 interface ProbeTarget {
   /** The connection's origin, port included (cookieOrigin). */
   origin: string;
-  /** False when the stored instance no longer passes the instance checks. */
-  probeAllowed: () => Promise<boolean>;
+  /** Why the stored instance may not be reached now (instanceRequestError), or null. */
+  refusal: () => Promise<InstanceRefusal | null>;
 }
 
-async function probeAlive(auth: RecipeAuth, cookies: { name: string; value: string }[], target: ProbeTarget): Promise<boolean> {
+/**
+ * "alive" or "dead" from the probe; "refused" when the instance checks stop
+ * the request; "dns" when its host could not be looked up for a transient
+ * reason (nothing is known about the session).
+ */
+type ProbeResult = "alive" | "dead" | "refused" | "dns";
+
+async function probeAlive(auth: RecipeAuth, cookies: { name: string; value: string }[], target: ProbeTarget): Promise<ProbeResult> {
   const probe = auth.session.probe!;
-  if (!(await target.probeAllowed())) return false;
+  const refusal = await target.refusal();
+  if (refusal) return refusal.code === "INSTANCE_DNS_UNAVAILABLE" ? "dns" : "refused";
   const status = await __deps.probe(`${target.origin}${probe.path}`, cookieHeaderFor(cookies));
-  return probe.alive.includes(status);
+  return probe.alive.includes(status) ? "alive" : "dead";
 }
 
 // Swallowed side-effect failures are logged by code only: an error message
@@ -251,11 +265,19 @@ async function attempt(
     // and probe fall through to the recipe; a commit failure is a failure.
     if (auth.session.probe && getWarmSession(userId)) {
       let live: CookieData | null = null;
+      let dnsDown = false;
       try {
         const data = await withDeadline(capture(), deadline, run);
-        if (data.cookies.length && (await withDeadline(probeAlive(auth, data.cookies, target), deadline, run))) live = data;
+        if (data.cookies.length) {
+          const probed = await withDeadline(probeAlive(auth, data.cookies, target), deadline, run);
+          if (probed === "alive") live = data;
+          dnsDown = probed === "dns";
+        }
       } catch { /* fall through to the recipe */ }
       if (live) return await commit(userId, integration, live, started, undefined, sel);
+      // The probe never left: the profile's session may well be alive. Typing
+      // a credential now would be a guess, so nothing runs and nothing counts.
+      if (dnsDown) return dnsUnavailable(userId, integration, sel);
     }
 
     // The cooldown holds the RECIPE (it types credentials), not the fast path
@@ -267,8 +289,11 @@ async function attempt(
     }
 
     // An instance the allowlist or blocklist no longer accepts gets no
-    // credential typed into it. Nothing ran: no recipe run is recorded.
-    if (!(await target.probeAllowed())) {
+    // credential typed into it. Nothing ran: no recipe run is recorded. A
+    // transient lookup failure is not a verdict either way: retry later.
+    const refusal = await target.refusal();
+    if (refusal?.code === "INSTANCE_DNS_UNAVAILABLE") return dnsUnavailable(userId, integration, sel);
+    if (refusal) {
       await updateReconnectState(userId, integration, { deadAt: Date.now() }, sel);
       return { ok: false, reason: "HOST_NOT_ALLOWED" };
     }
@@ -324,7 +349,7 @@ async function attempt(
     const data = await withDeadline(capture(), deadline, run);
     if (!data.cookies.length) throw new StepError("NO_COOKIES");
     if (auth.session.probe) {
-      if (!(await withDeadline(probeAlive(auth, data.cookies, target), deadline, run))) throw new StepError("PROBE_FAILED");
+      if ((await withDeadline(probeAlive(auth, data.cookies, target), deadline, run)) !== "alive") throw new StepError("PROBE_FAILED");
     } else {
       const href = await withDeadline(currentUrl(page), deadline, run);
       if (!href || href.startsWith(auth.loginUrl)) throw new StepError("PROBE_FAILED");
@@ -349,6 +374,16 @@ async function attempt(
   } finally {
     await closeOnce();
   }
+}
+
+/**
+ * The instance host could not be looked up (transient). Keep the session
+ * marked dead so the next call tries again, but record no attempt: no `last`,
+ * no `recipeAt`, nothing in this process's run memory, so no cooldown.
+ */
+async function dnsUnavailable(userId: string, integration: string, sel: CookieSel | undefined): Promise<ReconnectOutcome> {
+  await updateReconnectState(userId, integration, { deadAt: Date.now() }, sel);
+  return { ok: false, reason: "INSTANCE_DNS_UNAVAILABLE" };
 }
 
 function stepTimeout(step: ReconnectStep): number {

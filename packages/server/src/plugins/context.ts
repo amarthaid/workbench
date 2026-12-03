@@ -174,8 +174,9 @@ export async function createContext(
         // A stored instance is checked again before any request leaves: an
         // allowlist or blocklist change applies to rows stored before it, and a
         // name no admin vouched for must still resolve to public addresses only.
-        const instanceErr = await instanceRequestError(integration, integrationConfig.auth, instanceUrl);
-        if (instanceErr) throw new Error(`INSTANCE_NOT_ALLOWED: ${instanceErr}`);
+        // INSTANCE_DNS_UNAVAILABLE (a transient lookup failure) is retryable, not a policy block.
+        const refusal = await instanceRequestError(integration, integrationConfig.auth, instanceUrl);
+        if (refusal) throw new Error(`${refusal.code}: ${refusal.error}`);
 
         // Keep what the upstream sets, like a browser jar: only cookies for
         // this connection's own hosts, merged into this connection's row.
