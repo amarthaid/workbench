@@ -1,7 +1,7 @@
 import fs from "fs";
 import path from "path";
 import { z } from "zod";
-import { validateCookieRecipe } from "@a-workbench/shared";
+import { validateCookieRecipe, validateCookieRefresh } from "@a-workbench/shared";
 import type { CookieConfig } from "@a-workbench/shared";
 import { config } from "../config";
 import { registry, PluginTool } from "./registry";
@@ -93,6 +93,18 @@ export function stripInvalidRecipe(manifest: { name: string; auth: { type: strin
   if (errs.length) {
     console.warn(`[plugins] ${manifest.name}: reconnect recipe disabled — ${errs.join("; ")}`);
     delete auth.reconnect;
+  }
+  // session.refresh is checked on its own: a broken refresh block is dropped
+  // without touching a valid recipe (calls then go straight to the dead path).
+  let refreshErrs: string[];
+  try {
+    refreshErrs = validateCookieRefresh(auth);
+  } catch (e) {
+    refreshErrs = [`validator error: ${e instanceof Error ? e.message : String(e)}`];
+  }
+  if (refreshErrs.length && auth.session) {
+    console.warn(`[plugins] ${manifest.name}: session refresh disabled: ${refreshErrs.join("; ")}`);
+    delete auth.session.refresh;
   }
 }
 

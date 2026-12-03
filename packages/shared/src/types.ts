@@ -154,6 +154,25 @@ export interface CookieSessionConfig {
   probe?: { path: string; alive: number[] };
   /** A ctx.http response matching this means the session is dead. */
   dead: { status: number[]; redirectTo?: string };
+  /**
+   * Lightweight session renewal tried before the dead/reconnect path, e.g.
+   * Grafana's token rotation. When a ctx.http response matches `when`, the
+   * server sends this request on the connection's own origin with the same
+   * cookies, keeps the cookies it sets, and on a 2xx retries the call once.
+   */
+  refresh?: CookieSessionRefresh;
+}
+
+export interface CookieSessionRefresh {
+  /** Default "GET". */
+  method?: "GET" | "POST";
+  /** Path on the connection's origin; must start with "/". */
+  path: string;
+  /**
+   * Which responses trigger it. `status` defaults to session.dead.status;
+   * `bodyIncludes`, when given, must also appear in the response body text.
+   */
+  when?: { status?: number[]; bodyIncludes?: string };
 }
 
 export interface CookieReconnectConfig {
