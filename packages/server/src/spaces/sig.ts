@@ -48,3 +48,13 @@ export function verifySig(name: string, sig: string, nowMs: number = Date.now())
   if (exp <= nowMs) return null;
   return userId;
 }
+
+/**
+ * The expiry (ms since epoch) written in a sig, without verifying it. Only for
+ * a sig that verifySig has already accepted: the file route uses it to keep a
+ * cached file from outliving the URL that fetched it.
+ */
+export function sigExpiresAt(sig: string): number | null {
+  const expText = Buffer.from(sig.split(".")[0] ?? "", "base64url").toString("utf8");
+  return /^\d{1,16}$/.test(expText) ? Number(expText) : null;
+}

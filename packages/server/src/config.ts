@@ -151,8 +151,13 @@ export const configSchema = z.object({
   JOTS_MAX_FILES: z.coerce.number().int().positive().default(1000),
   JOTS_UPLOAD_TTL_SECONDS: z.coerce.number().int().positive().default(300),
   // Where Space files live. Default: `spaces/` next to the SQLite file, like
-  // JOTS_DIR. Spaces reuse the JOTS_MAX_* limits and the upload TTL.
+  // JOTS_DIR. Spaces reuse the jot upload TTL.
   SPACES_DIR: z.string().optional(),
+  // Space upload limits, applied like JOTS_MAX_* (per file and to the whole
+  // decompressed bundle, again to a patch's merged tree). Larger than the jot
+  // cap so a Space can ship a short explainer video.
+  SPACES_MAX_BYTES: z.coerce.number().int().positive().default(52_428_800),
+  SPACES_MAX_FILES: z.coerce.number().int().positive().default(1000),
   // The agent file workspace. Its own mount, deliberately: RWX on a shared PVC
   // solves visibility between pods, not capacity, and a growing per-user tree
   // sharing a volume with tokens.db is

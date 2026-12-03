@@ -9,7 +9,8 @@ import { extractTarGzToDir, JotExtractError } from "../jots/extract";
 import { spacesRoot } from "./dir";
 import { consume } from "./pending";
 import { getSpace, isValidSpaceName, spaceDir, touchSpace, walkFiles } from "./store";
-import { verifySig } from "./sig";
+import { sigExpiresAt, verifySig } from "./sig";
+import { realpathInside, sendFile, withTrailingSlash } from "../static/send-file";
 import { SDK_SOURCE } from "./sdk";
 import { getSettings } from "../settings/instance-settings";
 import type { SpaceOrigin, SpaceOriginUse } from "../settings/space-origins";
@@ -96,6 +97,36 @@ function setSpaceHeaders(reply: FastifyReply, cacheControl = "private, no-store"
   reply.header("cache-control", cacheControl);
 }
 
+/** At most this long in the browser cache for a Space's media, images and fonts. */
+export const SPACE_FILE_MAX_AGE_SECONDS = 3600;
+
+// Types that only change when their bytes do and are worth keeping across a
+// seek or a reload: media, images, fonts and caption tracks.
+const LONG_LIVED = /^(video|audio|image|font)\/|^text\/vtt/;
+
+/**
+ * Cache-Control for one Space file.
+ * - HTML: `private, no-store`. It is the document the shell frames and carries
+ *   the CSP.
+ * - Media, images, fonts, WebVTT: `private, max-age` of an hour, or what is
+ *   left of the sig when that is less, so a cached copy never outlives the
+ *   URL that fetched it.
+ * - Everything else (scripts, styles, JSON, maps, wasm, unknown types):
+ *   `private, no-cache`. The portal keeps one sig for the life of an open
+ *   Space, so a reload inside the frame after a redeploy would otherwise get
+ *   new HTML with old code. The ETag makes the revalidation a cheap 304.
+ * See docs/findings/2026-12-03-space-file-streaming.md.
+ */
+export function spaceCacheControl(type: string, sig: string, nowMs: number = Date.now()): string {
+  if (type.startsWith("text/html")) return "private, no-store";
+  if (!LONG_LIVED.test(type)) return "private, no-cache";
+  const exp = sigExpiresAt(sig);
+  if (exp === null) return "private, no-store";
+  const left = Math.floor((exp - nowMs) / 1000);
+  if (left <= 0) return "private, no-store";
+  return `private, max-age=${Math.min(SPACE_FILE_MAX_AGE_SECONDS, left)}`;
+}
+
 function notFound(reply: FastifyReply) {
   return reply.code(404).send({ error: "Not found" });
 }
@@ -155,7 +186,7 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     }
 
     try {
-      await extractTarGzToDir(req.raw, tmpDir);
+      await extractTarGzToDir(req.raw, tmpDir, { maxBytes: config.SPACES_MAX_BYTES, maxFiles: config.SPACES_MAX_FILES });
     } catch (e) {
       discard();
       if (e instanceof JotExtractError) {
@@ -168,9 +199,9 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     if (pending.mode === "patch") {
       const merged = measureTree(tmpDir);
       const overflow =
-        merged.bytes > config.JOTS_MAX_BYTES
+        merged.bytes > config.SPACES_MAX_BYTES
           ? "TOO_LARGE"
-          : merged.files > config.JOTS_MAX_FILES
+          : merged.files > config.SPACES_MAX_FILES
             ? "TOO_MANY_FILES"
             : null;
       if (overflow) {
@@ -227,9 +258,22 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     if (stat.isDirectory()) {
       target = path.join(target, "index.html");
       if (!fs.existsSync(target)) return notFound(reply);
+      // Without the slash, the index's relative URLs would resolve against
+      // the parent. Redirect only once it is known the page would be served.
+      if (!rest.endsWith("/")) {
+        if (!realpathInside(dir, target)) return notFound(reply);
+        setSpaceHeaders(reply);
+        return reply.redirect(withTrailingSlash(req.raw.url ?? ""), 301);
+      }
     }
+    // resolveInside is string arithmetic; a symlink in the tree would pass it.
+    // Open the real path that was checked, not the requested name.
+    const real = realpathInside(dir, target);
+    if (!real) return notFound(reply);
+    const type = contentType(target);
+    // no-store until sendFile decides on 200, 206 or 304: a 404 or 416 must
+    // not be cached.
     setSpaceHeaders(reply);
-    reply.header("content-type", contentType(target));
-    return reply.send(fs.readFileSync(target));
+    return sendFile(req, reply, real, { contentType: type, cacheControl: spaceCacheControl(type, sig) }) ?? notFound(reply);
   });
 }

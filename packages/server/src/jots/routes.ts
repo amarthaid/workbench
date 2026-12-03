@@ -10,6 +10,7 @@ import { contentType } from "./mime";
 import { verifyPassword, makeToken, verifyToken, cookieName } from "./auth";
 import { consume } from "./pending";
 import { extractTarGzToDir, JotExtractError } from "./extract";
+import { realpathInside, sendFile, withTrailingSlash } from "../static/send-file";
 
 function secret(): string {
   return config.SESSION_SECRET;
@@ -75,6 +76,15 @@ function corsEnabled(manifest: Manifest | null | undefined): boolean {
 
 const CORS_METHODS = "GET, HEAD, OPTIONS";
 
+// A password jot's URL answers with the unlock page or the file depending on
+// the cookie, and its content is gated: never reuse a stored copy without
+// asking, and never across cookies. Public jots keep sending no
+// Cache-Control.
+function setPasswordJotCacheHeaders(reply: FastifyReply): void {
+  reply.header("cache-control", "private, no-cache");
+  reply.header("vary", "Cookie");
+}
+
 function setJotSecurityHeaders(reply: FastifyReply, manifest?: Manifest | null): void {
   reply.header("content-security-policy", "sandbox allow-scripts allow-forms");
   reply.header("x-content-type-options", "nosniff");
@@ -87,10 +97,26 @@ function setJotSecurityHeaders(reply: FastifyReply, manifest?: Manifest | null):
   }
 }
 
-function streamFile(reply: FastifyReply, filePath: string, manifest?: Manifest | null): void {
+// Jots have never sent Cache-Control, and still do not. Last-Modified stays
+// off too: with no Cache-Control it would let browsers (and shared caches,
+// for a password jot) start caching heuristically. The weak ETag alone adds
+// cheap revalidation (304) without changing how long anything is kept.
+function streamFile(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  jotDir: string,
+  filePath: string,
+  manifest?: Manifest | null
+): FastifyReply {
+  // resolveInside is string arithmetic; a symlink in the tree would pass it.
+  // Open the real path that was checked, not the requested name.
+  const real = realpathInside(jotDir, filePath);
+  if (!real) return reply.code(404).send("Not found");
   setJotSecurityHeaders(reply, manifest);
-  reply.header("content-type", contentType(filePath));
-  reply.send(fs.readFileSync(filePath));
+  return (
+    sendFile(req, reply, real, { contentType: contentType(filePath), lastModified: false }) ??
+    reply.code(404).send("Not found")
+  );
 }
 
 // Post-merge guard. extractTarGzToDir caps the *archive*; a patch overlays it
@@ -160,6 +186,7 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     }
     if (!manifest.hash || !verifyPassword(pw, manifest.hash)) {
       setJotSecurityHeaders(reply);
+      setPasswordJotCacheHeaders(reply);
       return reply.code(401).type("text/html; charset=utf-8").send(unlockPage(name, true));
     }
     const token = makeToken(secret(), name, manifest.hash);
@@ -216,7 +243,7 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     }
 
     try {
-      await extractTarGzToDir(req.raw, tmpDir);
+      await extractTarGzToDir(req.raw, tmpDir, { maxBytes: config.JOTS_MAX_BYTES, maxFiles: config.JOTS_MAX_FILES });
     } catch (e) {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       if (e instanceof JotExtractError) {
@@ -285,6 +312,7 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     if (!manifest) return reply.code(404).send("Not found");
 
     if (manifest.access === "password") {
+      setPasswordJotCacheHeaders(reply);
       const cookies = parseCookies(req.headers["cookie"]);
       const ok = verifyToken(secret(), name, manifest.hash ?? "", cookies[cookieName(name)]);
       if (!ok) {
@@ -312,8 +340,15 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     if (stat.isDirectory()) {
       const idx = path.join(filePath, "index.html");
       if (!fs.existsSync(idx)) return reply.code(404).send("Not found");
-      return streamFile(reply, idx, manifest);
+      // Without the slash, the index's relative URLs would resolve against
+      // the parent. Redirect only once it is known the page would be served.
+      if (!rest.endsWith("/")) {
+        if (!realpathInside(jotDir, idx)) return reply.code(404).send("Not found");
+        setJotSecurityHeaders(reply, manifest);
+        return reply.redirect(withTrailingSlash(req.raw.url ?? ""), 301);
+      }
+      return streamFile(req, reply, jotDir, idx, manifest);
     }
-    return streamFile(reply, filePath, manifest);
+    return streamFile(req, reply, jotDir, filePath, manifest);
   });
 }

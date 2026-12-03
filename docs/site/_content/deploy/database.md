@@ -53,6 +53,8 @@ bound what they hold:
 | `JOTS_MAX_BYTES` | `5242880` (5 MiB) | Per-file and total decompressed size cap on a jot upload |
 | `JOTS_MAX_FILES` | `1000` | Maximum files in one jot archive |
 | `JOTS_UPLOAD_TTL_SECONDS` | `300` | Lifetime of a single-use upload token |
+| `SPACES_MAX_BYTES` | `52428800` (50 MiB) | Per-file and total decompressed size cap on a Space upload (and on a patch's merged tree) |
+| `SPACES_MAX_FILES` | `1000` | Maximum files in one Space |
 
 Full validation details are in [environment variables](../reference/environment.md).
 

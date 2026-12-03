@@ -674,7 +674,7 @@ export function walkFiles(dir: string): SpaceFile[] {
 }
 
 export function listSpaceFiles(name: string): SpaceFile[] {
-  return walkFiles(spaceDir(name)).slice(0, config.JOTS_MAX_FILES);
+  return walkFiles(spaceDir(name)).slice(0, config.SPACES_MAX_FILES);
 }
 
 /** Delete a Space everywhere: metadata, shares, consents, KV rows, files. */

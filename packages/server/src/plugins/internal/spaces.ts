@@ -142,7 +142,7 @@ const tools: PluginTool[] = [
       "`visibility`: 'private' (only you), 'org' (any signed-in user of this workbench) or 'users' (the emails in `users`, required then). Deploying over an existing Space replaces its share list with `users` (empty if omitted); to grant or revoke one person use update_space with add_users / remove_users. " +
       "Delegated access (calls run with your connections) is turned on only by you in the portal; `delegate_access: false` turns it off, `true` is refused (DELEGATION_PORTAL_ONLY). A redeploy keeps the current setting unless the Space becomes private, which turns it off. While it is on, widening who can open the Space (to org, or adding anyone to `users`) is refused (DELEGATION_PORTAL_ONLY). The result has `delegate_access` (stored) and `delegation_active` (in effect now). " +
       "Metadata is saved at once; the files come from an upload: package your site directory as a gzip tarball and POST it to the returned uploadUrl within ~5 min, e.g. `tar czf - -C <dir> . | curl --data-binary @- -H 'Content-Type: application/gzip' <uploadUrl>`. " +
-      "The archive root must contain index.html (NO_INDEX otherwise). A new Space is not visible until its first upload lands. Names are global and creator-locked (SPACE_NAME_TAKEN); lowercase letters, digits and hyphens. Limits: <=5 MiB decompressed, <=1000 files. " +
+      "The archive root must contain index.html (NO_INDEX otherwise). A new Space is not visible until its first upload lands. Names are global and creator-locked (SPACE_NAME_TAKEN); lowercase letters, digits and hyphens. Limits: <=50 MiB decompressed by default (the returned maxBytes is the exact cap, for the bundle and any one file), <=1000 files; a short H.264 MP4 explainer fits and is streamed with seeking. " +
       HOW_TO_BUILD,
     integration: SPACES_INTEGRATION_NAME,
     effect: "write",
@@ -201,7 +201,7 @@ const tools: PluginTool[] = [
         uploadUrl: uploadUrl(token),
         token,
         expiresAt,
-        maxBytes: config.JOTS_MAX_BYTES,
+        maxBytes: config.SPACES_MAX_BYTES,
         url: spaceUrl(args.name),
       };
       const after = await getSpace(args.name);
@@ -220,7 +220,7 @@ const tools: PluginTool[] = [
       "Change a Space you own. `title`, `description`, `tools`, `visibility` and the share list apply immediately, without an upload (changing `tools` asks every viewer to approve again; `tools` replaces the whole list). " +
       "Share list: `add_users` / `remove_users` add or remove emails and leave everyone else on the list; use them to grant or revoke one person. `users` REPLACES the entire list (anyone not in it loses access); it cannot be combined with `add_users` / `remove_users`. list_spaces shows the current list. " +
       "Pass `files: true` (or a `delete` list) to also get a patch upload: the archive you upload is overlaid onto the live files, `delete` paths are removed first, and files you do not mention stay. Upload the same way as deploy_space, e.g. `tar czf - -C <dir> index.html | curl --data-binary @- -H 'Content-Type: application/gzip' <uploadUrl>`. " +
-      "Call list_space_files to see the current tree. The merged tree must fit <=5 MiB / <=1000 files and keep a root index.html. " +
+      "Call list_space_files to see the current tree. The merged tree must fit maxBytes (50 MiB by default) / <=1000 files and keep a root index.html. " +
       "`delegate_access: false` turns delegated access off; `true` is refused (DELEGATION_PORTAL_ONLY), only the owner turns it on in the portal. Changing `tools` on a delegated Space pauses delegated access until the owner confirms the new list in the portal (`delegation_suspended: true`). Setting visibility to private turns it off. While it is on, widening who can open the Space (to org, `add_users`, or a `users` list with anyone new) is refused (DELEGATION_PORTAL_ONLY); narrowing is allowed. `applied` has `delegate_access` (stored) and `delegation_active` (in effect now). " +
       "Same build rules as deploy_space: load /s/_sdk/workbench.js, call tools through workbench.call, bundle or inline every asset, no network access.",
     integration: SPACES_INTEGRATION_NAME,
@@ -350,7 +350,7 @@ const tools: PluginTool[] = [
       }
       if (args.files === true || args.delete !== undefined) {
         const { token, expiresAt } = await mint({ owner: ctx.userId, name: args.name, mode: "patch", deletes });
-        Object.assign(result, { uploadUrl: uploadUrl(token), token, expiresAt, maxBytes: config.JOTS_MAX_BYTES });
+        Object.assign(result, { uploadUrl: uploadUrl(token), token, expiresAt, maxBytes: config.SPACES_MAX_BYTES });
       }
       return result;
     },

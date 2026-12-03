@@ -268,6 +268,12 @@ cannot read the workbench's cookies or make credentialed same-origin requests to
 or `/mcp`. Responses also carry `nosniff`, `X-Frame-Options: SAMEORIGIN`, and
 `Cross-Origin-Resource-Policy: same-origin`.
 
+Files are streamed from disk with `Accept-Ranges: bytes`, so audio and video can seek,
+and carry a weak `ETag` that a browser can revalidate with `If-None-Match` (304). Public
+jots send no `Cache-Control` and no `Last-Modified`, as before. A password jot's files
+and its unlock page send `Cache-Control: private, no-cache` and `Vary: Cookie`, so a
+browser asks again before reusing a copy and a shared cache never serves one.
+
 > [!WARNING] By default, a jot cannot fetch its own data files
 > The opaque origin means same-origin `fetch` from inside a jot does not work. Pages
 > must be **self-contained**: inline the data, or embed it as a data URI. Loading
