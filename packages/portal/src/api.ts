@@ -369,7 +369,11 @@ export async function captureCookies(integration: string): Promise<{ success: bo
     method: "POST",
     headers: { ...authHeaders(), ...browserSessionHeaders() },
   });
-  if (!res.ok) throw new Error("Failed to capture cookies");
+  if (!res.ok) {
+    // The server says why (no cookies yet, that instance already has an account).
+    const detail = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(detail.error || "Failed to capture cookies");
+  }
   return res.json();
 }
 
@@ -1211,6 +1215,8 @@ export interface AccountInfo {
   remoteId: string | null;
   isDefault: boolean;
   connected: boolean;
+  /** Cookie integrations with an instance: the host this account is for. */
+  instanceHost?: string | null;
 }
 
 export class AccountApiError extends Error {
@@ -1263,16 +1269,22 @@ export async function deleteAccount(integration: string, id: number): Promise<{ 
 /** What an OAuth flow is for: a new account, or renewing one. */
 export type AccountIntent = "add" | `reconnect:${number}`;
 
-/** Start the provider flow for one account. Resolves with the consent URL to navigate to. */
+/**
+ * Start the flow for one account. OAuth resolves with the consent URL to
+ * navigate to; a cookie integration with the live view to log in through.
+ */
 export async function startAccountAuth(
   integration: string,
   intent: AccountIntent,
   instanceUrl?: string
-): Promise<{ type: "oauth2"; url: string }> {
+): Promise<Extract<StartAuthResult, { type: "oauth2" | "cookie" }>> {
   const qs = new URLSearchParams({ intent });
   if (instanceUrl) qs.set("instanceUrl", instanceUrl);
+  // A cookie integration warms the browser inside this call: route it to the
+  // replica that owns this user's chromium, as startIntegrationAuth does.
+  await ensureBrowserSessionKey();
   return accountRequest(`/api/auth/plugin/${encodeURIComponent(integration)}/start?${qs.toString()}`, {
     method: "POST",
-    headers: authHeaders(),
+    headers: { ...authHeaders(), ...browserSessionHeaders() },
   });
 }

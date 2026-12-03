@@ -260,7 +260,6 @@ export async function addAccount(
   };
   if (opts.remoteId) set.remote_id = opts.remoteId;
   if (opts.label !== undefined) set.label = opts.label;
-  const cols = Object.keys(set);
 
   const refreshExisting = async (): Promise<{ id: number; account: string; existing: boolean } | null> => {
     if (!opts.remoteId) return null;
@@ -276,7 +275,24 @@ export async function addAccount(
   const hit = await refreshExisting();
   if (hit) return hit;
 
-  const base = aliasFromLabel(opts.label);
+  return insertAccountRow(userId, integration, set, opts.label, refreshExisting);
+}
+
+/**
+ * Insert a new account row with `set` as its columns. The first account of an
+ * integration takes the alias 'default' (and becomes the default); later ones
+ * get an alias from `label`, made unique by a numeric suffix. `onLost` runs
+ * after an insert that lost a race and may return the row that won it.
+ */
+export async function insertAccountRow(
+  userId: string,
+  integration: string,
+  set: Record<string, SqlParam>,
+  label: string | null | undefined,
+  onLost?: () => Promise<{ id: number; account: string; existing: boolean } | null>
+): Promise<{ id: number; account: string; existing: boolean }> {
+  const cols = Object.keys(set);
+  const base = aliasFromLabel(label);
   for (let n = 0; n < 50; n++) {
     const first = !(await db.get("SELECT 1 AS one FROM connections WHERE user_id = ? AND integration = ?", [userId, integration]));
     const alias = first && n === 0 ? "default" : n === 0 ? base : `${base}-${n + 1}`;
@@ -294,7 +310,7 @@ export async function addAccount(
       if (row) return { id: row.id, account: alias, existing: false };
     }
     // Lost: the same identity may have just been added by a racing request.
-    const raced = await refreshExisting();
+    const raced = onLost ? await onLost() : null;
     if (raced) return raced;
   }
   throw new Error(`Could not add an account for ${integration}`);

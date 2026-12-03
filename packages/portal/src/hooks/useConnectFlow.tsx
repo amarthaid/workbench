@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import {
   startIntegrationAuth,
   startAccountAuth,
+  listAccounts,
   disconnectIntegration,
   type AccountIntent,
   type IntegrationSummary,
@@ -12,6 +13,7 @@ import CookieAuthPopup from "../components/CookieAuthPopup";
 import ApiKeyAuthModal from "../components/ApiKeyAuthModal";
 import { ConfirmDialog } from "../components/dialogs/ConfirmDialog";
 import { InstanceUrlDialog } from "../components/dialogs/InstanceUrlDialog";
+import { useAuth } from "../context/AuthContext";
 
 interface CookieAuthState {
   integration: string;
@@ -33,10 +35,12 @@ interface ApiKeyAuthState {
  */
 export function useConnectFlow() {
   const qc = useQueryClient();
+  const { user } = useAuth();
+  const multiAccount = user?.multiAccountEnabled === true;
 
   const [cookieAuth, setCookieAuth] = useState<CookieAuthState | null>(null);
   const [apiKeyAuth, setApiKeyAuth] = useState<ApiKeyAuthState | null>(null);
-  const [pendingInstance, setPendingInstance] = useState<{ integ: IntegrationSummary; intent?: AccountIntent } | null>(null);
+  const [pendingInstance, setPendingInstance] = useState<{ integ: IntegrationSummary; intent?: AccountIntent; prefill: boolean } | null>(null);
   const [pendingDisconnect, setPendingDisconnect] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -44,6 +48,8 @@ export function useConnectFlow() {
   function refresh() {
     qc.invalidateQueries({ queryKey: ["connections"] });
     qc.invalidateQueries({ queryKey: ["integrations"] });
+    // A cookie capture adds or renews an account without leaving the page.
+    qc.invalidateQueries({ queryKey: ["accounts"] });
   }
 
   /** Resolves true once the flow is handed off (redirect or auth dialog), false on failure. */
@@ -57,8 +63,9 @@ export function useConnectFlow() {
     try {
       // With an intent (add an account, or renew one) the server starts the flow
       // for that account; without one this is the legacy connect, unchanged.
+      // A reconnect never carries an instance: the account keeps its own.
       const result = intent
-        ? await startAccountAuth(integ.name, intent, instanceUrl)
+        ? await startAccountAuth(integ.name, intent, intent === "add" ? instanceUrl : undefined)
         : await startIntegrationAuth(integ.name, instanceUrl);
 
       if (result.type === "cookie") {
@@ -91,11 +98,62 @@ export function useConnectFlow() {
     }
   }
 
-  function connect(integ: IntegrationSummary, intent?: AccountIntent): Promise<boolean> {
+  /**
+   * With several accounts on, a cookie Connect/Reconnect that names no account
+   * (the page-level button, the Apps quick view) is resolved here: no account
+   * yet is an add (asks for the instance), otherwise a reconnect of the default
+   * account (asks nothing). The legacy route with a typed instance URL would
+   * otherwise renew the default account while the person logs in elsewhere.
+   */
+  async function cookieIntent(integ: IntegrationSummary): Promise<AccountIntent | null> {
+    try {
+      const { accounts } = await listAccounts(integ.name);
+      if (accounts.length === 0) return "add";
+      const def = accounts.find((a) => a.isDefault) ?? (accounts.length === 1 ? accounts[0] : undefined);
+      if (!def) {
+        setError(`Choose the ${integ.displayName || integ.name} account to reconnect in the Accounts list.`);
+        return null;
+      }
+      return `reconnect:${def.id}`;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Connect failed");
+      return null;
+    }
+  }
+
+  async function defaultInstanceTaken(integ: IntegrationSummary): Promise<boolean> {
+    const def = integ.instance?.default;
+    if (!def) return false;
+    let host: string;
+    try {
+      host = new URL(def).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+    try {
+      const { accounts } = await listAccounts(integ.name);
+      return accounts.some((a) => a.instanceHost?.toLowerCase() === host);
+    } catch {
+      return false;
+    }
+  }
+
+  async function connect(integ: IntegrationSummary, intent?: AccountIntent): Promise<boolean> {
     setError(null);
-    if (integ.instance) {
-      setPendingInstance({ integ, intent });
-      return Promise.resolve(true);
+    if (intent === undefined && multiAccount && integ.authType === "cookie" && !integ.custom) {
+      const resolved = await cookieIntent(integ);
+      if (!resolved) return false;
+      intent = resolved;
+    }
+    // A cookie account keeps the instance it was added with: renewing it
+    // opens that instance again, so there is nothing to ask.
+    const fixedInstance = integ.authType === "cookie" && intent !== undefined && intent !== "add";
+    if (integ.instance && !fixedInstance) {
+      // Adding a cookie account: when the default instance already has one,
+      // offer an empty field rather than a value that can only answer 409.
+      const prefill = !(intent === "add" && integ.authType === "cookie" && (await defaultInstanceTaken(integ)));
+      setPendingInstance({ integ, intent, prefill });
+      return true;
     }
     return start(integ, undefined, intent);
   }
@@ -126,6 +184,7 @@ export function useConnectFlow() {
         <InstanceUrlDialog
           open
           config={pendingInstance.integ.instance}
+          prefill={pendingInstance.prefill}
           onCancel={() => setPendingInstance(null)}
           onSubmit={(url) => {
             const { integ, intent } = pendingInstance;

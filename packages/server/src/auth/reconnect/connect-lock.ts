@@ -17,6 +17,37 @@ export function markConnectStarted(userId: string, now = Date.now()): void {
 
 export function markConnectEnded(userId: string): void {
   inProgress.delete(userId);
+  for (const k of pending.keys()) if (k.startsWith(`${userId}\u0000`)) pending.delete(k);
+}
+
+/**
+ * What a manual cookie connect is for, decided when it starts and read back
+ * at capture: which instance the login page was opened on, and which row the
+ * captured cookies go to. Server-side, so capture cannot be pointed at a
+ * different instance or account than the one the person logged in to.
+ * Same process and TTL as the lock above (capture runs where the browser is).
+ */
+export type CookieConnectPlan =
+  | { kind: "legacy"; instanceUrl?: string }
+  | { kind: "add"; instanceUrl?: string }
+  | { kind: "reconnect"; connectionId: number; instanceUrl?: string };
+
+const pending = new Map<string, { plan: CookieConnectPlan; expiresAt: number }>();
+const pendingKey = (userId: string, integration: string) => `${userId}\u0000${integration}`;
+
+export function setCookieConnectPlan(userId: string, integration: string, plan: CookieConnectPlan, now = Date.now()): void {
+  pending.set(pendingKey(userId, integration), { plan, expiresAt: now + CONNECT_LOCK_TTL_MS });
+}
+
+export function getCookieConnectPlan(userId: string, integration: string, now = Date.now()): CookieConnectPlan | null {
+  const k = pendingKey(userId, integration);
+  const hit = pending.get(k);
+  if (!hit) return null;
+  if (now >= hit.expiresAt) {
+    pending.delete(k);
+    return null;
+  }
+  return hit.plan;
 }
 
 export function isConnectInProgress(userId: string, now = Date.now()): boolean {

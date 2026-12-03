@@ -1,4 +1,5 @@
 import { db } from "../../db";
+import { resolveConnectionId } from "../tokens";
 
 // Auto-reconnect state rides in connections.config (JSON text) under the
 // `reconnect` key, beside whatever per-connection config the plugin already
@@ -27,27 +28,57 @@ export interface ReconnectState {
 type ConfigRead =
   | { kind: "none" } // no connection row
   | { kind: "unparsable" } // config text that is not a JSON object: never ours to rewrite
-  | { kind: "ok"; cfg: Record<string, unknown> };
+  | { kind: "ok"; cfg: Record<string, unknown>; id: number };
 
-async function readConfig(userId: string, integration: string): Promise<ConfigRead> {
-  const row = await db.get<{ config: string | null }>(
-    "SELECT config FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1",
-    [userId, integration]
-  );
+/**
+ * Which connection row holds the state. Omitted: the row resolveConnectionId
+ * picks (the default; with the flag off, else the oldest; with the flag on and
+ * several accounts but no default, none), the same row getConnectionConfig and
+ * getCookies read. A connection id pins one account of a multi-account cookie
+ * integration (each has its own reconnect state).
+ */
+export interface StateSel {
+  connectionId?: number;
+}
+
+async function readRow(userId: string, integration: string, sel?: StateSel): Promise<{ id: number; config: string | null } | undefined> {
+  if (sel?.connectionId !== undefined) {
+    return db.get<{ id: number; config: string | null }>(
+      "SELECT id, config FROM connections WHERE id = ? AND user_id = ? AND integration = ?",
+      [sel.connectionId, userId, integration]
+    );
+  }
+  const id = await resolveConnectionId(userId, integration);
+  if (id === null) return undefined;
+  return db.get<{ id: number; config: string | null }>("SELECT id, config FROM connections WHERE id = ?", [id]);
+}
+
+async function readConfig(userId: string, integration: string, sel?: StateSel): Promise<ConfigRead> {
+  const row = await readRow(userId, integration, sel);
   if (!row) return { kind: "none" };
-  if (!row.config) return { kind: "ok", cfg: {} };
+  if (!row.config) return { kind: "ok", cfg: {}, id: row.id };
   try {
     const parsed = JSON.parse(row.config) as unknown;
     return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? { kind: "ok", cfg: parsed as Record<string, unknown> }
+      ? { kind: "ok", cfg: parsed as Record<string, unknown>, id: row.id }
       : { kind: "unparsable" };
   } catch {
     return { kind: "unparsable" };
   }
 }
 
-export async function getReconnectState(userId: string, integration: string): Promise<ReconnectState> {
-  const read = await readConfig(userId, integration);
+/** The selected row's parsed config ({} when none, unparsable, or no row). */
+export async function getConnectionConfigObject(
+  userId: string,
+  integration: string,
+  sel?: StateSel
+): Promise<Record<string, unknown>> {
+  const read = await readConfig(userId, integration, sel);
+  return read.kind === "ok" ? read.cfg : {};
+}
+
+export async function getReconnectState(userId: string, integration: string, sel?: StateSel): Promise<ReconnectState> {
+  const read = await readConfig(userId, integration, sel);
   const r = read.kind === "ok" ? read.cfg.reconnect : undefined;
   return r && typeof r === "object" ? (r as ReconnectState) : {};
 }
@@ -60,9 +91,10 @@ export async function getReconnectState(userId: string, integration: string): Pr
 export async function updateReconnectState(
   userId: string,
   integration: string,
-  patch: Partial<ReconnectState>
+  patch: Partial<ReconnectState>,
+  sel?: StateSel
 ): Promise<void> {
-  const read = await readConfig(userId, integration);
+  const read = await readConfig(userId, integration, sel);
   if (read.kind !== "ok") return;
   const cfg = read.cfg;
   const prev = cfg.reconnect && typeof cfg.reconnect === "object" ? (cfg.reconnect as Record<string, unknown>) : {};
@@ -75,10 +107,13 @@ export async function updateReconnectState(
   const out = { ...cfg };
   if (Object.keys(next).length) out.reconnect = next;
   else delete out.reconnect;
-  await db.run(
-    `UPDATE connections SET config = ? WHERE id = (
-       SELECT id FROM connections WHERE user_id = ? AND integration = ? ORDER BY is_default DESC, id ASC LIMIT 1
-     )`,
-    [Object.keys(out).length ? JSON.stringify(out) : null, userId, integration]
-  );
+  const value = Object.keys(out).length ? JSON.stringify(out) : null;
+  // By the id that was read: the default row cannot move between the read and
+  // the write, and a no-default (null) selection writes nothing.
+  await db.run("UPDATE connections SET config = ? WHERE id = ? AND user_id = ? AND integration = ?", [
+    value,
+    read.id,
+    userId,
+    integration,
+  ]);
 }

@@ -85,6 +85,7 @@ vi.mock("../src/auth/tokens", () => ({
   getToken: vi.fn(() => null),
   deleteToken: vi.fn(),
   storeToken: vi.fn(),
+  getConnectionConfig: vi.fn(async () => null),
 }));
 
 vi.mock("../src/auth/cookie", async () => {
@@ -94,6 +95,7 @@ vi.mock("../src/auth/cookie", async () => {
     storeCookies: vi.fn(),
     clearReconnectFailure: vi.fn(() => Promise.resolve()),
     getCookies: vi.fn(() => null),
+    cookieRowId: vi.fn(async () => 1),
     hasValidCookies: vi.fn(() => false),
     deleteCookies: vi.fn(),
     resetBrowserProfile: vi.fn(() => Promise.resolve()),
@@ -676,6 +678,26 @@ describe("API routes", () => {
       auth: { type: "cookie" as const, loginUrl: "https://legacy.com/login", targetDomain: "legacy.com", cookieDomains: [] },
     };
 
+    it("a repeated instanceUrl (an array) is a 400 INVALID_INSTANCE_URL, not a 500, for cookie and oauth2", async () => {
+      const { navigate } = await import("../src/auth/browser-session");
+      const { buildPluginAuthUrl } = await import("../src/auth/plugin-oauth");
+      vi.mocked(navigate).mockClear();
+      vi.mocked(buildPluginAuthUrl).mockClear();
+      const app = await buildApp();
+      const qs = "?instanceUrl=" + encodeURIComponent("https://a.example.com") + "&instanceUrl=" + encodeURIComponent("https://b.example.com");
+      for (const integ of [
+        { ...mockCookieInteg, auth: { ...mockCookieInteg.auth, instance: { label: "URL", default: "https://legacy.com" } } },
+        mockOauthInteg,
+      ]) {
+        vi.spyOn(registry, "getIntegration").mockReturnValue(integ);
+        const res = await app.inject({ method: "GET", url: `/api/auth/${integ.name}${qs}`, headers: { authorization: "Bearer valid-jwt" } });
+        expect(res.statusCode, integ.name).toBe(400);
+        expect(JSON.parse(res.body).code).toBe("INVALID_INSTANCE_URL");
+      }
+      expect(navigate).not.toHaveBeenCalled();
+      expect(buildPluginAuthUrl).not.toHaveBeenCalled();
+    });
+
     it("returns oauth2 URL for oauth2 integration", async () => {
       vi.spyOn(registry, "getIntegration").mockReturnValue(mockOauthInteg);
       const app = await buildApp();
@@ -717,6 +739,51 @@ describe("API routes", () => {
       // No auto-connect on the connect path.
       expect(storeCookies).not.toHaveBeenCalled();
       expect(markConnected).not.toHaveBeenCalled();
+    });
+
+    it("cookie with instance: opens the chosen instance's login page; a bad URL opens nothing", async () => {
+      const { navigate } = await import("../src/auth/browser-session");
+      const { __deps } = await import("../src/auth/cookie-instance");
+      const realBlocked = __deps.isBlockedRequest;
+      const realLookup = __deps.lookupAll;
+      __deps.isBlockedRequest = async () => false;
+      __deps.lookupAll = async () => ["93.184.215.14"];
+      vi.mocked(navigate).mockClear();
+      vi.spyOn(registry, "getIntegration").mockReturnValue({
+        ...mockCookieInteg,
+        auth: { ...mockCookieInteg.auth, instance: { label: "URL", default: "https://legacy.com" } },
+      });
+      try {
+        const app = await buildApp();
+        const ok = await app.inject({
+          method: "GET",
+          url: "/api/auth/legacy?instanceUrl=" + encodeURIComponent("https://uat.legacy.example.org"),
+          headers: { authorization: "Bearer valid-jwt" },
+        });
+        expect(ok.statusCode).toBe(200);
+        expect(JSON.parse(ok.body).loginUrl).toBe("https://uat.legacy.example.org/login");
+        expect(vi.mocked(navigate).mock.calls.at(-1)?.[1]).toBe("https://uat.legacy.example.org/login");
+
+        vi.mocked(navigate).mockClear();
+        const bad = await app.inject({
+          method: "GET",
+          url: "/api/auth/legacy?instanceUrl=" + encodeURIComponent("http://uat.legacy.example.org"),
+          headers: { authorization: "Bearer valid-jwt" },
+        });
+        expect(bad.statusCode).toBe(400);
+        expect(JSON.parse(bad.body).code).toBe("INVALID_INSTANCE");
+        expect(navigate).not.toHaveBeenCalled();
+
+        const detail = await app.inject({
+          method: "GET",
+          url: "/api/integrations/legacy",
+          headers: { authorization: "Bearer valid-jwt" },
+        });
+        expect(JSON.parse(detail.body).instance).toEqual({ label: "URL", default: "https://legacy.com" });
+      } finally {
+        __deps.isBlockedRequest = realBlocked;
+        __deps.lookupAll = realLookup;
+      }
     });
 
     it("returns login_required + live-view info when no live cookies", async () => {

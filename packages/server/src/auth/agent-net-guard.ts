@@ -28,6 +28,7 @@ import { isIP } from "node:net";
 import { config } from "../config";
 import { isBrowserHostBlocked } from "../settings/instance-settings";
 import { effectivePort, isAllowedLoopbackPort, isInternalHost, isLoopbackAddress, isLoopbackHost } from "./browser-url";
+import { PASSKEY_TARGET_TYPES, suppressPasskeys } from "./passkey-suppress";
 
 export interface CdpLike {
   send(method: string, params?: Record<string, unknown>, sessionId?: string): Promise<unknown>;
@@ -382,6 +383,16 @@ export interface GuardHooks {
   markPrivate(targetId: string): void;
 }
 
+export interface GuardOptions {
+  /**
+   * Turn off chromium's native passkey dialog on every page and iframe target
+   * (agent, private and popup alike) before it runs, so WebAuthn calls fail
+   * fast instead of hanging behind UI the screencast cannot show
+   * (passkey-suppress.ts). Best effort: a failure never touches the target.
+   */
+  suppressPasskeys?: boolean;
+}
+
 export interface BrowserNetGuard {
   /** Stop intercepting a target now known to be private (the attach may have come first). */
   release(targetId: string): Promise<void>;
@@ -409,7 +420,7 @@ const FRAME_TYPES = new Set(["page", "iframe"]);
  * agent can reach them. A request from one that was attached before it was
  * known to be private is continued unchecked.
  */
-export async function installBrowserNetGuard(cdp: CdpLike, hooks: GuardHooks): Promise<BrowserNetGuard> {
+export async function installBrowserNetGuard(cdp: CdpLike, hooks: GuardHooks, opts: GuardOptions = {}): Promise<BrowserNetGuard> {
   const sessions = new Map<string, { targetId: string; private: boolean }>();
   const setups = new Set<Promise<void>>();
   const dns = createDnsResolver(); // this chromium's own DNS budget
@@ -487,6 +498,8 @@ export async function installBrowserNetGuard(cdp: CdpLike, hooks: GuardHooks): P
         await cdp.send("Page.navigate", { url: "about:blank" }, child).catch(() => {});
       }
     }
+    // Before it runs, so a page calling navigator.credentials on load is covered.
+    if (opts.suppressPasskeys && PASSKEY_TARGET_TYPES.has(type)) await suppressPasskeys(cdp, child);
     // Paused at creation: it has made no request before this point.
     if (p.waitingForDebugger) await cdp.send("Runtime.runIfWaitingForDebugger", {}, child).catch(() => {});
   };

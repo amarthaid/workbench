@@ -27,6 +27,7 @@ import {
   listAccounts,
   setDefaultAccount,
   renameAccountLabel,
+  getConnectionConfig,
 } from "../auth/tokens";
 import {
   storeCookies,
@@ -35,10 +36,19 @@ import {
   hasValidCookies,
   deleteCookies,
   resetBrowserProfile,
+  cookieRowId,
   CookieData,
 } from "../auth/cookie";
+import { connectionHost } from "../auth/cookie-instance";
 import { verifyConnectToken } from "../auth/connect-token";
-import { markConnectStarted, markConnectEnded } from "../auth/reconnect/connect-lock";
+import {
+  markConnectStarted,
+  markConnectEnded,
+  setCookieConnectPlan,
+  getCookieConnectPlan,
+  type CookieConnectPlan,
+} from "../auth/reconnect/connect-lock";
+import { planCookieConnect, planAuth, commitCookieConnect, planMovesInstance, CookieConnectError } from "../auth/cookie-connect";
 import { getReconnectState, updateReconnectState } from "../auth/reconnect/state";
 import { canAttemptReconnect } from "../auth/reconnect/runner";
 import { isAgentNavigableUrl } from "../auth/browser-url";
@@ -76,7 +86,7 @@ import { AccountPendingError, isRecentlyDeclined } from "../approvals/signup";
 import { getUserStatus } from "../auth/user-status";
 import { setWaitingCookie, readWaitingCookie, verifyWaitingValue, waitingRateOk, type WaitingProvider } from "../auth/waiting-cookie";
 import { listAgents, revokeAgent } from "../auth/oauth-server/agents";
-import { ensureSession, defaultTab, navigate, captureLiveCookies } from "../auth/browser-session";
+import { ensureSession, defaultTab, navigate } from "../auth/browser-session";
 import {
   auditStored,
   encodeCursor,
@@ -193,13 +203,72 @@ async function refusedWithoutPortal(
   return true;
 }
 
+const INSTANCE_PORTAL_ONLY = {
+  error: "PORTAL_SESSION_REQUIRED",
+  message: "Choosing or changing a cookie connection's instance URL is done from the portal.",
+};
+
+/**
+ * Where a cookie session is sent is a person's decision. An agent credential
+ * (API key, OAuth bearer) may start a plain reconnect of an existing row, but
+ * not name an instance URL: with one it could re-point the row at a host it
+ * controls (the next auto-reconnect types the vault password there), or at
+ * any site the person is signed in to (its cookies would be captured from the
+ * profile and exportable). Checked in every route, whatever the flag and the
+ * account count. Answers true when it already replied 403.
+ */
+async function refusedInstanceWithoutPortal(
+  request: { headers: { authorization?: string } },
+  reply: FastifyReply,
+  userId: string,
+  instanceUrl: string | undefined
+): Promise<boolean> {
+  if (!instanceUrl?.trim()) return false;
+  if (await isPortalSessionFor(request, userId)) return false;
+  reply.status(403).send(INSTANCE_PORTAL_ONLY);
+  return true;
+}
+
+/**
+ * `instanceUrl` from a query string: absent or one string. A repeated
+ * parameter (`?instanceUrl=a&instanceUrl=b` parses to an array) or anything
+ * else is a 400 INVALID_INSTANCE_URL, not a 500 from `.trim()` further down.
+ * Answers `null` when it already replied.
+ */
+function queryInstanceUrl(query: unknown, reply: FastifyReply): { value: string | undefined } | null {
+  const v = query && typeof query === "object" ? (query as Record<string, unknown>).instanceUrl : undefined;
+  if (v === undefined || typeof v === "string") return { value: v };
+  reply.status(400).send({ error: "instanceUrl must be a single string", code: "INVALID_INSTANCE_URL" });
+  return null;
+}
+
+/**
+ * Capture side of the same rule: a plan that would add an account on an
+ * origin other than the manifest default, or move the one row to another
+ * origin, is committed only by a portal session. Answers true when it replied.
+ */
+async function refusedPlanWithoutPortal(
+  request: { headers: { authorization?: string } },
+  reply: FastifyReply,
+  userId: string,
+  integration: string,
+  auth: Extract<Integration["auth"], { type: "cookie" }>,
+  plan: CookieConnectPlan
+): Promise<boolean> {
+  if (!(await planMovesInstance(userId, integration, auth, plan))) return false;
+  if (await isPortalSessionFor(request, userId)) return false;
+  reply.status(403).send(INSTANCE_PORTAL_ONLY);
+  return true;
+}
+
 /** After a cookie write: a manual reconnect by a human ends the cooldown; an agent's never does. */
 async function clearFailureIfPortal(
   request: { headers: { authorization?: string } },
   userId: string,
-  integration: string
+  integration: string,
+  sel?: { connectionId?: number }
 ): Promise<void> {
-  if (await isPortalSessionFor(request, userId)) await clearReconnectFailure(userId, integration);
+  if (await isPortalSessionFor(request, userId)) await clearReconnectFailure(userId, integration, sel);
 }
 
 /**
@@ -222,6 +291,43 @@ async function startPluginOAuth(
   // be finished by a worker that has not been updated yet (rolling deploy).
   setConnectBindingCookie(reply, integration, binding, callbackPath);
   return url;
+}
+
+/**
+ * Start a manual cookie connect: decide the plan (instance + target row), keep
+ * it for capture, and open the login page of that instance in the user's
+ * chromium. A CookieConnectError (bad instance, duplicate host, unknown
+ * account) is thrown before anything is opened.
+ */
+async function startCookieConnect(
+  userId: string,
+  integration: string,
+  auth: Extract<Integration["auth"], { type: "cookie" }>,
+  opts: { instanceUrl?: string; intent?: string } = {}
+): Promise<{ type: "cookie"; status: "login_required"; cdpProxyUrl: string; loginUrl: string }> {
+  const plan = await planCookieConnect(userId, integration, auth, opts);
+  const eff = planAuth(auth, plan);
+  // A human is now driving this chromium: auto-reconnect stands down until
+  // capture, cancel or the lock's TTL (auth/reconnect/connect-lock.ts).
+  markConnectStarted(userId);
+  setCookieConnectPlan(userId, integration, plan);
+  try {
+    const session = await defaultTab(userId);
+    await navigate(session, eff.loginUrl);
+  } catch (err) {
+    markConnectEnded(userId);
+    throw err;
+  }
+  return {
+    type: "cookie",
+    status: "login_required",
+    cdpProxyUrl: `/api/auth/cookie/${integration}/cdp`,
+    loginUrl: eff.loginUrl,
+  };
+}
+
+function sendCookieConnectError(reply: FastifyReply, err: CookieConnectError) {
+  return reply.status(err.status).send({ error: err.message, code: err.code });
 }
 
 function recipeOf(name: string) {
@@ -488,7 +594,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
           categories: i.categories,
           logo: resolveLogo(i),
           authType: i.auth.type,
-          instance: i.auth.type === "oauth2" ? i.auth.instance : undefined,
+          instance: i.auth.type === "oauth2" || i.auth.type === "cookie" ? i.auth.instance : undefined,
           apikeyFields: i.auth.type === "apikey" ? i.auth.fields : undefined,
           toolCount: registry.listToolsByIntegration(i.name).length,
           configured: isConfigured(i),
@@ -546,7 +652,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         categories: integ.categories,
         logo: resolveLogo(integ),
         authType: integ.auth.type,
-        instance: integ.auth.type === "oauth2" ? integ.auth.instance : undefined,
+        instance: integ.auth.type === "oauth2" || integ.auth.type === "cookie" ? integ.auth.instance : undefined,
         apikeyFields: integ.auth.type === "apikey" ? integ.auth.fields : undefined,
         autoReconnect: detailRecipe ? { credentials: detailRecipe.credentials ?? [] } : undefined,
         tools: registry.listToolsByIntegration(integration).map((t) => ({
@@ -617,28 +723,23 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     }
 
     if (integ.auth.type === "cookie") {
-      // A human is now driving this chromium: auto-reconnect stands down until
-      // capture, cancel or the lock's TTL (auth/reconnect/connect-lock.ts).
-      markConnectStarted(user.userId);
+      const q = queryInstanceUrl(request.query, reply);
+      if (!q) return reply;
+      const instanceUrl = q.value;
+      if (await refusedInstanceWithoutPortal(request, reply, user.userId, instanceUrl)) return reply;
       try {
-        const session = await defaultTab(user.userId);
-        await navigate(session, integ.auth.loginUrl);
+        return await startCookieConnect(user.userId, integration, integ.auth, { instanceUrl });
       } catch (err) {
-        markConnectEnded(user.userId);
+        if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
         throw err;
       }
-      return {
-        type: "cookie",
-        status: "login_required",
-        cdpProxyUrl: `/api/auth/cookie/${integration}/cdp`,
-        loginUrl: integ.auth.loginUrl,
-      };
     }
 
     if (integ.auth.type === "oauth2") {
+      const q = queryInstanceUrl(request.query, reply);
+      if (!q) return reply;
       try {
-        const { instanceUrl } = request.query as { instanceUrl?: string };
-        const url = await startPluginOAuth(reply, user.userId, integration, { instanceUrl });
+        const url = await startPluginOAuth(reply, user.userId, integration, { instanceUrl: q.value });
         return { type: "oauth2", url };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -799,16 +900,22 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
 
     if (await refusedWithoutPortal(request, reply, user.userId, integration)) return reply;
     try {
-      const data = await captureLiveCookies(user.userId, integ.auth.targetDomain, integ.auth.cookieDomains);
-      if (data.cookies.length === 0) {
-        return reply.status(400).send({ error: "No cookies captured. Complete login before capturing." });
+      // The plan made when this connect started; without one (expired, or a
+      // capture with no start) the same rules decide it now, with no new instance.
+      const plan =
+        getCookieConnectPlan(user.userId, integration) ?? (await planCookieConnect(user.userId, integration, integ.auth));
+      if (await refusedPlanWithoutPortal(request, reply, user.userId, integration, integ.auth, plan)) return reply;
+      const done = await commitCookieConnect(user.userId, integration, integ.auth, plan);
+      await clearFailureIfPortal(request, user.userId, integration, { connectionId: done.connectionId });
+      if (done.account !== undefined) {
+        await markConnected(user.userId, integration, undefined, { account: done.account, label: done.label });
+      } else {
+        await markConnected(user.userId, integration);
       }
-      await storeCookies(user.userId, integration, data);
-      await clearFailureIfPortal(request, user.userId, integration);
-      await markConnected(user.userId, integration);
       markConnectEnded(user.userId);
-      return { success: true, cookieCount: data.cookies.length };
+      return { success: true, cookieCount: done.cookieCount };
     } catch (err) {
+      if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
       const message = err instanceof Error ? err.message : String(err);
       return reply.status(400).send({ error: message });
     }
@@ -829,8 +936,21 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       if (!integ || integ.auth.type !== "cookie") {
         return reply.status(404).send({ error: "Cookie integration not found" });
       }
-      const session = await getCookies(user.userId, integration);
-      if (!session) return reply.status(404).send({ error: "No session to export. Connect the integration first." });
+      const rowId = await cookieRowId(user.userId, integration);
+      const session = rowId === null ? null : await getCookies(user.userId, integration, { connectionId: rowId });
+      if (!session || rowId === null) return reply.status(404).send({ error: "No session to export. Connect the integration first." });
+      // A row on a host other than the manifest's own holds a session for a
+      // host a person chose: only that person (portal session) may take it out.
+      const rowConfig = await getConnectionConfig(user.userId, integration, { connectionId: rowId });
+      if (
+        connectionHost(integ.auth, rowConfig) !== connectionHost(integ.auth, null) &&
+        !(await isPortalSessionFor(request, user.userId))
+      ) {
+        return reply.status(403).send({
+          error: "PORTAL_SESSION_REQUIRED",
+          message: "This session is for an instance other than the integration's default host. Export it from the portal.",
+        });
+      }
       return { integration, session };
     }
   );
@@ -864,9 +984,9 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         cookies: session.cookies,
         capturedAt: session.capturedAt ?? Math.floor(Date.now() / 1000),
       };
-      await storeCookies(user.userId, integration, data);
+      const id = await storeCookies(user.userId, integration, data);
       // Import accepts an API key: only a portal session ends the cooldown.
-      await clearFailureIfPortal(request, user.userId, integration);
+      await clearFailureIfPortal(request, user.userId, integration, { connectionId: id });
       await markConnected(user.userId, integration);
       markConnectEnded(user.userId);
       return { success: true, cookieCount: data.cookies.length };
@@ -996,18 +1116,18 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     if (!integ) return reply.status(404).send({ error: "Integration not found" });
 
     if (integ.auth.type === "cookie") {
-      markConnectStarted(user.userId);
       try {
-        const session = await defaultTab(user.userId);
-        await navigate(session, integ.auth.loginUrl);
+        // A link carries no instance: an add opens the default instance, a
+        // reconnect the account's own.
+        const started = await startCookieConnect(user.userId, payload.integration, integ.auth, { intent: rec.intent });
         return {
           type: "cookie",
           integration: payload.integration,
-          loginUrl: integ.auth.loginUrl,
-          cdpProxyUrl: `/api/auth/cookie/${payload.integration}/cdp`,
+          loginUrl: started.loginUrl,
+          cdpProxyUrl: started.cdpProxyUrl,
         };
       } catch (err) {
-        markConnectEnded(user.userId);
+        if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
         return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
       }
     }
@@ -1052,16 +1172,21 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       return reply.status(404).send({ error: "Cookie integration not found" });
     }
     try {
-      const data = await captureLiveCookies(user.userId, integ.auth.targetDomain, integ.auth.cookieDomains);
-      if (data.cookies.length === 0) {
-        return reply.status(400).send({ error: "No cookies captured. Complete login before capturing." });
+      const plan =
+        getCookieConnectPlan(user.userId, payload.integration) ??
+        (await planCookieConnect(user.userId, payload.integration, integ.auth));
+      if (await refusedPlanWithoutPortal(request, reply, user.userId, payload.integration, integ.auth, plan)) return reply;
+      const done = await commitCookieConnect(user.userId, payload.integration, integ.auth, plan);
+      await clearFailureIfPortal(request, user.userId, payload.integration, { connectionId: done.connectionId });
+      if (done.account !== undefined) {
+        await markConnected(user.userId, payload.integration, payload.connectionId, { account: done.account, label: done.label });
+      } else {
+        await markConnected(user.userId, payload.integration, payload.connectionId);
       }
-      await storeCookies(user.userId, payload.integration, data);
-      await clearFailureIfPortal(request, user.userId, payload.integration);
-      await markConnected(user.userId, payload.integration, payload.connectionId);
       markConnectEnded(user.userId);
-      return { success: true, cookieCount: data.cookies.length };
+      return { success: true, cookieCount: done.cookieCount };
     } catch (err) {
+      if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
       const message = err instanceof Error ? err.message : String(err);
       return reply.status(400).send({ error: message });
     }
@@ -1134,6 +1259,17 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     const userId = await authenticatePortal(request, reply, "Accounts are managed from the portal only.");
     if (!userId) return;
     const accounts = await listAccounts(userId, request.params.integration);
+    // A cookie integration with an instance: each account's host, so the
+    // portal can tell which instances already have an account.
+    const auth = registry.getIntegration(request.params.integration)?.auth;
+    if (auth?.type === "cookie" && auth.instance) {
+      const rows = await db.all<{ id: number; config: string | null }>(
+        "SELECT id, config FROM connections WHERE user_id = ? AND integration = ?",
+        [userId, request.params.integration]
+      );
+      const hostOf = new Map(rows.map((r) => [r.id, connectionHost(auth, r.config)]));
+      return { accounts: accounts.map((a) => ({ ...accountView(a), instanceHost: hostOf.get(a.id) ?? null })) };
+    }
     return { accounts: accounts.map(accountView) };
   });
 
@@ -1196,11 +1332,25 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       if (!config.MULTI_ACCOUNT_ENABLED) return reply.status(404).send({ error: "Not found" });
       const { integration } = request.params;
       const integ = registry.getIntegration(integration);
-      if (!integ || integ.auth.type !== "oauth2") return reply.status(404).send({ error: "OAuth integration not found" });
+      if (!integ || (integ.auth.type !== "oauth2" && integ.auth.type !== "cookie")) {
+        return reply.status(404).send({ error: "OAuth or cookie integration not found" });
+      }
       const intent = request.query.intent;
       if (!parseConnectIntent(intent)) return reply.status(400).send({ error: "intent must be add or reconnect:<id>" });
+      const q = queryInstanceUrl(request.query, reply);
+      if (!q) return reply;
+      if (integ.auth.type === "cookie") {
+        // The live view opens on this instance's login page; capture stores to
+        // the new or chosen row (auth/cookie-connect.ts).
+        try {
+          return await startCookieConnect(userId, integration, integ.auth, { instanceUrl: q.value, intent });
+        } catch (err) {
+          if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
+          return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
+        }
+      }
       try {
-        const url = await startPluginOAuth(reply, userId, integration, { instanceUrl: request.query.instanceUrl, intent });
+        const url = await startPluginOAuth(reply, userId, integration, { instanceUrl: q.value, intent });
         return { type: "oauth2", url };
       } catch (err) {
         return reply.status(503).send({ error: err instanceof Error ? err.message : String(err) });
@@ -1211,7 +1361,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
   // Bind vault entries to a recipe's credential slots. Portal session only:
   // which vault secret gets typed into a login form is a credential-routing
   // decision, so an API key / OAuth bearer (the agent's credential) is refused.
-  app.put<{ Params: { integration: string }; Body: { bindings?: unknown } }>(
+  app.put<{ Params: { integration: string }; Querystring: { connectionId?: string }; Body: { bindings?: unknown } }>(
     "/api/connections/:integration/reconnect",
     async (request, reply) => {
       const userId = await authenticatePortal(
@@ -1227,9 +1377,19 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
         return reply.status(400).send({ error: "bindings must be an object" });
       }
+      // Each account of a multi-account cookie integration keeps its own
+      // bindings; ?connectionId= names one, omitted is the default row.
+      let sel: { connectionId: number } | undefined;
+      if (request.query.connectionId !== undefined) {
+        const id = ownedAccountId(request.query.connectionId);
+        if (id === null || !(await listAccounts(userId, integration)).some((a) => a.id === id)) {
+          return reply.status(404).send({ error: "Account not found" });
+        }
+        sel = { connectionId: id };
+      }
       const declared = new Set((r.credentials ?? []).map((c) => c.key));
       const owned = new Set((await listSecrets(userId)).map((s) => s.name));
-      const current = (await getReconnectState(userId, integration)).bindings ?? {};
+      const current = (await getReconnectState(userId, integration, sel)).bindings ?? {};
       const next: Record<string, string> = { ...current };
       for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
         if (!declared.has(k)) return reply.status(400).send({ error: `Unknown credential: ${k}` });
@@ -1251,13 +1411,18 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       }
       // New bindings deserve a try on the next call: a failure recorded under
       // the old ones no longer predicts anything, so drop its cooldown.
-      const prev = await getReconnectState(userId, integration);
+      const prev = await getReconnectState(userId, integration, sel);
       const changed = JSON.stringify(prev.bindings ?? {}) !== JSON.stringify(next);
-      await updateReconnectState(userId, integration, {
-        bindings: next,
-        ...(changed ? { clearedAt: Date.now() } : {}),
-        ...(changed && prev.last && !prev.last.ok ? { last: undefined } : {}),
-      });
+      await updateReconnectState(
+        userId,
+        integration,
+        {
+          bindings: next,
+          ...(changed ? { clearedAt: Date.now() } : {}),
+          ...(changed && prev.last && !prev.last.ok ? { last: undefined } : {}),
+        },
+        sel
+      );
       return { success: true };
     }
   );

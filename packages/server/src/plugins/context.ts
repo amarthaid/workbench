@@ -1,22 +1,14 @@
 import { getToken, getConnectionConfig, listAccounts, TokenData } from "../auth/tokens";
 import { isExpiring, refreshToken } from "../auth/token-refresh";
-import { getCookies, CookieData, isCookieExpired } from "../auth/cookie";
+import { getCookies, CookieData, isCookieExpired, absorbSetCookies } from "../auth/cookie";
+import { allowedUpdates, buildCookieHeader } from "../auth/set-cookie";
+import { matchesRefresh, refreshCookieSession, refreshNotCured } from "../auth/cookie-refresh";
 import { registry } from "./registry";
 import { matchesDead } from "../auth/reconnect/dead";
 import { reconnectSession } from "../auth/reconnect/runner";
-import { getReconnectState, updateReconnectState } from "../auth/reconnect/state";
-
-function buildCookieHeader(data: CookieData, targetHost: string): string {
-  const nowSec = Math.floor(Date.now() / 1000);
-  return data.cookies
-    .filter((c) => !c.expires || c.expires >= nowSec)
-    .filter((c) => {
-      const cd = c.domain.replace(/^\./, "").toLowerCase();
-      return targetHost === cd || targetHost.endsWith("." + cd);
-    })
-    .map((c) => `${c.name}=${c.value}`)
-    .join("; ");
-}
+import { updateReconnectState } from "../auth/reconnect/state";
+import { resolveCookieAuth, instanceUrlFromConfig, cookieOrigin, instanceRequestError } from "../auth/cookie-instance";
+import { normalizeInstanceUrl } from "../auth/instance-url";
 
 // A login bounce means the upstream never processed the request, so it is
 // safe to re-send, but only a body we still hold. A stream is spent.
@@ -67,8 +59,9 @@ async function resolveAtlassianCloudId(
 }
 
 export interface CreateContextOptions {
-  // Run as this connection row instead of the default one. Never used for cookie
-  // integrations, which keep one session per person and always use the default.
+  // Run as this connection row instead of the default one. For a cookie
+  // integration that is the account's own cookies, instance host and
+  // reconnect state (MULTI_ACCOUNT_ENABLED).
   connectionId?: number;
   // false: a dead cookie session is returned as is, never revived through the
   // reconnect recipe (a call made on someone else's behalf, a delegated Space).
@@ -157,40 +150,103 @@ export async function createContext(
 
       if (integrationConfig?.auth.type === "cookie") {
         if (!cookieData) {
-          cookieData = await getCookies(userId, integration);
+          cookieData = await getCookies(userId, integration, sel);
           if (!cookieData || isCookieExpired(cookieData)) {
             throw new Error("NOT_CONNECTED");
           }
         }
 
-        const targetHost = new URL(url).hostname.toLowerCase().replace(/\.$/, "");
+        // The connection's own host: with an instance, only that account's
+        // host is allowed, never another account's or the manifest default's.
+        const instanceUrl = instanceUrlFromConfig(parsedConfig);
+        const cookieAuth = resolveCookieAuth(integrationConfig.auth, instanceUrl);
+        const reqUrl = new URL(url);
+        const targetHost = reqUrl.hostname.toLowerCase().replace(/\.$/, "");
         const allowed = [
-          integrationConfig.auth.targetDomain,
-          ...(integrationConfig.auth.cookieDomains ?? []),
+          cookieAuth.targetDomain,
+          ...(cookieAuth.cookieDomains ?? []),
         ].map((d) => d.replace(/^\./, "").toLowerCase());
 
-        if (!allowed.some((d) => targetHost === d || targetHost.endsWith("." + d))) {
+        // With an instance the row is that one origin (scheme, host, port):
+        // not its subdomains, not another port on it. Without one, the
+        // manifest's targetDomain + cookieDomains suffix rule, as always.
+        const instanceOrigin = cookieAuth !== integrationConfig.auth && instanceUrl ? normalizeInstanceUrl(instanceUrl) : null;
+        if (instanceOrigin) {
+          if (normalizeInstanceUrl(reqUrl.origin) !== instanceOrigin) {
+            throw new Error(`Cookie auth: URL origin ${reqUrl.origin} is not this connection's instance ${instanceOrigin}`);
+          }
+        } else if (!allowed.some((d) => targetHost === d || targetHost.endsWith("." + d))) {
           throw new Error(
             `Cookie auth: URL host ${targetHost} not in declared cookieDomains`
           );
         }
+        // A stored instance is checked again before any request leaves: an
+        // allowlist or blocklist change applies to rows stored before it, and a
+        // name no admin vouched for must still resolve to public addresses only.
+        // INSTANCE_DNS_UNAVAILABLE (a transient lookup failure) is retryable, not a policy block.
+        const refusal = await instanceRequestError(integration, integrationConfig.auth, instanceUrl);
+        if (refusal) throw new Error(`${refusal.code}: ${refusal.error}`);
 
-        const send = () => {
-          headers.set("Cookie", buildCookieHeader(cookieData!, targetHost));
-          return fetch(url, { ...init, headers, redirect: "manual" });
+        // Keep what the upstream sets, like a browser jar: only cookies for
+        // this connection's own hosts, merged into this connection's row.
+        // Best effort: a failed write never fails the call itself. `jarAt` is
+        // the jar the request carried: a response to an older jar than the
+        // stored one deletes nothing (absorbSetCookies).
+        const absorb = async (r: Response, reqUrlText: string, jarAt: number | undefined) => {
+          const updates = allowedUpdates(r, reqUrlText, allowed);
+          if (!updates.length) return;
+          try {
+            const merged = await absorbSetCookies(userId, integration, updates, sel, { sentJarAt: jarAt });
+            if (merged) cookieData = merged;
+          } catch {
+            /* keep the in-memory cookies; the next call reads the row again */
+          }
         };
-        const res = await send();
-        const session = integrationConfig.auth.session;
+        const send = async () => {
+          const jar = cookieData!;
+          headers.set("Cookie", buildCookieHeader(jar, targetHost, reqUrl.pathname));
+          const r = await fetch(url, { ...init, headers, redirect: "manual" });
+          await absorb(r, url, jar.storedAt);
+          return r;
+        };
+        let res = await send();
+        const session = cookieAuth.session;
+        // session.refresh: renew in place (e.g. a rotated session token) before
+        // treating the session as dead. Not a reconnect attempt. If it fails,
+        // or the retry still looks dead, the dead path below runs unchanged.
+        if (session?.refresh && (await matchesRefresh(res, session, url))) {
+          const target = {
+            userId,
+            integration,
+            sel,
+            session,
+            origin: cookieOrigin(integrationConfig.auth, instanceUrl),
+            allowed,
+          };
+          const refreshed = await refreshCookieSession(target);
+          if (refreshed) {
+            const fresh = await getCookies(userId, integration, sel);
+            if (fresh) cookieData = fresh;
+            // The session is alive again; a body we cannot re-send is the only
+            // reason not to retry, and that is no reason to mark it dead.
+            if (!isReplayableBody(init?.body)) return res;
+            await res.body?.cancel().catch(() => undefined);
+            res = await send();
+            // A refresh that worked but did not cure this response: hold
+            // further refreshes for a while instead of one per call.
+            if (await matchesRefresh(res, session, url)) await refreshNotCured(target);
+          }
+        }
         if (!session || !matchesDead(res, session.dead, url)) return res;
-        if (!integrationConfig.auth.reconnect || opts?.autoReconnect === false) {
-          await updateReconnectState(userId, integration, { deadAt: Date.now() });
+        if (!cookieAuth.reconnect || opts?.autoReconnect === false) {
+          await updateReconnectState(userId, integration, { deadAt: Date.now() }, sel);
           return res;
         }
         // The runner applies the cooldown itself, after its fast path (which
         // types nothing), and marks the session dead when it refuses.
-        const outcome = await reconnectSession(userId, integration);
+        const outcome = await (sel ? reconnectSession(userId, integration, sel) : reconnectSession(userId, integration));
         if (!outcome.ok || !isReplayableBody(init?.body)) return res;
-        const fresh = await getCookies(userId, integration);
+        const fresh = await getCookies(userId, integration, sel);
         if (!fresh) return res;
         cookieData = fresh;
         const retried = await send();
@@ -198,10 +254,15 @@ export async function createContext(
           // The recipe "succeeded" but its cookies are still refused. Record it
           // as a failed attempt so the cooldown holds the rate at its promised cap.
           const now = Date.now();
-          await updateReconnectState(userId, integration, {
-            deadAt: now,
-            last: { at: now, ok: false, error: "verify: PROBE_FAILED" },
-          });
+          await updateReconnectState(
+            userId,
+            integration,
+            {
+              deadAt: now,
+              last: { at: now, ok: false, error: "verify: PROBE_FAILED" },
+            },
+            sel
+          );
         }
         return retried;
       }

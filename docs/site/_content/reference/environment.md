@@ -92,6 +92,7 @@ not portal-side.
 | `BROWSER_PROFILE_REAP_INTERVAL_SECONDS` | positive integer | `3600` | no | Disk-reaper interval. It also runs once immediately at boot |
 | `BROWSER_DISK_CACHE_MB` | non-negative integer | `32` | no | Becomes Chromium's `--disk-cache-size` |
 | `BROWSER_TAB_LIMIT` | positive integer | `8` | no | Maximum tabs one user's browser session may hold at once, including the default tab. `browser_start` past it returns `BROWSER_TAB_LIMIT` |
+| `BROWSER_DISABLE_PASSKEYS` | `true` / `false` | `true` | no | Turns off Chromium's native passkey (WebAuthn) dialog in every tab of a user's browser and gives each page an empty virtual authenticator, so a login page's passkey prompt fails at once and the site offers its password path. The native dialog is browser UI: the live view never shows it and it cannot be dismissed, so a login that asks for a passkey otherwise hangs. Set `false` to get Chromium's default behaviour back |
 | `BROWSER_LOOPBACK_ALLOW_PORTS` | comma-separated ports | empty | no | Loopback ports agent browser tabs may open (a local dev server, for example `8080`). Honoured in every environment. A live Chromium debugging port and the server's own `PORT` are refused even when listed, and no Chromium is ever started on a listed port. **Never list a port that proxies to the workbench server** (the portal's Vite dev server on `5173` does): the agent's tab would reach the server through it |
 | `BROWSER_ALLOW_LOOPBACK` | `true` / `false` | `false` | no | **Test only.** Lets agent browser tabs load loopback URLs (chromium e2e fixtures on 127.0.0.1). Agent tabs otherwise fail every request to loopback, any port, because every user's chromium debugging endpoint listens there. Ignored when `NODE_ENV=production`; never set it in a deployment |
 
@@ -207,6 +208,12 @@ cookie auth.
 the URL, and no private or loopback address literals. The manifest's cloud default is
 always allowed — with the variable unset, it is the *only* allowed origin. This is
 what stops a shared client secret being POSTed to an attacker-chosen host.
+
+For a cookie plugin with `instance` the variable works differently: unset, any
+https origin whose name resolves to public addresses only is accepted; set, only
+listed origins and the default. Listed origins skip the private-address check,
+so the list is how an instance on an internal network is used. See
+[Per-connection instance](../plugins/auth-modes.md#per-connection-instance).
 
 New Relic's key, region, and account ID are entered per user in the portal — the
 running server never reads them from the environment. The one exception is the

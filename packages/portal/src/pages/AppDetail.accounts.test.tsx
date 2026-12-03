@@ -46,6 +46,7 @@ import {
   renameAccount,
   deleteAccount,
   startAccountAuth,
+  startIntegrationAuth,
 } from "../api";
 
 const DETAIL = {
@@ -286,5 +287,45 @@ describe("naming a newly added account", () => {
     setup([acct(1, "work", "Work", { isDefault: true })]);
     renderAt("/apps/acme?refreshed=1");
     expect(await screen.findByText("That account is already connected, credentials refreshed")).toBeInTheDocument();
+  });
+});
+
+describe("cookie app with an instance (one account)", () => {
+  const COOKIE_DETAIL = {
+    ...DETAIL,
+    name: "grafana",
+    displayName: "Grafana",
+    authType: "cookie",
+    instance: { label: "Grafana URL", default: "https://grafana.example.com" },
+  };
+  function setupCookie() {
+    vi.mocked(fetchIntegration).mockResolvedValue(COOKIE_DETAIL as never);
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "grafana", connected: true, accounts: 1 }] } as never);
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [acct(7, "default", "grafana.example.com", { isDefault: true })],
+    } as never);
+  }
+
+  it("page-level Reconnect renews that account by id, without a URL prompt or the legacy route", async () => {
+    setupCookie();
+    renderAt("/apps/grafana");
+    fireEvent.click(await screen.findByRole("button", { name: "Reconnect" }));
+    await waitFor(() => expect(startAccountAuth).toHaveBeenCalledWith("grafana", "reconnect:7", undefined));
+    expect(screen.queryByLabelText("Grafana URL")).toBeNull();
+    expect(startIntegrationAuth).not.toHaveBeenCalled();
+  });
+
+  it("Add account asks for the URL and sends it with the add intent; a 409 is shown", async () => {
+    setupCookie();
+    vi.mocked(startAccountAuth).mockRejectedValue(
+      new Error('grafana.example.com is already connected to grafana as account "grafana.example.com". Reconnect that account instead: one account per instance host is supported.')
+    );
+    renderAt("/apps/grafana");
+    fireEvent.click(await screen.findByRole("button", { name: "Add account" }));
+    fireEvent.change(await screen.findByLabelText("Grafana URL"), { target: { value: "https://grafana.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await waitFor(() => expect(startAccountAuth).toHaveBeenCalledWith("grafana", "add", "https://grafana.example.com"));
+    expect(await screen.findByText(/is already connected to grafana as account/)).toBeInTheDocument();
+    expect(startIntegrationAuth).not.toHaveBeenCalled();
   });
 });

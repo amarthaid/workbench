@@ -348,7 +348,7 @@ async function startSession(userId: string): Promise<WarmSession> {
       session.netGuard = await installBrowserNetGuard(browser, {
         isPrivate: (id) => session.privateIds.has(id),
         markPrivate: (id) => { session.privateIds.add(id); },
-      });
+      }, { suppressPasskeys: config.BROWSER_DISABLE_PASSKEYS });
     } catch (e) {
       // No guard, no browser: an agent tab must never run unguarded.
       try { spawned.proc.kill(); } catch { /* noop */ }
@@ -651,6 +651,24 @@ export async function captureLiveCookies(
     cookies: filterCookies(result.cookies, [targetDomain, ...cookieDomains]),
     capturedAt: Math.floor(Date.now() / 1000),
   };
+}
+
+/**
+ * The URL the live view's tab (the user's default tab) is on now, or null when
+ * there is no session or it cannot be read. A read only: starts nothing.
+ */
+export async function liveTabUrl(userId: string): Promise<string | null> {
+  const s = warmSessions.get(userId);
+  if (!s?.defaultTabId) return null;
+  try {
+    const browser = await browserClient(s);
+    const { targetInfo } = (await browser.send("Target.getTargetInfo", { targetId: s.defaultTabId })) as {
+      targetInfo?: { url?: string };
+    };
+    return targetInfo?.url || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function closeBrowserSession(userId: string): Promise<void> {
