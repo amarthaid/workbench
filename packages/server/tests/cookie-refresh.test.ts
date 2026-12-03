@@ -389,6 +389,28 @@ describe("ctx.http session.refresh", () => {
     expect(rotations()).toBe(2);
   });
 
+  it("a failed refresh (non-2xx or thrown) holds refreshes for this connection, then tries again", async () => {
+    for (const fail of [() => res(500, "down"), () => Promise.reject(new Error("network down"))]) {
+      __resetRefreshState();
+      fetchMock.mockReset();
+      vi.restoreAllMocks();
+      withAuth(withRefresh);
+      fetchMock.mockImplementation(async (u: string) => (u.endsWith("/rotate") ? fail() : res(401, rotateBody)));
+      const ctx = await createContext(U, I);
+      const rotations = () => fetchMock.mock.calls.filter((c) => String(c[0]).endsWith("/rotate")).length;
+      expect((await ctx.http(`https://${HOST}/api/1`)).status).toBe(401);
+      expect(rotations()).toBe(1);
+      // Within the hold: straight to the dead path, no refresh sent.
+      expect((await ctx.http(`https://${HOST}/api/2`)).status).toBe(401);
+      expect(rotations()).toBe(1);
+      expect((await getReconnectState(U, I)).deadAt).toBeTypeOf("number");
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(now + REFRESH_HOLD_MS + 1);
+      await ctx.http(`https://${HOST}/api/3`);
+      expect(rotations()).toBe(2);
+    }
+  });
+
   it("the refresh request carries a timeout signal", async () => {
     withAuth(withRefresh);
     fetchMock

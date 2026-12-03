@@ -15,9 +15,10 @@ import { matchesDead } from "./reconnect/dead";
 export const REFRESH_TIMEOUT_MS = 10_000;
 
 /**
- * After a refresh that answered 2xx but whose retry still matched `when`, the
- * refresh cannot cure this response: no refresh for this connection for this
- * long, so repeated calls do not send a refresh (and re-send their body) each.
+ * After a refresh that failed (non-2xx, network error, timeout), or answered
+ * 2xx but whose retry still matched `when`, no refresh for this connection
+ * for this long, so repeated calls do not send a refresh (and re-send their
+ * body) each. Calls then go straight to the dead path.
  */
 export const REFRESH_HOLD_MS = 60_000;
 
@@ -65,15 +66,18 @@ function rowKey(t: RefreshTarget, rowId: number): string {
   return `${t.userId}\u0000${t.integration}\u0000${rowId}`;
 }
 
-async function runRefresh(t: RefreshTarget, rowId: number): Promise<boolean> {
+/** "ok": 2xx. "failed": sent, and non-2xx or threw (held). "skipped": nothing to send. */
+type RefreshResult = "ok" | "failed" | "skipped";
+
+async function runRefresh(t: RefreshTarget, rowId: number): Promise<RefreshResult> {
   const refresh = t.session.refresh;
-  if (!refresh) return false;
+  if (!refresh) return "skipped";
   const sel = { connectionId: rowId };
   try {
     // The latest stored cookies, not the caller's copy: another call may have
     // absorbed newer ones since this one was sent.
     const data = await getCookies(t.userId, t.integration, sel);
-    if (!data) return false;
+    if (!data) return "skipped";
     const url = new URL(refresh.path, t.origin + "/");
     const host = url.hostname.toLowerCase().replace(/\.$/, "");
     const res = await fetch(url.toString(), {
@@ -85,18 +89,18 @@ async function runRefresh(t: RefreshTarget, rowId: number): Promise<boolean> {
     await res.body?.cancel().catch(() => undefined);
     const updates = allowedUpdates(res, url.toString(), t.allowed);
     await absorbSetCookies(t.userId, t.integration, updates, sel, { sentJarAt: data.storedAt });
-    if (res.status < 200 || res.status >= 300) return false;
+    if (res.status < 200 || res.status >= 300) return "failed";
     await updateReconnectState(t.userId, t.integration, { deadAt: undefined }, sel);
-    return true;
+    return "ok";
   } catch {
-    return false;
+    return "failed";
   }
 }
 
 /**
  * Run the refresh, sharing one in-flight attempt per connection row. True on
  * a 2xx. False without sending anything when the row does not resolve or is
- * held (refreshNotCured).
+ * held (a failed refresh, or refreshNotCured).
  */
 export async function refreshCookieSession(t: RefreshTarget, now = Date.now()): Promise<boolean> {
   const rowId = await cookieRowId(t.userId, t.integration, t.sel);
@@ -109,7 +113,12 @@ export async function refreshCookieSession(t: RefreshTarget, now = Date.now()): 
   }
   const running = inflight.get(key);
   if (running) return running;
-  const p = runRefresh(t, rowId).finally(() => inflight.delete(key));
+  const p = runRefresh(t, rowId)
+    .then((r) => {
+      if (r === "failed") held.set(key, Date.now() + REFRESH_HOLD_MS);
+      return r === "ok";
+    })
+    .finally(() => inflight.delete(key));
   inflight.set(key, p);
   return p;
 }
