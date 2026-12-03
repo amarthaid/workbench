@@ -44,6 +44,8 @@ export function useConnectFlow() {
   function refresh() {
     qc.invalidateQueries({ queryKey: ["connections"] });
     qc.invalidateQueries({ queryKey: ["integrations"] });
+    // A cookie capture adds or renews an account without leaving the page.
+    qc.invalidateQueries({ queryKey: ["accounts"] });
   }
 
   /** Resolves true once the flow is handed off (redirect or auth dialog), false on failure. */
@@ -93,7 +95,10 @@ export function useConnectFlow() {
 
   function connect(integ: IntegrationSummary, intent?: AccountIntent): Promise<boolean> {
     setError(null);
-    if (integ.instance) {
+    // A cookie account keeps the instance it was added with: renewing it
+    // opens that instance again, so there is nothing to ask.
+    const fixedInstance = integ.authType === "cookie" && intent !== undefined && intent !== "add";
+    if (integ.instance && !fixedInstance) {
       setPendingInstance({ integ, intent });
       return Promise.resolve(true);
     }

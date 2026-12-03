@@ -96,8 +96,9 @@ export default function AppDetail() {
   const alwaysOn = data.authType === "none";
   // A headers app is connected by its stored headers: no OAuth to start or drop.
   const headersApp = data.custom === true && data.authType === "apikey";
-  // More than one account per app: only OAuth apps, and only when the server has it on.
-  const accountsOn = multiAccount && data.authType === "oauth2" && !data.custom && !headersApp;
+  // More than one account per app: OAuth and cookie apps, only when the server has it on.
+  const accountsOn =
+    multiAccount && (data.authType === "oauth2" || data.authType === "cookie") && !data.custom && !headersApp;
   // Past one account the Accounts box carries Reconnect and Disconnect per account,
   // so the page-level ones would be ambiguous and are not shown.
   const manyAccounts = accountsOn && accountCount >= 2;
