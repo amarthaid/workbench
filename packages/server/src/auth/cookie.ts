@@ -279,8 +279,9 @@ export async function getCookies(userId: string, integration: string, sel?: Cook
  * retried once on a fresh read. `sentJarAt` is the `storedAt` of the jar the
  * request was sent with: when the stored jar is newer (a capture or reconnect
  * landed meanwhile), deletions in this response are about the old session and
- * are skipped. Returns the stored data after the merge, or null when there is
- * no row or nothing changed.
+ * are skipped. A request sent with an unstamped jar (or no `sentJarAt`) counts
+ * as 0, older than any stamped jar. Returns the stored data after the merge,
+ * or null when there is no row or nothing changed.
  */
 export async function absorbSetCookies(
   userId: string,
@@ -297,7 +298,10 @@ export async function absorbSetCookies(
       const row = await db.get<{ cookies: Buffer | null }>("SELECT cookies FROM connections WHERE id = ?", [id]);
       if (!row?.cookies) return null;
       const current = JSON.parse(decrypt(row.cookies)) as CookieData;
-      const stale = opts.sentJarAt !== undefined && (current.storedAt ?? 0) > opts.sentJarAt;
+      // A jar with no `storedAt` (stored before it existed) has an unknown
+      // age: it counts as 0, so a response to it deletes nothing once a
+      // stamped jar has replaced it.
+      const stale = (current.storedAt ?? 0) > (opts.sentJarAt ?? 0);
       const apply = stale ? updates.filter((u) => !u.remove) : updates;
       const { cookies, changed } = mergeCookies(current.cookies, apply);
       if (!changed) return null;

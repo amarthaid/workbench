@@ -68,6 +68,7 @@ import { planCookieConnect, commitCookieConnect, CookieConnectError } from "../s
 import { __deps as instanceDeps, __resetInstanceDnsCache } from "../src/auth/cookie-instance";
 import { createContext } from "../src/plugins/context";
 import { getWarmSession } from "../src/auth/browser-session";
+import { encrypt } from "../src/auth/encryption";
 import { reconnectSession, __deps as runnerDeps, __resetRunMemory } from "../src/auth/reconnect/runner";
 import { selectAccount } from "../src/mcp/account-select";
 
@@ -720,6 +721,21 @@ for (const backend of backends) {
         expect(served).toBe(true);
         expect(merged!.cookies.map((c) => `${c.name}=${c.value}`).sort()).toEqual(["pref=dark", "sid=tok-fresh"]);
         expect((await getCookies(U, I))!.cookies.map((c) => `${c.name}=${c.value}`).sort()).toEqual(["pref=dark", "sid=tok-fresh"]);
+      });
+
+      it("a jar of unknown age (no storedAt) counts as 0: its deletions do not wipe a stamped jar", async () => {
+        await storeCookies(U, I, jar("tok-fresh", "grafana.example.com"));
+        // A response to a legacy jar: sentJarAt undefined.
+        expect(await absorbSetCookies(U, I, [upd("sid", "", true)], undefined, { sentJarAt: undefined })).toBeNull();
+        expect((await getCookies(U, I))!.cookies[0].value).toBe("tok-fresh");
+        // A stored legacy jar (no storedAt) and a response to it: the delete applies.
+        await adapter.run("UPDATE connections SET cookies = ? WHERE user_id = ?", [
+          encrypt(JSON.stringify(jar("tok-legacy", "grafana.example.com"))),
+          U,
+        ]);
+        expect((await getCookies(U, I))!.storedAt).toBeUndefined();
+        await absorbSetCookies(U, I, [upd("sid", "", true)], undefined, { sentJarAt: undefined });
+        expect((await getCookies(U, I))!.cookies).toEqual([]);
       });
 
       it("a delete from a response to an older jar is ignored; to the current jar it applies", async () => {
