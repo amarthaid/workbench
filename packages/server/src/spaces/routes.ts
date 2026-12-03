@@ -9,7 +9,8 @@ import { extractTarGzToDir, JotExtractError } from "../jots/extract";
 import { spacesRoot } from "./dir";
 import { consume } from "./pending";
 import { getSpace, isValidSpaceName, spaceDir, touchSpace, walkFiles } from "./store";
-import { verifySig } from "./sig";
+import { sigExpiresAt, verifySig } from "./sig";
+import { realpathInside, sendFile } from "../static/send-file";
 import { SDK_SOURCE } from "./sdk";
 import { getSettings } from "../settings/instance-settings";
 import type { SpaceOrigin, SpaceOriginUse } from "../settings/space-origins";
@@ -94,6 +95,28 @@ function setSpaceHeaders(reply: FastifyReply, cacheControl = "private, no-store"
   reply.header("cross-origin-resource-policy", "cross-origin");
   reply.header("referrer-policy", "no-referrer");
   reply.header("cache-control", cacheControl);
+}
+
+/** At most this long in the browser cache for a Space's non-HTML files. */
+export const SPACE_FILE_MAX_AGE_SECONDS = 3600;
+
+/**
+ * Cache-Control for one Space file. HTML is never stored: it is the document
+ * the shell frames, and a stale copy would outlive a redeploy or a trusted
+ * origins change. Everything else (scripts, styles, images, media, fonts) may
+ * be kept privately for an hour, or for what is left of the sig when that is
+ * less: the sig in the URL is the access check, and a cached copy must not
+ * outlive the URL that fetched it. The portal mints a new sig (a new URL) on
+ * every open, so a redeploy is picked up on the next open. See
+ * docs/findings/2026-12-03-space-file-streaming.md.
+ */
+export function spaceCacheControl(type: string, sig: string, nowMs: number = Date.now()): string {
+  if (type.startsWith("text/html")) return "private, no-store";
+  const exp = sigExpiresAt(sig);
+  if (exp === null) return "private, no-store";
+  const left = Math.floor((exp - nowMs) / 1000);
+  if (left <= 0) return "private, no-store";
+  return `private, max-age=${Math.min(SPACE_FILE_MAX_AGE_SECONDS, left)}`;
 }
 
 function notFound(reply: FastifyReply) {
@@ -228,8 +251,10 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
       target = path.join(target, "index.html");
       if (!fs.existsSync(target)) return notFound(reply);
     }
-    setSpaceHeaders(reply);
-    reply.header("content-type", contentType(target));
-    return reply.send(fs.readFileSync(target));
+    // resolveInside is string arithmetic; a symlink in the tree would pass it.
+    if (!realpathInside(dir, target)) return notFound(reply);
+    const type = contentType(target);
+    setSpaceHeaders(reply, spaceCacheControl(type, sig));
+    return sendFile(req, reply, target, { contentType: type }) ?? notFound(reply);
   });
 }

@@ -219,6 +219,105 @@ describe("spaces/routes app files", () => {
   });
 });
 
+describe("spaces/routes streaming, ranges and caching", () => {
+  // 64 KiB of known bytes standing in for an MP4.
+  const VIDEO = Buffer.from(Array.from({ length: 65536 }, (_, i) => i % 251));
+  beforeEach(async () => {
+    await seedSpace();
+    writeSpaceFiles(tmp, "s1", { "index.html": '<video src="explainer.mp4" controls></video>', "app.js": "run()" });
+    fs.writeFileSync(path.join(tmp, "s1", "explainer.mp4"), VIDEO);
+  });
+
+  it("serves a Range of an mp4 as 206 with every Space header kept", async () => {
+    const sig = mintSig("s1", "u1");
+    const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/explainer.mp4`, headers: { range: "bytes=1000-1999" } });
+    expect(res.statusCode).toBe(206);
+    expect(res.rawPayload.equals(VIDEO.subarray(1000, 2000))).toBe(true);
+    expect(res.headers["content-range"]).toBe(`bytes 1000-1999/${VIDEO.length}`);
+    expect(res.headers["content-length"]).toBe("1000");
+    expect(res.headers["accept-ranges"]).toBe("bytes");
+    expect(res.headers["content-type"]).toBe("video/mp4");
+    expect(res.headers["content-security-policy"]).toBe(EXPECTED_CSP);
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["cross-origin-resource-policy"]).toBe("cross-origin");
+    expect(res.headers["referrer-policy"]).toBe("no-referrer");
+    expect(res.headers["etag"]).toBeDefined();
+  });
+
+  it("serves the whole mp4 without a Range, and HEAD with no body", async () => {
+    const sig = mintSig("s1", "u1");
+    const full = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/explainer.mp4` });
+    expect(full.statusCode).toBe(200);
+    expect(full.rawPayload.equals(VIDEO)).toBe(true);
+    expect(full.headers["content-length"]).toBe(String(VIDEO.length));
+    const head = await app.inject({ method: "HEAD", url: `/s/s1/app/${sig}/explainer.mp4` });
+    expect(head.statusCode).toBe(200);
+    expect(head.body).toBe("");
+    expect(head.headers["content-length"]).toBe(String(VIDEO.length));
+    expect(head.headers["content-security-policy"]).toBe(EXPECTED_CSP);
+  });
+
+  it("416s a range past the end, still with the Space headers", async () => {
+    const sig = mintSig("s1", "u1");
+    const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/explainer.mp4`, headers: { range: "bytes=999999-" } });
+    expect(res.statusCode).toBe(416);
+    expect(res.headers["content-range"]).toBe(`bytes */${VIDEO.length}`);
+    expect(res.headers["content-security-policy"]).toBe(EXPECTED_CSP);
+  });
+
+  it("HTML stays private, no-store; other files cache for an hour", async () => {
+    const sig = mintSig("s1", "u1");
+    const html = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/` });
+    expect(html.headers["cache-control"]).toBe("private, no-store");
+    const index = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/index.html` });
+    expect(index.headers["cache-control"]).toBe("private, no-store");
+    for (const f of ["explainer.mp4", "app.js"]) {
+      const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/${f}` });
+      expect(res.headers["cache-control"], f).toBe("private, max-age=3600");
+    }
+  });
+
+  it("never caches a file past the sig's own expiry", async () => {
+    // A sig with ten minutes left.
+    const sig = mintSig("s1", "u1", Date.now() - SIG_TTL_MS + 10 * 60 * 1000);
+    const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/explainer.mp4` });
+    const m = /^private, max-age=(\d+)$/.exec(res.headers["cache-control"] as string);
+    expect(m).not.toBeNull();
+    const age = Number(m![1]);
+    expect(age).toBeLessThanOrEqual(600);
+    expect(age).toBeGreaterThan(590);
+  });
+
+  it("answers a matching If-None-Match with 304", async () => {
+    const sig = mintSig("s1", "u1");
+    const url = `/s/s1/app/${sig}/explainer.mp4`;
+    const etag = (await app.inject({ method: "GET", url })).headers["etag"] as string;
+    const res = await app.inject({ method: "GET", url, headers: { "if-none-match": etag } });
+    expect(res.statusCode).toBe(304);
+    expect(res.body).toBe("");
+  });
+
+  it("does not stream a file whose sig is bad", async () => {
+    const res = await app.inject({ method: "GET", url: "/s/s1/app/nope/explainer.mp4", headers: { range: "bytes=0-1" } });
+    expect(res.statusCode).toBe(404);
+    expect(res.headers["content-range"]).toBeUndefined();
+  });
+
+  it("404s a symlink that points out of the Space directory", async () => {
+    fs.writeFileSync(path.join(tmp, "outside-secret.txt"), "secret");
+    fs.symlinkSync(path.join(tmp, "outside-secret.txt"), path.join(tmp, "s1", "leak.txt"));
+    fs.mkdirSync(path.join(tmp, "other"));
+    fs.writeFileSync(path.join(tmp, "other", "index.html"), "secret");
+    fs.symlinkSync(path.join(tmp, "other"), path.join(tmp, "s1", "linkdir"));
+    const sig = mintSig("s1", "u1");
+    for (const p of ["leak.txt", "linkdir/", "linkdir/index.html"]) {
+      const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/${p}` });
+      expect(res.statusCode, p).toBe(404);
+      expect(res.body, p).not.toContain("secret");
+    }
+  });
+});
+
 describe("spaces/routes SDK and route ownership", () => {
   it("serves the SDK with the strict headers and a long cache", async () => {
     const res = await app.inject({ method: "GET", url: "/s/_sdk/workbench.js" });

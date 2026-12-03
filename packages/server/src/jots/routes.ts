@@ -10,6 +10,7 @@ import { contentType } from "./mime";
 import { verifyPassword, makeToken, verifyToken, cookieName } from "./auth";
 import { consume } from "./pending";
 import { extractTarGzToDir, JotExtractError } from "./extract";
+import { realpathInside, sendFile } from "../static/send-file";
 
 function secret(): string {
   return config.SESSION_SECRET;
@@ -87,10 +88,24 @@ function setJotSecurityHeaders(reply: FastifyReply, manifest?: Manifest | null):
   }
 }
 
-function streamFile(reply: FastifyReply, filePath: string, manifest?: Manifest | null): void {
+// Jots have never sent Cache-Control, and still do not. Last-Modified stays
+// off too: with no Cache-Control it would let browsers (and shared caches,
+// for a password jot) start caching heuristically. The weak ETag alone adds
+// cheap revalidation (304) without changing how long anything is kept.
+function streamFile(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  jotDir: string,
+  filePath: string,
+  manifest?: Manifest | null
+): FastifyReply {
+  // resolveInside is string arithmetic; a symlink in the tree would pass it.
+  if (!realpathInside(jotDir, filePath)) return reply.code(404).send("Not found");
   setJotSecurityHeaders(reply, manifest);
-  reply.header("content-type", contentType(filePath));
-  reply.send(fs.readFileSync(filePath));
+  return (
+    sendFile(req, reply, filePath, { contentType: contentType(filePath), lastModified: false }) ??
+    reply.code(404).send("Not found")
+  );
 }
 
 // Post-merge guard. extractTarGzToDir caps the *archive*; a patch overlays it
@@ -312,8 +327,8 @@ export async function registerJotRoutes(app: FastifyInstance): Promise<void> {
     if (stat.isDirectory()) {
       const idx = path.join(filePath, "index.html");
       if (!fs.existsSync(idx)) return reply.code(404).send("Not found");
-      return streamFile(reply, idx, manifest);
+      return streamFile(req, reply, jotDir, idx, manifest);
     }
-    return streamFile(reply, filePath, manifest);
+    return streamFile(req, reply, jotDir, filePath, manifest);
   });
 }

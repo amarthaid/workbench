@@ -440,3 +440,52 @@ describe("jots/routes cors headers", () => {
     expect(res.statusCode).toBe(404);
   });
 });
+
+describe("jots/routes streaming and ranges", () => {
+  const VIDEO = Buffer.from(Array.from({ length: 65536 }, (_, i) => i % 251));
+  beforeEach(() => {
+    deployJot({ name: "vid", owner: "u1", access: "public", files: [{ path: "index.html", content: "<video src=clip.mp4></video>" }] });
+    fs.writeFileSync(path.join(tmp, "vid", "clip.mp4"), VIDEO);
+  });
+
+  it("serves a Range of an mp4 as 206 and keeps the jot headers", async () => {
+    const res = await app.inject({ method: "GET", url: "/j/vid/clip.mp4", headers: { range: "bytes=100-199" } });
+    expect(res.statusCode).toBe(206);
+    expect(res.rawPayload.equals(VIDEO.subarray(100, 200))).toBe(true);
+    expect(res.headers["content-range"]).toBe(`bytes 100-199/${VIDEO.length}`);
+    expect(res.headers["accept-ranges"]).toBe("bytes");
+    expect(res.headers["content-type"]).toBe("video/mp4");
+    expect(res.headers["content-security-policy"]).toBe("sandbox allow-scripts allow-forms");
+    expect(res.headers["x-content-type-options"]).toBe("nosniff");
+    expect(res.headers["x-frame-options"]).toBe("SAMEORIGIN");
+    expect(res.headers["cross-origin-resource-policy"]).toBe("same-origin");
+  });
+
+  it("keeps the jot cache behaviour: no Cache-Control, no Last-Modified, an ETag for revalidation", async () => {
+    const res = await app.inject({ method: "GET", url: "/j/vid/clip.mp4" });
+    expect(res.statusCode).toBe(200);
+    expect(res.rawPayload.equals(VIDEO)).toBe(true);
+    expect(res.headers["cache-control"]).toBeUndefined();
+    expect(res.headers["last-modified"]).toBeUndefined();
+    const etag = res.headers["etag"] as string;
+    expect(etag).toBeDefined();
+    const again = await app.inject({ method: "GET", url: "/j/vid/clip.mp4", headers: { "if-none-match": etag } });
+    expect(again.statusCode).toBe(304);
+  });
+
+  it("still gates a password jot before any byte or range", async () => {
+    deployJot({ name: "locked", owner: "u1", access: "password", passwordHash: hashPassword("pw"), files: [{ path: "index.html", content: "x" }] });
+    fs.writeFileSync(path.join(tmp, "locked", "clip.mp4"), VIDEO);
+    const res = await app.inject({ method: "GET", url: "/j/locked/clip.mp4", headers: { range: "bytes=0-9" } });
+    expect(res.statusCode).toBe(401);
+    expect(res.headers["content-range"]).toBeUndefined();
+  });
+
+  it("404s a symlink that points out of the jot directory", async () => {
+    fs.writeFileSync(path.join(tmp, "outside-secret.txt"), "secret");
+    fs.symlinkSync(path.join(tmp, "outside-secret.txt"), path.join(tmp, "vid", "leak.txt"));
+    const res = await app.inject({ method: "GET", url: "/j/vid/leak.txt" });
+    expect(res.statusCode).toBe(404);
+    expect(res.body).not.toContain("secret");
+  });
+});
