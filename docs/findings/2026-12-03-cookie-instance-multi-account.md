@@ -63,3 +63,53 @@ Spaces and the curl proxy stay on the default cookie account (no pin). A
 connect link carries no instance (an add opens the default instance). The
 portal auto-reconnect panel edits the default account's bindings; other
 accounts' bindings are set with `?connectionId=` on the same endpoint.
+
+## Follow-up: Set-Cookie and session refresh (Grafana token rotation)
+
+Verified live: about 10 minutes after login, every Grafana 10+ API call with the
+captured `grafana_session` answers
+`401 {"message":"Unauthorized","messageId":"session.token.rotate"}`. A browser
+recovers by calling `POST /api/user/auth-tokens/rotate` with its cookies; the
+response sets fresh `grafana_session` and `grafana_session_expiry`. `ctx.http()`
+never kept a `Set-Cookie` and had no light refresh step, so each connection went
+dead and fell through to the full browser reconnect recipe.
+
+- **Set-Cookie is kept, browser-like** (`auth/set-cookie.ts`,
+  `absorbSetCookies` in `auth/cookie.ts`). After every cookie `ctx.http()`
+  response (and the refresh response) each `Set-Cookie` is parsed against the
+  request URL: no `Domain` means the request host (stored without a dot, as
+  chromium does), a `Domain` that does not domain-match the request host is
+  ignored, default path per RFC 6265. Kept only when its domain is
+  `targetDomain`/`cookieDomains` or under one, the rule capture already uses, so
+  nothing is stored for other hosts. Max-Age wins over Expires; Max-Age <= 0 or a
+  past Expires deletes.
+- **Merge, not replace.** The row is re-read and updated by name + domain +
+  path, then written (cookies and `updated_at` only) when something changed.
+  Concurrent writers: last write wins per cookie, unrelated cookies survive. The
+  leading dot is not part of the key: the header builder sends `.host` and
+  `host` cookies to the same host, so two copies of one name would replay the
+  stale value beside the fresh one. The row is the selected connection's
+  (`connectionId`), else the legacy default-row lookup. A failed write never
+  fails the call.
+- **`session.refresh`** (`auth/cookie-refresh.ts`). Matched on status
+  (default `dead.status`) and, if set, `bodyIncludes` read from a clone, so the
+  handler's response stays readable. The refresh is sent to
+  `connectionOrigin()` (the instance when there is one) with the latest stored
+  cookies and `redirect: "manual"`. On a 2xx it clears `deadAt` and the call is
+  retried once with a replayable body. It is checked before `session.dead`,
+  never writes `last`/`recipeAt` and never consults the cooldown, because it
+  types nothing. Failure (non-2xx, network error) or a retry that still matches
+  `dead` falls through to the unchanged dead/reconnect path.
+- **Single-flight per connection, per process** (a module map keyed by user,
+  integration and connection id). Ten concurrent calls on a rotated token send
+  one rotate. Across processes or for a call that arrives just after the flight
+  settled, a second rotate can happen; Grafana accepts rotating the fresh token,
+  so no cross-process lock (unlike the OAuth refresh lock) was added.
+- **Streamed body:** the refresh still runs, the original 401 is returned, and
+  the session is not marked dead (it is alive again).
+- **Validation** sits next to the recipe check (`validateCookieRefresh` in
+  `shared/reconnect.ts`, called by `stripInvalidRecipe`): `path` must start with
+  a single `/` with no whitespace or backslash (so it cannot name another host),
+  `method` GET or POST, `when.status` HTTP codes, `bodyIncludes` non-empty. A bad
+  block is dropped alone, a valid recipe stays.
+- `method` defaults to GET (like `probe`); Grafana needs `method: "POST"`.

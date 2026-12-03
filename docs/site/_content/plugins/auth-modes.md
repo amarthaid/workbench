@@ -219,6 +219,16 @@ cookies by expiry and by domain match to that host, sets one `Cookie` header, an
 forces `redirect: "manual"` so the session can never follow a redirect off the
 allowed hosts. Your handler sees any 3xx directly.
 
+Cookies the upstream sets on a response are kept, like a browser cookie jar.
+Each `Set-Cookie` is matched to the request host (or its `Domain` attribute,
+which must domain-match that host) and kept only when that domain is
+`targetDomain` or a `cookieDomains` entry (or under one), the same rule used
+for sending. It is merged by name, domain and path into the cookies of the
+connection that made the call (the selected account, with several), so
+unrelated cookies stay. `Max-Age` and `Expires` set the expiry; `Max-Age=0` or
+a past `Expires` deletes the cookie. The row is written only when something
+changed. Cookies for any other host are dropped.
+
 > [!WARNING] `loginUrl` must be reachable from the server
 > The login runs in Chromium on the workbench host, not on the user's machine. If
 > the service is only reachable over a VPN, the workbench host needs that VPN.
@@ -239,6 +249,11 @@ export interface CookieConfig {
   session?: {
     probe?: { path: string; alive: number[] };        // GET, relative to targetDomain
     dead: { status: number[]; redirectTo?: string };  // redirectTo: Location path prefix
+    refresh?: {                                        // see Session refresh below
+      method?: "GET" | "POST";                         // default GET
+      path: string;                                    // on the connection's origin, starts with "/"
+      when?: { status?: number[]; bodyIncludes?: string }; // status default: dead.status
+    };
   };
   reconnect?: {
     credentials?: { key: string; label: string; secret?: boolean }[];
@@ -363,6 +378,48 @@ still loads and manual connect keeps working. See the
 [browser sessions guide](../guides/browser-sessions.md) for how the underlying
 Chromium profile behaves.
 
+### Session refresh
+
+Some apps rotate the session token instead of letting it run to expiry. Grafana
+10 and later answer every call with `401 {"messageId":"session.token.rotate"}`
+about ten minutes after login, until the browser calls
+`POST /api/user/auth-tokens/rotate`, whose response sets fresh
+`grafana_session` and `grafana_session_expiry` cookies. Without a refresh step
+the connection would look dead and fall through to the full browser reconnect.
+Declare it on `session`:
+
+```ts
+session: {
+  probe: { path: "/api/user", alive: [200] },
+  dead: { status: [401] },
+  refresh: {
+    method: "POST",
+    path: "/api/user/auth-tokens/rotate",
+    when: { status: [401], bodyIncludes: "session.token.rotate" },
+  },
+},
+```
+
+When a `ctx.http()` response has a status in `when.status` (default:
+`dead.status`) and, if `bodyIncludes` is set, its body contains that text, the
+server:
+
+1. sends the refresh request to the connection's own origin (its instance, else
+   `targetDomain`) with the stored cookies and `redirect: "manual"`;
+2. keeps the cookies it sets, by the rules above;
+3. on a 2xx, ends any dead spell (as a fresh capture does) and retries the
+   original call once with the new cookies. A streamed body is not re-sent:
+   the original response is returned and the session is not marked dead.
+
+Concurrent calls on one connection share one refresh request. A refresh is not
+a reconnect: it types nothing, is not an attempt and does not touch the
+cooldown. If the refresh fails, or the retry still matches `session.dead`, the
+dead path runs as before (mark dead, then the recipe when there is one). The
+body is read from a copy, so the response your handler gets is intact either
+way. A refresh block with a bad `path` (it must start with `/`), method or
+`when` is dropped at load with a warning; the rest of the manifest, a valid
+recipe included, stays.
+
 ### Per-connection instance
 
 Some products run one deployment per environment: a Grafana for production,
@@ -395,7 +452,7 @@ read (connect, capture, `ctx.http()`, auto-reconnect):
   keep their path and get the instance origin;
 - `goto` and `waitUrl` paths starting with `/` resolve against the instance
   origin;
-- `session.probe.path` is requested on the instance host;
+- `session.probe.path` and `session.refresh.path` are requested on the instance host;
 - `reconnect.allowHosts` is unchanged (the identity provider is shared).
 
 Tools read the origin as `ctx.getConfig().instanceUrl` and build URLs from it.

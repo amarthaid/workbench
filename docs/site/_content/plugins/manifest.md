@@ -153,7 +153,7 @@ export interface CookieConfig {
   loginUrl: string;
   targetDomain: string;
   cookieDomains?: string[];
-  session?: CookieSessionConfig;
+  session?: CookieSessionConfig; // probe, dead, refresh (see Auth modes)
   reconnect?: CookieReconnectConfig;
   instance?: { label: string; placeholder?: string; default: string };
 }
