@@ -213,11 +213,15 @@ describe("AppDetail", () => {
   });
 
   it("shows no Accounts box before the first connect", async () => {
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: false, accounts: 0 }] });
     renderAt("acme");
     await screen.findByRole("heading", { name: "Tools (2)" });
-    await waitFor(() => expect(listAccounts).toHaveBeenCalled());
-    expect(screen.queryByRole("heading", { name: /^Accounts/ })).toBeNull();
+    await waitFor(() => expect(fetchConnections).toHaveBeenCalled());
     expect(screen.getByRole("button", { name: "Connect" })).toBeInTheDocument();
+    // No row to list: no fetch, and no skeleton that would shift the page.
+    expect(listAccounts).not.toHaveBeenCalled();
+    expect(screen.queryByRole("heading", { name: /^Accounts/ })).toBeNull();
+    expect(document.querySelector(".ui-list-skeleton-row")).toBeNull();
   });
 
   it("hides session transfer by default, even for a cookie app", async () => {
@@ -318,10 +322,36 @@ describe("AppDetail", () => {
   it("an app without a recipe shows no auto-reconnect state", async () => {
     vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie" });
     vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [account(9, { label: "Work", instanceHost: "acme.example.com" })],
+    } as never);
+    renderAt("acme");
+    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
+    expect(within(box).queryByText(/auto-reconnect/)).toBeNull();
+    expect(within(box).queryByRole("button", { name: /Auto-reconnect/ })).toBeNull();
+  });
+
+  it("hides a lone account row that has nothing to show and nothing to do", async () => {
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
     vi.mocked(listAccounts).mockResolvedValue({ accounts: [account(9, { label: "Work" })] } as never);
     renderAt("acme");
-    await screen.findByRole("heading", { name: "Accounts (1)" });
-    expect(screen.queryByText(/auto-reconnect/)).toBeNull();
+    await waitFor(() => expect(listAccounts).toHaveBeenCalled());
+    await screen.findByRole("button", { name: "Reconnect" });
+    // Let the accounts query settle before asserting the box never appeared.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByRole("heading", { name: /^Accounts/ })).toBeNull();
+  });
+
+  it("an older server that sends no account count still lists an expired cookie account with reconnect state", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie", autoReconnect: { credentials: [] } });
+    vi.mocked(fetchConnections).mockResolvedValue({
+      connections: [{ name: "acme", connected: false, autoReconnect: { bindings: {}, missing: [], dead: true } }],
+    });
+    vi.mocked(listAccounts).mockResolvedValue({ accounts: [account(9, { label: "Work", connected: false })] } as never);
+    renderAt("acme");
+    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
+    // The row lacks autoReconnect, so the connection entry's state stands in for it.
+    expect(within(box).getByText("session expired")).toBeInTheDocument();
   });
 
   it("does not carry settings edits from one app to another", async () => {

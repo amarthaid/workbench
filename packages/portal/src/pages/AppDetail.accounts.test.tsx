@@ -110,15 +110,15 @@ beforeEach(() => {
 });
 
 describe("flag off, or one account: one row, page-level actions", () => {
-  it("flag off: the one account is listed, with no Add account and no per-row management", async () => {
+  it("flag off: one account with nothing to show gets no card, no Add account and no per-row management", async () => {
     auth.multi = false;
     setup([acct(1, "default", "Work", { isDefault: true })]);
     renderAt();
     await screen.findByRole("button", { name: "Reconnect" });
-    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
-    expect(within(box).getByText("Work")).toBeInTheDocument();
-    expect(within(box).queryByText("Default")).toBeNull();
-    expect(within(box).queryByRole("button")).toBeNull();
+    await waitFor(() => expect(listAccounts).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 0));
+    // A lone row with no host, state or signed-in-as and no actions is not worth a card.
+    expect(screen.queryByRole("heading", { name: /^Accounts/ })).toBeNull();
     expect(screen.queryByRole("button", { name: "Add account" })).toBeNull();
     expect(screen.getAllByRole("button", { name: "Disconnect" })).toHaveLength(1);
   });
@@ -141,8 +141,8 @@ describe("flag off, or one account: one row, page-level actions", () => {
     await screen.findByRole("button", { name: "Add account" });
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
-    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
-    expect(within(box).queryByRole("button", { name: /Set default|Edit label|Reconnect|Disconnect/ })).toBeNull();
+    // The lone row has nothing to show and no actions: no card at all.
+    expect(screen.queryByRole("heading", { name: /^Accounts/ })).toBeNull();
     expect(screen.queryByText("Name your accounts so you and your agents can tell them apart. Edit label on each row.")).toBeNull();
   });
 

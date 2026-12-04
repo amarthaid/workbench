@@ -56,11 +56,14 @@ export function AppAccounts({
   integration,
   flow,
   manage,
+  expected,
   fallbackStatus,
 }: {
   integration: IntegrationDetail;
   flow: Flow;
   manage: boolean;
+  /** How many accounts GET /api/connections counted. The skeleton shows only from two, where the box is sure to stay. */
+  expected?: number;
   /** The default account's auto-reconnect state from GET /api/connections, for a server that does not send it per row. */
   fallbackStatus?: ReconnectStatus;
 }) {
@@ -124,13 +127,47 @@ export function AppAccounts({
   }
 
   if (isLoading) {
+    // One account may turn out to have nothing to show (see below), so a
+    // skeleton there could vanish again: only hold the space from two.
+    if ((expected ?? 0) < 2) return null;
     return (
       <Box title="Accounts">
-        <ListSkeleton rows={1} />
+        <ListSkeleton rows={Math.min(expected ?? 2, 3)} />
       </Box>
     );
   }
   if (accounts.length === 0) return null;
+
+  const rows = accounts.map((a) => {
+    const title = many ? accountTitle(a) : rowTitle(a, appLabel);
+    const status = statusOf(a);
+    const summary = status ? reconnectSummary(status) : undefined;
+    const facts = [
+      a.instanceHost ? <span key="host">{a.instanceHost}</span> : null,
+      summary ? (
+        <span key="reconnect" className={`wb-account-reconnect is-${summary.tone}`} title={summary.title}>
+          <span className="wb-account-dot" aria-hidden="true" />
+          <span className="wb-account-reconnect-text">{summary.text}</span>
+        </span>
+      ) : null,
+      a.remoteId && a.remoteId !== a.label && a.remoteId !== title ? (
+        <span key="remote">Signed in as {a.remoteId}</span>
+      ) : null,
+      !a.connected ? <span key="off">Not connected</span> : null,
+    ].filter(Boolean);
+    // Every recipe gets the action: one with credentials to bind, and an
+    // SSO one (nothing to bind) whose dialog still says how it signs in
+    // again and why the last attempt failed.
+    const canConfigure = credentials !== undefined && status !== undefined;
+    return { a, title, facts, canConfigure };
+  });
+
+  // A lone row with nothing to say (no host, no state, no signed-in-as) and
+  // nothing to do reads as an empty "Accounts (1)": the header's Connected
+  // badge already says all there is.
+  const lone = rows.length === 1 ? rows[0] : undefined;
+  // Who it is signed in as counts even when it is the row's own title.
+  if (lone && lone.facts.length === 0 && !lone.a.remoteId && !lone.canConfigure && !many) return null;
 
   return (
     <>
@@ -141,27 +178,7 @@ export function AppAccounts({
           </p>
         )}
         {error && <div className="ui-form-error wb-accounts-error">{error}</div>}
-        {accounts.map((a) => {
-          const title = many ? accountTitle(a) : rowTitle(a, appLabel);
-          const status = statusOf(a);
-          const summary = status ? reconnectSummary(status) : undefined;
-          const facts = [
-            a.instanceHost ? <span key="host">{a.instanceHost}</span> : null,
-            summary ? (
-              <span key="reconnect" className={`wb-account-reconnect is-${summary.tone}`} title={summary.title}>
-                <span className="wb-account-dot" aria-hidden="true" />
-                <span className="wb-account-reconnect-text">{summary.text}</span>
-              </span>
-            ) : null,
-            a.remoteId && a.remoteId !== a.label && a.remoteId !== title ? (
-              <span key="remote">Signed in as {a.remoteId}</span>
-            ) : null,
-            !a.connected ? <span key="off">Not connected</span> : null,
-          ].filter(Boolean);
-          // Every recipe gets the action: one with credentials to bind, and an
-          // SSO one (nothing to bind) whose dialog still says how it signs in
-          // again and why the last attempt failed.
-          const canConfigure = credentials !== undefined && status !== undefined;
+        {rows.map(({ a, title, facts, canConfigure }) => {
           return (
             <ListRow
               key={a.id}

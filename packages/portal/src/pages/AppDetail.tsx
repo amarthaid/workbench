@@ -65,7 +65,9 @@ export default function AppDetail() {
     return rows.find((c) => c.name === name);
   }, [connectionsData, name]);
   const connected = connectionRow?.connected === true;
-  const accountCount = connectionRow?.accounts ?? (connected ? 1 : 0);
+  // An older server sends no count: a connected app, or one with reconnect
+  // state (which lives on a connection row, expired or not), has one.
+  const accountCount = connectionRow?.accounts ?? (connected || connectionRow?.autoReconnect ? 1 : 0);
 
   if (isLoading) {
     return (
@@ -173,12 +175,15 @@ export default function AppDetail() {
       {flow.error && <div className="ui-form-error">{flow.error}</div>}
 
       <div className="wb-section-gap">
-        {listsAccounts && (
+        {/* No account row yet (or the connections list still loading): nothing to
+            fetch and no skeleton, so the page does not shift for an app never connected. */}
+        {listsAccounts && accountCount > 0 && (
           <AppAccounts
             key={data.name}
             integration={data}
             flow={flow}
             manage={accountsOn}
+            expected={accountCount}
             fallbackStatus={connectionRow?.autoReconnect}
           />
         )}
