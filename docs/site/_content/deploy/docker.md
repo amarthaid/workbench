@@ -367,4 +367,41 @@ through one replica is a 404 on the others. The Spaces call rate limit is
 counted per process, so it is approximate across replicas. See
 [Spaces](../integrations/spaces.md).
 
+### Rolling deploys
+
+Two pods overlap during a `RollingUpdate`, and the browser profiles volume is
+shared, so for a few seconds a user's Chromium can still be running in the old
+pod while the new pod takes their requests. On `SIGTERM` (and `SIGINT`) the
+server stops taking requests, ends long-lived streams (live view, browser
+audio) so their clients reconnect elsewhere, closes every Chromium it owns so
+each one removes its own profile lock, then flushes audit and closes the
+database, all within `SHUTDOWN_TIMEOUT_MS` (default 25 s). Under
+`CLUSTER_ENABLED` the primary forwards the signal to each worker and waits for
+them. A new pod that finds a lock from another host waits up to
+`BROWSER_LOCK_WAIT_MS` (default 15 s) for it to go before treating it as stale.
+
+There is no readiness route: once shutdown starts the server stops listening,
+so a TCP probe fails, and a `preStop` sleep gives the endpoint controller time
+to take the pod out of rotation before the signal arrives. Recommended
+settings:
+
+```yaml
+spec:
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    spec:
+      # > preStop sleep + SHUTDOWN_TIMEOUT_MS, with slack: 10 + 25 + 5
+      terminationGracePeriodSeconds: 40
+      containers:
+        - name: workbench
+          lifecycle:
+            preStop:
+              exec: { command: ["sleep", "10"] }
+```
+
+Full reasoning:
+[graceful shutdown on rolling deploys](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md).
+
 Run TLS at the proxy. The server speaks plain HTTP.

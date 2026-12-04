@@ -37,6 +37,7 @@ values so the suite runs without setup.
 | `PORTAL_DIST_DIR` | string | `./portal` | no | First candidate path for the built portal SPA |
 | `INSTANCE_SETTINGS_POLL_SECONDS` | positive integer | `5` | no | How often each process re-reads the admin-set instance settings (disabled integrations, custom-app policy). A change made through one process applies there at once; other workers and pods pick it up within this many seconds |
 | `PLUGINS_DIR` | string | `./plugins` | no | External plugin directory. Always resolved to an absolute path before import |
+| `SHUTDOWN_TIMEOUT_MS` | positive integer | `25000` | no | Upper bound on graceful shutdown after `SIGTERM`/`SIGINT`: stop taking requests, close every Chromium the process owns, flush audit, close the database. The process exits when it runs out even if a step hangs. Keep it below `terminationGracePeriodSeconds` minus the `preStop` sleep. See [graceful shutdown](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md) |
 
 > [!WARNING] The default `PORTAL_URL` does not match the dev portal
 > The Vite dev server binds port 3000 with `strictPort`, so the default
@@ -88,6 +89,7 @@ not portal-side.
 | `BROWSER_PROFILES_DIR` | string | `dirname(DATABASE_URL)/browser-profiles` | no | Root for per-user Chromium profiles |
 | `BROWSER_SESSION_TTL_SECONDS` | positive integer | `300` | no | Idle cutoff before a warm browser session is killed. Checked every 30 seconds |
 | `BROWSER_LAUNCH_TIMEOUT_MS` | positive integer | `15000` | no | How long a chromium launch may take to bring DevTools up before the call fails. A cold start in a container measured 5.3 s; raise it on slow storage or small nodes |
+| `BROWSER_LOCK_WAIT_MS` | non-negative integer | `15000` | no | How long a Chromium spawn waits for a profile `SingletonLock` held by **another host** (a pod still shutting down during a rolling deploy) to be released before it clears the lock as stale. A lock from this host whose process is alive is never cleared; one whose process is gone is cleared at once. `0` = clear another host's lock at once (the old behaviour) |
 | `BROWSER_PROFILE_TTL_DAYS` | non-negative integer | `30` | no | Age at which an unused whole profile is **deleted**. `0` disables deletion |
 | `BROWSER_PROFILE_REAP_INTERVAL_SECONDS` | positive integer | `3600` | no | Disk-reaper interval. It also runs once immediately at boot |
 | `BROWSER_DISK_CACHE_MB` | non-negative integer | `32` | no | Becomes Chromium's `--disk-cache-size` |
