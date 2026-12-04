@@ -1,15 +1,26 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { EventEmitter } from "node:events";
 
-const { spawnMock } = vi.hoisted(() => ({ spawnMock: vi.fn() }));
+const { spawnMock, execFileMock } = vi.hoisted(() => ({ spawnMock: vi.fn(), execFileMock: vi.fn() }));
 vi.mock("node:child_process", async (orig) => ({
   ...(await orig<typeof import("node:child_process")>()),
   spawn: spawnMock,
+  execFile: execFileMock,
 }));
 
 import { mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { spawnProfileChromium, userProfileDir } from "../src/auth/profile-chromium";
+import { resetChromiumVersionCache, headedUserAgent } from "../src/auth/browser-identity";
+import { config } from "../src/config";
+
+type ExecCb = (err: Error | null, stdout: string, stderr: string) => void;
+// `chromium --version`, answered without a real binary.
+function versionReply(out: string | Error) {
+  return (_file: string, _args: string[], _opts: unknown, cb: ExecCb) => {
+    setImmediate(() => (out instanceof Error ? cb(out, "", "") : cb(null, out, "")));
+  };
+}
 
 // A chromium that dies at once: spawnProfileChromium rejects fast, and the
 // only thing under test is what it handed to spawn().
@@ -20,7 +31,11 @@ function deadProc() {
 }
 
 describe("spawnProfileChromium spawn options", () => {
-  beforeEach(() => spawnMock.mockReset().mockImplementation(deadProc));
+  beforeEach(() => {
+    spawnMock.mockReset().mockImplementation(deadProc);
+    execFileMock.mockReset().mockImplementation(versionReply("Chromium 148.0.7778.5\n"));
+    resetChromiumVersionCache();
+  });
 
   it("appends extraArgs and passes env through to spawn", async () => {
     const env = { PULSE_SERVER: "unix:/x/native" };
@@ -93,5 +108,93 @@ describe("spawnProfileChromium spawn options", () => {
   it("defaults env to process.env", async () => {
     await expect(spawnProfileChromium("spawn-opts-user")).rejects.toThrow(/exited/);
     expect(spawnMock.mock.calls[0][2].env).toBe(process.env);
+  });
+});
+
+describe("spawnProfileChromium browser identity flags", () => {
+  const saved = { hide: config.BROWSER_HIDE_AUTOMATION, ua: config.BROWSER_USER_AGENT };
+  beforeEach(() => {
+    spawnMock.mockReset().mockImplementation(deadProc);
+    execFileMock.mockReset().mockImplementation(versionReply("Chromium 148.0.7778.5\n"));
+    resetChromiumVersionCache();
+    config.BROWSER_HIDE_AUTOMATION = saved.hide;
+    config.BROWSER_USER_AGENT = saved.ua;
+  });
+  afterEach(() => {
+    config.BROWSER_HIDE_AUTOMATION = saved.hide;
+    config.BROWSER_USER_AGENT = saved.ua;
+  });
+
+  async function launchArgs(): Promise<string[]> {
+    await expect(spawnProfileChromium("spawn-identity-user")).rejects.toThrow(/exited/);
+    return spawnMock.mock.calls[0][1] as string[];
+  }
+
+  it("hides automation and sends the headed user agent by default", async () => {
+    expect(config.BROWSER_HIDE_AUTOMATION).toBe(true);
+    expect(config.BROWSER_USER_AGENT).toBeUndefined();
+    const args = await launchArgs();
+    expect(args).toContain("--disable-blink-features=AutomationControlled");
+    expect(args).toContain(`--user-agent=${headedUserAgent(148)}`);
+    expect(args.join(" ")).not.toContain("Headless");
+    // Asked of the binary spawn is about to run, once.
+    expect(execFileMock).toHaveBeenCalledTimes(1);
+    expect(execFileMock.mock.calls[0][0]).toBe(spawnMock.mock.calls[0][0]);
+    expect(execFileMock.mock.calls[0][1]).toEqual(["--version"]);
+  });
+
+  it("asks the binary for its version once per process", async () => {
+    await launchArgs();
+    spawnMock.mockClear();
+    const args = await launchArgs();
+    expect(args).toContain(`--user-agent=${headedUserAgent(148)}`);
+    expect(execFileMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves the automation switch alone with BROWSER_HIDE_AUTOMATION=false", async () => {
+    config.BROWSER_HIDE_AUTOMATION = false;
+    const args = await launchArgs();
+    expect(args.join(" ")).not.toContain("AutomationControlled");
+    expect(args.some((a) => a.startsWith("--user-agent="))).toBe(true);
+  });
+
+  it("passes BROWSER_USER_AGENT verbatim without asking the binary", async () => {
+    const ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+    config.BROWSER_USER_AGENT = ua;
+    const args = await launchArgs();
+    expect(args.filter((a) => a.startsWith("--user-agent="))).toEqual([`--user-agent=${ua}`]);
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps chromium's own user agent with BROWSER_USER_AGENT=off", async () => {
+    config.BROWSER_USER_AGENT = "off";
+    const args = await launchArgs();
+    expect(args.some((a) => a.startsWith("--user-agent"))).toBe(false);
+    expect(args).toContain("--disable-blink-features=AutomationControlled");
+    expect(execFileMock).not.toHaveBeenCalled();
+  });
+
+  it("launches without --user-agent when the version cannot be read", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    execFileMock.mockImplementation(versionReply(Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" })));
+    const args = await launchArgs();
+    expect(args.some((a) => a.startsWith("--user-agent"))).toBe(false);
+    expect(args).toContain("--disable-blink-features=AutomationControlled");
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("could not read chromium's version"));
+    warn.mockRestore();
+  });
+
+  it("launches without --user-agent when the version output is not recognised", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    execFileMock.mockImplementation(versionReply("something else\n"));
+    const args = await launchArgs();
+    expect(args.some((a) => a.startsWith("--user-agent"))).toBe(false);
+    warn.mockRestore();
+  });
+
+  it("launches without --user-agent when execFile throws synchronously", async () => {
+    execFileMock.mockImplementation(() => { throw new Error("EAGAIN"); });
+    const args = await launchArgs();
+    expect(args.some((a) => a.startsWith("--user-agent"))).toBe(false);
   });
 });

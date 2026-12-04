@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isValidUserAgent, USER_AGENT_MAX_LENGTH, USER_AGENT_OFF } from "./auth/browser-identity";
 
 // Comma-separated allowlist of admin emails. Trimmed and lowercased once here so
 // every comparison elsewhere is a plain `includes`. Empty entries are dropped:
@@ -161,6 +162,30 @@ export const configSchema = z.object({
     .enum(["true", "false", "1", "0"])
     .default("true")
     .transform((v) => v === "true" || v === "1"),
+  // Launch chromium with --disable-blink-features=AutomationControlled, so
+  // navigator.webdriver is false. Google's sign-in refuses a browser that
+  // reports automation ("This browser or app may not be secure"), which breaks
+  // a Google login in the capture browser (src/auth/browser-identity.ts).
+  BROWSER_HIDE_AUTOMATION: z
+    .enum(["true", "false", "1", "0"])
+    .default("true")
+    .transform((v) => v === "true" || v === "1"),
+  // The user agent chromium sends. Unset or empty: the one chromium itself
+  // reports when headed on this OS, built from the binary's version (headless
+  // chromium says "HeadlessChrome", which Google's sign-in refuses). "off":
+  // chromium's own (headless) user agent. Anything else is passed verbatim
+  // (surrounding whitespace trimmed): printable ASCII, at most 512 characters.
+  BROWSER_USER_AGENT: z
+    .string()
+    .optional()
+    .transform((v) => {
+      const s = v?.trim();
+      if (!s) return undefined;
+      return s.toLowerCase() === USER_AGENT_OFF ? USER_AGENT_OFF : s;
+    })
+    .refine((v) => v === undefined || isValidUserAgent(v), {
+      message: `BROWSER_USER_AGENT must be printable ASCII on one line, at most ${USER_AGENT_MAX_LENGTH} characters (or "off")`,
+    }),
   BROWSER_AUDIO_ENABLED: z
     .enum(["true", "false", "1", "0"])
     .default("false")
