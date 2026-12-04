@@ -14,14 +14,16 @@ import {
   profilesBaseDir,
   profileDirName,
   clearOwnDeadLock,
+  thisLeaseName,
 } from "./profile-chromium";
-import { listReleaseRequests, withdrawRelease } from "./profile-lease";
+import { listReleaseRequests, withdrawRelease, volumeNow, reapStaleLeases, clockProbeName, type ReleaseRequest } from "./profile-lease";
 import { CDP_ORIGIN } from "./cdp-origin";
 import { trimProfileCaches } from "./profile-disk";
 import { installBrowserNetGuard, type BrowserNetGuard } from "./agent-net-guard";
 import { registerDebugPort, unregisterDebugPort } from "./browser-url";
 import { startProxyAuth, filterCookies } from "./cookie";
-import { configureDownloads, cancelDownloads } from "./browser-downloads";
+import { configureDownloads, cancelDownloads, hasActiveDownload } from "./browser-downloads";
+import { browserToolCallsInFlight } from "./browser-activity";
 import { deviceKey, pulseFor, releasePulse, type PulseDevices, type PulseManager } from "../audio/pulse";
 import type { CookieData, RawCookie } from "./cookie";
 
@@ -843,67 +845,143 @@ export function reapIdleSessions(now = Date.now()): void {
 // requester spawns on it a moment later. See
 // docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
 
-/** A marker nobody answered for this long is dropped: its requester gave up long ago. */
-const RELEASE_MARKER_MAX_AGE_MS = 60_000;
+/**
+ * Slack on top of BROWSER_LOCK_WAIT_MS before a marker counts as abandoned. A
+ * requester writes its marker once and withdraws it when it stops waiting,
+ * at most BROWSER_LOCK_WAIT_MS later; one older than that plus this slack
+ * belongs to a requester that died, and answering it would close a browser
+ * nobody is waiting for.
+ */
+export const RELEASE_MARKER_SLACK_MS = 5_000;
+
+/** How many browsers one watcher pass closes at the same time. */
+export const RELEASE_CLOSE_CONCURRENCY = 8;
+
+/**
+ * Whether this module sees the user's browser in use right now: a browser_*
+ * tool call in flight, a private tab open or opening (a reconnect recipe), or
+ * a download whose bytes are still moving. The live view and audio are
+ * checked by the caller (auth/browser-busy.ts), which can import them.
+ */
+export function isBrowserInUseHere(userId: string): boolean {
+  if (browserToolCallsInFlight(userId) > 0) return true;
+  const s = warmSessions.get(userId);
+  if (s && (s.privateTabs.size > 0 || s.pendingPrivateOpens > 0)) return true;
+  return hasActiveDownload(userId);
+}
 
 export interface ReleaseWatchOpts {
-  /** True while someone is watching this user's browser (live view): ignore the request then. */
+  /** True while this user's browser is in use (auth/browser-busy.ts): the request is not answered then. */
   isBusy?: (userId: string) => boolean;
   /** Test seams. */
   baseDir?: string;
   hostname?: string;
+  /** The volume's clock (volumeNow), the clock that stamped the markers. */
   now?: number;
+  maxAgeMs?: number;
   log?: (m: string) => void;
+}
+
+/** Run fn over items, at most `limit` at a time. */
+async function eachLimited<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const item = items[next++];
+      await fn(item).catch(() => undefined);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
 /**
  * One pass over the release markers. Returns the users whose chromium was
- * closed. A marker for a profile whose chromium this process owns is
- * answered by closing it gracefully, unless the live view is streaming it
- * (then the requester times out with a retryable error). A marker for a
- * profile locked by this host but owned by nothing (a chromium that died
+ * closed.
+ *
+ * Marker ages are judged on the volume's clock: the marker's mtime (stamped
+ * by the file server) against a probe file this process rewrites on the same
+ * volume (volumeNow). The `at` the requester writes comes from its own
+ * clock and is only informational. A marker older than BROWSER_LOCK_WAIT_MS
+ * plus RELEASE_MARKER_SLACK_MS is deleted unanswered, whoever owns the
+ * profile and whether or not the browser is busy: its requester stopped
+ * waiting.
+ *
+ * A fresh marker for a profile whose chromium this process owns is answered
+ * by closing it gracefully, unless the browser is in use (isBusy): then the
+ * marker stays and the requester times out with a retryable error. Closes
+ * run concurrently, RELEASE_CLOSE_CONCURRENCY at a time. A fresh marker for
+ * a profile locked by this host but owned by nothing (a chromium that died
  * here) is answered by clearing that lock.
  */
 export async function handleReleaseRequests(opts: ReleaseWatchOpts = {}): Promise<string[]> {
   const base = opts.baseDir ?? profilesBaseDir();
   const host = opts.hostname ?? hostname();
   const log = opts.log ?? ((m: string) => console.log(m));
-  const now = opts.now ?? Date.now();
   const released: string[] = [];
   const requests = await listReleaseRequests(base);
   if (!requests.length) return released;
+  const now = opts.now ?? (await volumeNow(base, thisLeaseName(host)));
+  const maxAge = opts.maxAgeMs ?? config.BROWSER_LOCK_WAIT_MS + RELEASE_MARKER_SLACK_MS;
+  const stale = new Set(requests.filter((r) => now - r.mtimeMs > maxAge));
+  if (stale.size) {
+    await Promise.all([...stale].map((r) => withdrawRelease(base, r.dirName)));
+    log(`[browser] dropped ${stale.size} abandoned release request(s) older than ${maxAge}ms`);
+  }
   const byDir = new Map<string, string>();
   for (const userId of warmSessions.keys()) byDir.set(profileDirName(userId), userId);
   const starting = new Set([...activeProfiles, ...startingSessions.keys(), ...closingSessions.keys()].map(profileDirName));
+  const toClose: { req: ReleaseRequest; userId: string }[] = [];
   for (const req of requests) {
+    if (stale.has(req)) continue;
     const userId = byDir.get(req.dirName);
     if (userId) {
-      if (opts.isBusy?.(userId)) continue; // the marker stays; answered once the view goes away
-      log(`[browser] closing a browser another server (${req.host || "unknown"}) asked for`);
-      await closeBrowserSession(userId).catch(() => undefined);
-      await withdrawRelease(base, req.dirName);
-      released.push(userId);
+      if (opts.isBusy?.(userId)) continue; // the marker stays; answered once the browser is free, if the requester still waits
+      toClose.push({ req, userId });
       continue;
     }
     if (starting.has(req.dirName)) continue;
     if (await clearOwnDeadLock(join(base, req.dirName), host).catch(() => false)) {
       log(`[browser] cleared a dead browser's profile lock another server asked for`);
       await withdrawRelease(base, req.dirName);
-      continue;
     }
-    if (req.at && now - req.at > RELEASE_MARKER_MAX_AGE_MS) await withdrawRelease(base, req.dirName);
   }
+  await eachLimited(toClose, RELEASE_CLOSE_CONCURRENCY, async ({ req, userId }) => {
+    log(`[browser] closing a browser another server (${req.host || "unknown"}) asked for`);
+    await closeBrowserSession(userId).catch(() => undefined);
+    await withdrawRelease(base, req.dirName);
+    released.push(userId);
+  });
   return released;
+}
+
+/** Lease files older than this many TTLs belong to hosts that are not coming back. */
+export const STALE_LEASE_TTLS = 10;
+/** Sweep stale leases once per this many watcher polls (about a minute). */
+const LEASE_SWEEP_EVERY = 60;
+
+/** Remove lease files of hosts dead for more than STALE_LEASE_TTLS lease TTLs. Bounded per call. */
+export async function sweepStaleLeases(opts: { baseDir?: string; hostname?: string; now?: number } = {}): Promise<number> {
+  const base = opts.baseDir ?? profilesBaseDir();
+  const self = thisLeaseName(opts.hostname ?? hostname());
+  const now = opts.now ?? (await volumeNow(base, self));
+  return reapStaleLeases(base, {
+    maxAgeMs: STALE_LEASE_TTLS * config.BROWSER_HOST_LEASE_TTL_MS,
+    now,
+    keep: [self, clockProbeName(self)],
+  });
 }
 
 let releaseWatcher: NodeJS.Timeout | null = null;
 export function startReleaseWatcher(opts: ReleaseWatchOpts & { intervalMs?: number } = {}): void {
   if (releaseWatcher) return;
   let running = false;
+  let polls = 0;
   releaseWatcher = setInterval(() => {
     if (running || shuttingDown) return;
     running = true;
+    const sweep = ++polls % LEASE_SWEEP_EVERY === 0;
     void handleReleaseRequests(opts)
+      .then(() => (sweep ? sweepStaleLeases({ baseDir: opts.baseDir, hostname: opts.hostname }) : 0))
       .catch((e: unknown) => console.warn(`[browser] release watcher: ${(e as Error).message}`))
       .finally(() => { running = false; });
   }, opts.intervalMs ?? 1000);

@@ -63,6 +63,12 @@ export function getAudio(userId: string): AudioSession | undefined {
   return sessions.get(userId);
 }
 
+/** True while this user has a browser audio session that has not ended (or one is starting). */
+export function isAudioActive(userId: string): boolean {
+  const s = sessions.get(userId);
+  return (!!s && !s.ended) || starting.has(userId);
+}
+
 function originOf(url: string): string | null {
   try {
     const u = new URL(url);

@@ -69,9 +69,13 @@ import {
   closeAllBrowserSessions,
   resetShutdownForTests,
   handleReleaseRequests,
+  isBrowserInUseHere,
+  sweepStaleLeases,
 } from "../src/auth/browser-session";
-import { requestRelease, listReleaseRequests } from "../src/auth/profile-lease";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, lstatSync } from "node:fs";
+import { requestRelease, listReleaseRequests, RELEASE_DIR, HOSTS_DIR, touchLease } from "../src/auth/profile-lease";
+import { _test as downloadsTest } from "../src/auth/browser-downloads";
+import { trackBrowserToolCall } from "../src/auth/browser-activity";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, lstatSync, utimesSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WarmSession } from "../src/auth/browser-session";
@@ -293,6 +297,91 @@ describe("handleReleaseRequests", () => {
     // The marker stays: answered once the view goes away, if the requester still waits.
     await expect(listReleaseRequests(base)).resolves.toHaveLength(1);
     await closeBrowserSession("u-rel-view");
+  });
+
+  const ageMarker = (dirName: string, ms: number) => {
+    const t = (Date.now() - ms) / 1000;
+    utimesSync(join(base, RELEASE_DIR, dirName), t, t);
+  };
+
+  it("drops a marker older than the lock wait plus slack without closing anything", async () => {
+    const p = exitingProc();
+    spawnProc(p);
+    await ensureSession("u-rel-old");
+    await requestRelease(base, "u-rel-old", "pod-c");
+    ageMarker("u-rel-old", 60_000);
+    await expect(
+      handleReleaseRequests({ baseDir: base, hostname: "pod-b", maxAgeMs: 15_000, log: () => undefined })
+    ).resolves.toEqual([]);
+    expect(p.kill).not.toHaveBeenCalled();
+    expect(getWarmSession("u-rel-old")).toBeDefined();
+    await expect(listReleaseRequests(base)).resolves.toEqual([]);
+    await closeBrowserSession("u-rel-old");
+  });
+
+  it("drops an abandoned marker even while the browser is busy", async () => {
+    const p = exitingProc();
+    spawnProc(p);
+    await ensureSession("u-rel-old-busy");
+    await requestRelease(base, "u-rel-old-busy", "pod-c");
+    ageMarker("u-rel-old-busy", 60_000);
+    await handleReleaseRequests({ baseDir: base, hostname: "pod-b", maxAgeMs: 15_000, isBusy: () => true, log: () => undefined });
+    await expect(listReleaseRequests(base)).resolves.toEqual([]);
+    expect(getWarmSession("u-rel-old-busy")).toBeDefined();
+    await closeBrowserSession("u-rel-old-busy");
+  });
+
+  it("judges marker age on the volume's clock, not this node's", async () => {
+    const p = exitingProc();
+    spawnProc(p);
+    await ensureSession("u-rel-skew");
+    await requestRelease(base, "u-rel-skew", "pod-c");
+    // The server clock runs an hour behind this node: the marker was stamped
+    // a second ago on the server's clock, which is fresh.
+    const server = Date.now() - 3_600_000;
+    utimesSync(join(base, RELEASE_DIR, "u-rel-skew"), (server - 1_000) / 1000, (server - 1_000) / 1000);
+    await expect(
+      handleReleaseRequests({ baseDir: base, hostname: "pod-b", now: server, maxAgeMs: 15_000, log: () => undefined })
+    ).resolves.toEqual(["u-rel-skew"]);
+  });
+
+  it("closes the browsers it was asked for concurrently", async () => {
+    const { EventEmitter } = require("node:events");
+    const queue: any[] = [];
+    let open = 0;
+    let maxOpen = 0;
+    const slowProc = () => {
+      const p = new EventEmitter();
+      p.exitCode = null;
+      p.signalCode = null;
+      p.kill = vi.fn();
+      queue.push(p);
+      return p;
+    };
+    cdpHooks.browserClose = () => {
+      const p = queue.shift();
+      if (!p) return;
+      open++;
+      maxOpen = Math.max(maxOpen, open);
+      setTimeout(() => { open--; p.exitCode = 0; p.emit("exit", 0, null); }, 80);
+    };
+    spawnProc(slowProc());
+    await ensureSession("u-par-1");
+    spawnProc(slowProc());
+    await ensureSession("u-par-2");
+    await requestRelease(base, "u-par-1", "pod-c");
+    await requestRelease(base, "u-par-2", "pod-c");
+    const done = await handleReleaseRequests({ baseDir: base, hostname: "pod-b", log: () => undefined });
+    expect(done.sort()).toEqual(["u-par-1", "u-par-2"]);
+    expect(maxOpen).toBe(2);
+    await expect(listReleaseRequests(base)).resolves.toEqual([]);
+  });
+
+  it("drops a stale marker for a profile nobody here owns", async () => {
+    await requestRelease(base, "u-nobody", "pod-c");
+    ageMarker("u-nobody", 60_000);
+    await handleReleaseRequests({ baseDir: base, hostname: "pod-b", maxAgeMs: 15_000, log: () => undefined });
+    await expect(listReleaseRequests(base)).resolves.toEqual([]);
   });
 
   it("clears a lock a dead chromium on this host left, when asked, and touches nothing else", async () => {
@@ -589,5 +678,88 @@ describe("tabs", () => {
     await closeBrowserSession("u1");
     expect(spy).toHaveBeenCalled();
     expect(getWarmSession("u1")).toBeUndefined();
+  });
+});
+
+describe("isBrowserInUseHere", () => {
+  it("is true while a browser tool call runs for that user, and only that user", async () => {
+    let finish!: () => void;
+    const call = trackBrowserToolCall("u-busy-tool", () => new Promise<void>((r) => { finish = r; }));
+    expect(isBrowserInUseHere("u-busy-tool")).toBe(true);
+    expect(isBrowserInUseHere("u-other")).toBe(false);
+    finish();
+    await call;
+    expect(isBrowserInUseHere("u-busy-tool")).toBe(false);
+  });
+
+  it("counts a failing tool call out again", async () => {
+    await expect(trackBrowserToolCall("u-busy-fail", async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+    expect(isBrowserInUseHere("u-busy-fail")).toBe(false);
+  });
+
+  it("is true while a private tab is open or opening (a reconnect recipe)", async () => {
+    const s = await ensureSession("u-busy-private");
+    expect(isBrowserInUseHere("u-busy-private")).toBe(false);
+    s.pendingPrivateOpens = 1;
+    expect(isBrowserInUseHere("u-busy-private")).toBe(true);
+    s.pendingPrivateOpens = 0;
+    s.privateTabs.set("P1", {} as never);
+    expect(isBrowserInUseHere("u-busy-private")).toBe(true);
+    s.privateTabs.clear();
+    await closeBrowserSession("u-busy-private");
+  });
+
+  it("is true while a download is in progress, not while one is merely armed", () => {
+    const state = { userId: "u-busy-dl", begun: new Map<string, string>(), settled: false, unsubscribe: () => undefined };
+    downloadsTest.pending.set("h-busy", state);
+    try {
+      expect(isBrowserInUseHere("u-busy-dl")).toBe(false);
+      state.begun.set("guid-1", "file.pdf");
+      expect(isBrowserInUseHere("u-busy-dl")).toBe(true);
+      state.settled = true;
+      expect(isBrowserInUseHere("u-busy-dl")).toBe(false);
+    } finally {
+      downloadsTest.pending.delete("h-busy");
+    }
+  });
+
+  it("keeps the marker while a tool call is in flight, then answers it", async () => {
+    const base = mkdtempSync(join(tmpdir(), "rel-busy-"));
+    try {
+      const p = exitingProc();
+      spawnProc(p);
+      await ensureSession("u-busy-rel");
+      await requestRelease(base, "u-busy-rel", "pod-c");
+      let finish!: () => void;
+      const call = trackBrowserToolCall("u-busy-rel", () => new Promise<void>((r) => { finish = r; }));
+      const opts = { baseDir: base, hostname: "pod-b", isBusy: isBrowserInUseHere, log: () => undefined };
+      await expect(handleReleaseRequests(opts)).resolves.toEqual([]);
+      await expect(listReleaseRequests(base)).resolves.toHaveLength(1);
+      finish();
+      await call;
+      await expect(handleReleaseRequests(opts)).resolves.toEqual(["u-busy-rel"]);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("sweepStaleLeases", () => {
+  it("removes leases dead for more than ten TTLs and keeps this host's own", async () => {
+    const base = mkdtempSync(join(tmpdir(), "sweep-"));
+    try {
+      await touchLease(base, "pod-gone");
+      await touchLease(base, "pod-recent");
+      await touchLease(base, "pod-self");
+      const old = (Date.now() - 3_600_000) / 1000;
+      utimesSync(join(base, HOSTS_DIR, "pod-gone"), old, old);
+      utimesSync(join(base, HOSTS_DIR, "pod-self"), old, old);
+      await expect(sweepStaleLeases({ baseDir: base, hostname: "pod-self" })).resolves.toBe(1);
+      expect(existsSync(join(base, HOSTS_DIR, "pod-gone"))).toBe(false);
+      expect(existsSync(join(base, HOSTS_DIR, "pod-recent"))).toBe(true);
+      expect(existsSync(join(base, HOSTS_DIR, "pod-self"))).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });

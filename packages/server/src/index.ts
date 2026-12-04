@@ -30,7 +30,8 @@ import { registry } from "./plugins/registry";
 import { isIntegrationDisabled, loadSettings, startSettingsPoll } from "./settings/instance-settings";
 import { migrateCustomAppsPolicy } from "./permissions/custom-apps-migration";
 import { startBrowserReaper, closeAllBrowserSessions, startReleaseWatcher, stopReleaseWatcher } from "./auth/browser-session";
-import { registerCdpBridgeRoutes, startChannelReaper, isLiveViewStreaming } from "./auth/cdp-bridge";
+import { registerCdpBridgeRoutes, startChannelReaper } from "./auth/cdp-bridge";
+import { isBrowserBusy } from "./auth/browser-busy";
 import { profilesBaseDir, thisLeaseName, leaseIntervalMs } from "./auth/profile-chromium";
 import { startHostLease, type HostLease } from "./auth/profile-lease";
 import cluster from "node:cluster";
@@ -107,7 +108,7 @@ async function main() {
       intervalMs: leaseIntervalMs(),
       onFailures: (n) => browserHostLeaseFailures.set(n),
     });
-    startReleaseWatcher({ isBusy: (userId) => isLiveViewStreaming(userId) });
+    startReleaseWatcher({ isBusy: isBrowserBusy });
   }
 
   // HTTP metrics — track every request except /metrics itself.

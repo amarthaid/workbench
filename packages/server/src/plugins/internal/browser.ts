@@ -32,6 +32,7 @@ import {
   type Tab,
 } from "../../auth/browser-session";
 import { expectDownload, awaitDownload } from "../../auth/browser-downloads";
+import { trackBrowserToolCall } from "../../auth/browser-activity";
 import { uploadWorkspaceFile, BrowserUploadError } from "../../auth/browser-upload";
 import { verifySessionKey, mintSessionKey } from "../../auth/cdp-bridge";
 import { startAudio, stopAudio } from "../../audio/manager";
@@ -402,6 +403,9 @@ const tools: PluginTool[] = [
  * agent knows to wait and call again: BROWSER_BUSY_ELSEWHERE (this user's
  * browser is open on another server, which has been asked to close it) and
  * BROWSER_SHUTTING_DOWN (this server is draining).
+ *
+ * Each call is also counted as in flight for its user while it runs, so a
+ * release request from another server does not close the browser under it.
  */
 export function withRetryableBrowserErrors(tool: PluginTool): PluginTool {
   const handler = tool.handler;
@@ -409,7 +413,7 @@ export function withRetryableBrowserErrors(tool: PluginTool): PluginTool {
     ...tool,
     handler: async (ctx: any, args: any) => {
       try {
-        return await handler(ctx, args);
+        return await trackBrowserToolCall(ctx.userId, () => handler(ctx, args));
       } catch (e) {
         const message = e instanceof Error ? e.message : String(e);
         for (const code of ["BROWSER_BUSY_ELSEWHERE", "BROWSER_SHUTTING_DOWN"] as const) {
