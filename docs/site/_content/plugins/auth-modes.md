@@ -373,12 +373,14 @@ portal connect (the connect link or live view), or when the browser is already
 at its tab limit.
 
 **Binding credentials.** For recipes with `credentials`, the user opens the
-integration's detail page in the portal, picks a vault entry for each slot
-under *Auto-reconnect*, and saves. Only the entry name is stored. The binding
-endpoint accepts a portal session only, never an API key or an OAuth bearer, so
-an agent cannot choose which secret is typed into a login form. SSO recipes have
-no slots, so there is nothing to set up. The same section shows the last
-attempt: reconnected, failed with a step number and reason code, or session
+integration's detail page in the portal, presses *Auto-reconnect* on the
+account's row in the Accounts card, picks a vault entry for each slot, and
+saves. Only the entry name is stored. The binding endpoint accepts a portal
+session only, never an API key or an OAuth bearer, so an agent cannot choose
+which secret is typed into a login form. SSO recipes have no slots, so there is
+nothing to set up. Each account row shows its own state (ready, needs
+credentials, failed, session expired), and the dialog shows the last attempt in
+full: reconnected, failed with a step number and reason code, or session
 expired.
 
 **Dead-session handling moves to core.** Once `session.dead` is declared, delete
@@ -554,8 +556,10 @@ login view on that instance, and capture stores a new row labelled with the
 instance host. *Reconnect* on an account opens that account's own instance and
 stores the cookies back to its row; it never asks for a URL. Cookies, the
 instance URL, the auto-reconnect state and the vault bindings (`PUT
-/api/connections/:integration/reconnect?connectionId=<id>`; the portal panel
-edits the default account) all live on the row. Agents pick an account with
+/api/connections/:integration/reconnect?connectionId=<id>`; the portal edits
+them per account, from each row of the Accounts card) all live on the row. `GET
+/api/connections/:integration/accounts` returns each row's `instanceHost` and,
+with a recipe, its own `autoReconnect` state. Agents pick an account with
 `account`, as for OAuth: reads use the default, writes ask.
 
 **One account per host.** The capture browser profile is per person, so two
