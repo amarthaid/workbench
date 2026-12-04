@@ -2334,6 +2334,12 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .wb-account-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 .ui-modal-body > .wb-reconnect-settings { padding-left: 0; padding-right: 0; }
 
+/* Admin config: one labelled on/off setting per row. */
+.wb-setting-row { justify-content: space-between; gap: var(--s-16); padding: var(--s-12); }
+.wb-setting-text { display: grid; gap: var(--s-4); min-width: 0; }
+.wb-setting-label { font-size: 14px; font-weight: 500; color: var(--text); }
+.wb-setting-text .wb-detail-desc { margin: 0; }
+
 /* --- Accounts (more than one account per app) --- */
 .wb-accounts-note { padding: var(--s-8) var(--s-16) 0; margin: 0; }
 .wb-accounts-error { padding: var(--s-8) var(--s-16) 0; }

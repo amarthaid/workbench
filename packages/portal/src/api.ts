@@ -1151,6 +1151,8 @@ export interface AdminConfig {
   browser_allowed_domains: string[];
   /** Hosts every Space may load from. Absent on an older server: treat as empty. */
   space_origins?: SpaceOrigin[];
+  /** Show the session export/import section on cookie app pages. Absent on an older server: off. */
+  session_transfer_enabled?: boolean;
 }
 
 export type SpaceOriginUse = "embed" | "media" | "code" | "link";
@@ -1167,6 +1169,9 @@ export const fetchAdminConfig = () => adminGet<AdminConfig>("/api/admin/config",
 
 export const setAdminIntegrationEnabled = (name: string, enabled: boolean) =>
   adminPut(`/api/admin/config/integrations/${encodeURIComponent(name)}`, { enabled });
+
+export const setAdminSessionTransfer = (enabled: boolean) =>
+  adminPut("/api/admin/config/session-transfer", { enabled });
 
 export const setAdminBrowserBlockedDomains = (domains: string[], allowed?: string[]) =>
   adminPut("/api/admin/config/browser-blocked-domains", allowed === undefined ? { domains } : { domains, allowed });
