@@ -136,6 +136,7 @@ export default function AppDetail() {
             <span className="app-detail-meta-item">
               {toolCount} {toolCount === 1 ? "tool" : "tools"}
             </span>
+            {data.autoReconnect && <span className="app-detail-meta-item">supports auto-reconnect</span>}
             {data.instance && !connected && (
               <span className="app-detail-meta-item">
                 {data.instance.label}: {data.instance.default}

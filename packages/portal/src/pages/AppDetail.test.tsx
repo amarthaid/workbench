@@ -182,6 +182,19 @@ describe("AppDetail", () => {
     expect(screen.queryByText("Connection")).toBeNull();
   });
 
+  it("says the app supports auto-reconnect on the meta line, before any account exists", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie", autoReconnect: { credentials: [] } });
+    renderAt("acme");
+    const head = (await screen.findByRole("heading", { level: 1, name: "Acme" })).closest("header")!;
+    expect(within(head).getByText("supports auto-reconnect")).toBeInTheDocument();
+  });
+
+  it("does not claim auto-reconnect for an app without a recipe", async () => {
+    renderAt("acme");
+    const head = (await screen.findByRole("heading", { level: 1, name: "Acme" })).closest("header")!;
+    expect(within(head).queryByText("supports auto-reconnect")).toBeNull();
+  });
+
   it("puts Accounts first, before Tools, with each account's host", async () => {
     vi.mocked(fetchIntegration).mockResolvedValue({
       ...DETAIL,
