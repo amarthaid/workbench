@@ -36,17 +36,23 @@ It then deletes `node_modules/@workbench` and re-materializes
 `@workbench/shared` as a real package — the workspace symlinks dangle because
 `packages/` is not shipped. Chromium is baked in with
 `npx playwright install --with-deps chromium` and made world-readable so any
-runtime uid can execute it. `tsx@4.19.4` is installed globally.
+runtime uid can execute it. `tsx@4.19.4` is installed globally, for one-off
+scripts run inside the container.
 
 | | Value |
 |---|---|
 | Exposed port | 3000 |
-| Command | `tsx server/index.js` |
+| Command | `node --import tsx server/index.js` |
 | `NODE_ENV` | `production` |
 | `PLAYWRIGHT_BROWSERS_PATH` | `/ms-playwright` |
 
-The entrypoint runs the *built JavaScript* through `tsx` because plugins are
-`import()`ed as `.ts` files at runtime.
+The entrypoint runs the *built JavaScript* with `tsx` as a loader because
+plugins are `import()`ed as `.ts` files at runtime. It is `node` itself, not the
+`tsx` CLI, so the server is PID 1 and receives `SIGTERM` directly: the CLI is a
+wrapper that SIGKILLs its child when the child does not acknowledge a relayed
+signal within a few tens of milliseconds, which skipped the graceful shutdown
+whenever the event loop was busy. An image built `FROM` this one inherits the
+command unless it overrides `CMD`.
 
 The image has no `USER` directive, so the process runs as root. That is why
 chromium is always spawned with `--no-sandbox` and `--disable-dev-shm-usage` —
@@ -198,6 +204,9 @@ services:
     volumes:
       - ./data:/data
       - ./custom-plugins:/app/custom-plugins:ro
+    # Room for the graceful shutdown (SHUTDOWN_TIMEOUT_MS, 25 s by default).
+    # Docker's default is 10 s, then SIGKILL.
+    stop_grace_period: 30s
 ```
 ```bash [docker run]
 docker run -d --name workbench \
@@ -209,6 +218,7 @@ docker run -d --name workbench \
   -e PORTAL_URL=https://workbench.example.com \
   -v "$PWD/data:/data" \
   -v "$PWD/custom-plugins:/app/custom-plugins:ro" \
+  --stop-timeout 30 \
   ghcr.io/<owner>/<repo>:v0.24.0
 ```
 :::
@@ -367,18 +377,32 @@ through one replica is a 404 on the others. The Spaces call rate limit is
 counted per process, so it is approximate across replicas. See
 [Spaces](../integrations/spaces.md).
 
-### Rolling deploys
+### Rolling deploys and scaling
 
-Two pods overlap during a `RollingUpdate`, and the browser profiles volume is
-shared, so for a few seconds a user's Chromium can still be running in the old
-pod while the new pod takes their requests. On `SIGTERM` (and `SIGINT`) the
-server stops taking requests, ends long-lived streams (live view, browser
-audio) so their clients reconnect elsewhere, closes every Chromium it owns so
-each one removes its own profile lock, then flushes audit and closes the
+The browser profiles volume is shared, and the consistent hash that pins a
+user's browser to a pod moves whenever a pod is added or removed: on a
+`RollingUpdate` and on every HPA scale event. A user's request can then land on
+a pod while their Chromium is still running on another one.
+
+Every server process keeps a lease file under `<profiles>/.hosts/`, refreshed
+every few seconds and removed on graceful shutdown. A spawn that finds another
+host's profile lock checks that host's lease: if it lapsed (older than
+`BROWSER_HOST_LEASE_TTL_MS`, default 20 s) or is gone, the owner is dead and the
+lock is cleared at once. If it is live, the lock is never deleted: the spawn
+leaves a release request under `<profiles>/.release/`, the owner closes that
+Chromium (usually within a second or two) and the spawn proceeds. If the owner
+does not let go within `BROWSER_LOCK_WAIT_MS` (default 10 s; it keeps a browser
+someone is watching in the live view), the request fails with the retryable
+`BROWSER_BUSY_ELSEWHERE`: the portal retries on its own, and `browser_*` tools
+return `{ error, retryable: true }` for the agent to call again.
+
+On `SIGTERM` (and `SIGINT`) the server stops taking requests, ends long-lived
+streams (live view, browser audio) so their clients reconnect elsewhere and
+flushes the audit copy, closes every Chromium it owns so each one removes its
+own profile lock, removes its lease, then flushes audit again and closes the
 database, all within `SHUTDOWN_TIMEOUT_MS` (default 25 s). Under
 `CLUSTER_ENABLED` the primary forwards the signal to each worker and waits for
-them. A new pod that finds a lock from another host waits up to
-`BROWSER_LOCK_WAIT_MS` (default 15 s) for it to go before treating it as stale.
+them. A second signal more than a second after the first exits at once.
 
 There is no readiness route: once shutdown starts the server stops listening,
 so a TCP probe fails, and a `preStop` sleep gives the endpoint controller time
@@ -400,6 +424,11 @@ spec:
             preStop:
               exec: { command: ["sleep", "10"] }
 ```
+
+With Docker Compose, give the service `stop_grace_period: 30s` (`docker run
+--stop-timeout 30`): Docker's default of 10 s SIGKILLs the server before it has
+closed its browsers, and the previous container's lease then looks alive for up
+to `BROWSER_HOST_LEASE_TTL_MS` after a recreate.
 
 Full reasoning:
 [graceful shutdown on rolling deploys](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md).
