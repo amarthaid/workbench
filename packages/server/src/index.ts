@@ -38,6 +38,7 @@ import { availableParallelism } from "node:os";
 import { db } from "./db.js";
 import "./telemetry/tracing";
 import { recordHttpRequest } from "./telemetry/http-metrics";
+import { browserHostLeaseFailures } from "./telemetry/metrics";
 import { registerMetricsRoute, startMetricsListener } from "./telemetry/metrics-route";
 import { flushAuditDestinations } from "./audit/destinations";
 import { installAuditContext } from "./audit/context";
@@ -100,7 +101,12 @@ async function main() {
   // Before the first spawn can happen: a lock this process writes must never
   // be read by another host as belonging to a dead one.
   if (!isDraining()) {
-    hostLease = startHostLease({ baseDir: profilesBaseDir(), name: thisLeaseName(), intervalMs: leaseIntervalMs() });
+    hostLease = startHostLease({
+      baseDir: profilesBaseDir(),
+      name: thisLeaseName(),
+      intervalMs: leaseIntervalMs(),
+      onFailures: (n) => browserHostLeaseFailures.set(n),
+    });
     startReleaseWatcher({ isBusy: (userId) => isLiveViewStreaming(userId) });
   }
 

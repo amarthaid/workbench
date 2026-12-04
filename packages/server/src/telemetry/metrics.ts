@@ -58,3 +58,10 @@ export const auditKafkaQueueDepth = new Gauge({
   help: "Audit events waiting to be sent to Kafka",
   registers: [metricsRegistry],
 });
+
+// Host lease on the shared browser profiles volume (src/auth/profile-lease.ts).
+export const browserHostLeaseFailures = new Gauge({
+  name: "workbench_browser_host_lease_refresh_failures",
+  help: "Consecutive failed refreshes of this process's host lease (0 when the last one succeeded); at 3 or more other servers may soon treat its browser locks as stale",
+  registers: [metricsRegistry],
+});

@@ -9,7 +9,7 @@ import { createServer } from "node:net";
 import WebSocket from "ws";
 import { config } from "../config";
 import { CDP_ORIGIN } from "./cdp-origin";
-import { leaseName, leaseState, requestRelease, withdrawRelease, type LeaseState } from "./profile-lease";
+import { leaseName, leaseState, requestRelease, withdrawRelease, volumeNow, type LeaseState } from "./profile-lease";
 
 // Userdata dirs can't be shared by two Chromium processes — one active session
 // (capture OR warm browser) per user at a time. Shared by cookie.ts and
@@ -224,7 +224,11 @@ export async function clearStaleSingletonLocks(userDataDir: string, opts: ClearL
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const base = profilesBaseDir();
   const dirName = basename(userDataDir);
-  const getLease = opts.leaseState ?? ((h: string) => leaseState(base, h, config.BROWSER_HOST_LEASE_TTL_MS));
+  // Judged on the volume's clock (a probe file we touch), never this node's:
+  // the lease's mtime was stamped by the file server.
+  const getLease =
+    opts.leaseState ??
+    (async (h: string) => leaseState(base, h, config.BROWSER_HOST_LEASE_TTL_MS, await volumeNow(base, thisLeaseName(host))));
   const request = opts.requestRelease ?? (() => requestRelease(base, dirName, thisLeaseName(host)));
   const withdraw = opts.withdrawRelease ?? (() => withdrawRelease(base, dirName));
   const ownsPid = opts.ownsPid ?? ((pid: number) => ownsChromiumPid(userDataDir, pid));
