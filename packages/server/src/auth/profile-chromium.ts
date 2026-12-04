@@ -216,6 +216,30 @@ async function stopLocalOrphan(pid: number, isAlive: (pid: number) => boolean, s
   if (isAlive(pid)) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
 }
 
+// Profiles whose lock stayed unreadable through a whole wait, reported once
+// until the lock reads again.
+const unreadableReported = new Set<string>();
+
+/**
+ * A lock that stays unreadable (EACCES, ESTALE, EIO) is never deleted, so
+ * every spawn on that profile ends retryable and nothing heals by itself: an
+ * operator has to look. Logged once at error level with the path.
+ */
+function reportUnreadableLock(userDataDir: string): void {
+  if (unreadableReported.has(userDataDir)) return;
+  unreadableReported.add(userDataDir);
+  const path = join(userDataDir, "SingletonLock");
+  readlink(path).then(
+    () => undefined,
+    (e: unknown) => {
+      console.error(
+        `[chromium-lock] the profile lock ${path} could not be read for the whole wait (${(e as NodeJS.ErrnoException).code ?? String(e)}); ` +
+          `it is kept, and every browser start on this profile will answer BROWSER_BUSY_ELSEWHERE until it can be read or is removed by hand`
+      );
+    }
+  );
+}
+
 export async function clearStaleSingletonLocks(userDataDir: string, opts: ClearLockOpts = {}): Promise<LockOutcome> {
   const host = opts.hostname ?? hostname();
   const isAlive = opts.isAlive ?? pidAlive;
@@ -248,6 +272,7 @@ export async function clearStaleSingletonLocks(userDataDir: string, opts: ClearL
       const stop = opts.aborted?.();
       if (stop) throw stop;
       const owner = await readLockOwner(userDataDir);
+      if (owner !== "unreadable") unreadableReported.delete(userDataDir);
       if (owner === null) return requested || waitingOn ? "released" : "none";
       if (owner === "invalid") return clear("not a <host>-<pid> symlink");
 
@@ -295,7 +320,10 @@ export async function clearStaleSingletonLocks(userDataDir: string, opts: ClearL
         console.warn(`[chromium-lock] ${live}; waiting up to ${waitMs}ms for it to be released`);
       }
       const left = deadline - Date.now();
-      if (left <= 0) throw new BrowserBusyElsewhereError(live);
+      if (left <= 0) {
+        if (owner === "unreadable") reportUnreadableLock(userDataDir);
+        throw new BrowserBusyElsewhereError(live);
+      }
       await sleep(Math.min(pollMs, left));
     }
   } finally {
@@ -584,9 +612,20 @@ export async function spawnProfileChromium(
     return null;
   };
 
+  // Shutdown that starts between exec and DevTools coming up stops the wait
+  // too: the catch below then closes this chromium gracefully (its lock goes
+  // with it) and rethrows the shutdown error rather than a launch failure.
+  let abortedBy: Error | null = null;
+  const abortWait = (): Error | null => {
+    const failed = launchFailure();
+    if (failed) return failed;
+    abortedBy = opts.aborted?.() ?? null;
+    return abortedBy;
+  };
+
   try {
     const versionUrl = `http://127.0.0.1:${remotePort}/json/version`;
-    await pollJson(versionUrl, { deadlineMs: config.BROWSER_LAUNCH_TIMEOUT_MS, abort: launchFailure });
+    await pollJson(versionUrl, { deadlineMs: config.BROWSER_LAUNCH_TIMEOUT_MS, abort: abortWait });
     const versionInfo = (await pollJson(versionUrl, { deadlineMs: 2_000 })) as VersionInfo;
     const tDevtools = Date.now();
     let target: TargetInfo | undefined;
@@ -627,6 +666,7 @@ export async function spawnProfileChromium(
     // which another host must not delete. Prefer the concrete launch failure
     // (exit code + stderr) over the generic poll-timeout error.
     await stopChromiumGracefully(proc, { graceMs: 3000 });
+    if (abortedBy) throw abortedBy;
     throw launchFailure() ?? e;
   }
 }

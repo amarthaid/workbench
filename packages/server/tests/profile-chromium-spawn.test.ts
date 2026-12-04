@@ -45,6 +45,29 @@ describe("spawnProfileChromium spawn options", () => {
     expect(spawnMock).not.toHaveBeenCalled();
   });
 
+  it("stops a chromium whose DevTools is not up yet when shutdown starts, and rethrows the shutdown error", async () => {
+    // exec happened, DevTools never answers (nothing listens on the port):
+    // without the abort the wait would run the full launch timeout.
+    const proc = Object.assign(new EventEmitter(), {
+      stderr: new EventEmitter(),
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      kill: vi.fn((sig: string) => {
+        setImmediate(() => { proc.signalCode = sig; proc.emit("exit", null, sig); });
+        return true;
+      }),
+    });
+    spawnMock.mockReset().mockImplementation(() => proc);
+    const stop = new Error("BROWSER_SHUTTING_DOWN: test");
+    const t0 = Date.now();
+    await expect(
+      spawnProfileChromium("spawn-abort-mid-user", { aborted: () => (spawnMock.mock.calls.length ? stop : null) })
+    ).rejects.toBe(stop);
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(proc.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(proc.kill).not.toHaveBeenCalledWith("SIGKILL");
+  });
+
   it("turns the password manager off in the profile before spawn, keeping other prefs", async () => {
     // A recipe fills a vault password into the page; chromium must not offer
     // to save it, or save it, into the profile's Login Data.

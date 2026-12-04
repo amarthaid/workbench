@@ -276,6 +276,7 @@ describe("clearStaleSingletonLocks", () => {
       // A directory without search permission: readlink fails with EACCES,
       // the way an NFS mount can fail with ESTALE or EIO.
       chmodSync(dir, 0o600);
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
       const seams = releaseSeams();
       const sleep = vi.fn(() => new Promise<void>((r) => setTimeout(r, 5)));
       await expect(
@@ -284,6 +285,17 @@ describe("clearStaleSingletonLocks", () => {
       expect(sleep.mock.calls.length).toBeGreaterThan(1);
       // No owner known, so nobody to ask.
       expect(seams.requestRelease).not.toHaveBeenCalled();
+      // Nothing heals this by itself: logged once at error level with the path,
+      // not again on the next failed wait.
+      await vi.waitFor(() => expect(errorSpy).toHaveBeenCalledTimes(1));
+      await expect(
+        clearStaleSingletonLocks(dir, { hostname: "pod-a", waitMs: 10, pollMs: 5, sleep, leaseState: async () => "dead", ...seams })
+      ).rejects.toThrow(/BROWSER_BUSY_ELSEWHERE/);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(String(errorSpy.mock.calls[0][0])).toContain(join(dir, "SingletonLock"));
+      expect(String(errorSpy.mock.calls[0][0])).toContain("EACCES");
+      errorSpy.mockRestore();
       chmodSync(dir, 0o700);
       expect(present("SingletonLock")).toBe(true);
     });
