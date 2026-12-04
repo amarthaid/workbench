@@ -2299,6 +2299,41 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 }
 @keyframes waiting-drift-v { to { background-position: 0 8px; } }
 
+/* --- App detail page: one compact head instead of a Status table --- */
+.app-detail-head { display: flex; align-items: flex-start; gap: var(--s-12); }
+.app-detail-head > .wb-page-actions { flex: none; }
+.app-detail-head-main { flex: 1; min-width: 0; }
+.app-detail-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4) var(--s-12); min-height: 32px; }
+.app-detail-meta { display: flex; flex-wrap: wrap; align-items: center; row-gap: var(--s-4); margin-top: var(--s-4); font-size: 13px; color: var(--text-3); }
+.app-detail-meta-item { display: inline-flex; align-items: center; }
+.app-detail-meta-item + .app-detail-meta-item::before { content: "\00B7"; margin: 0 var(--s-8); color: var(--text-4); }
+.app-detail-desc { margin: var(--s-8) 0 0; color: var(--text-2); font-size: 14px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .app-detail-head { flex-wrap: wrap; }
+  .app-detail-head > .wb-page-actions { flex-basis: 100%; }
+}
+/* Rarely needed tools, collapsed at the bottom. The section opens below the
+   summary, so nothing above it moves. */
+.app-detail-advanced > summary { display: inline-flex; align-items: center; gap: var(--s-8); cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-2); list-style: none; }
+.app-detail-advanced > summary::-webkit-details-marker { display: none; }
+.app-detail-advanced > summary::before { content: "\203A"; display: inline-block; width: 10px; transition: transform .15s ease; }
+.app-detail-advanced[open] > summary::before { transform: rotate(90deg); }
+.app-detail-advanced > summary:hover { color: var(--text); }
+.app-detail-advanced > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.app-detail-advanced[open] > summary { margin-bottom: var(--s-12); }
+
+/* An account row's second line: host, auto-reconnect state, who is signed in. */
+.wb-account-facts { display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; }
+.wb-account-facts > * + *::before { content: "\00B7"; margin: 0 var(--s-8); color: var(--text-4); }
+.wb-account-reconnect { display: inline-flex; align-items: center; gap: var(--s-4); }
+.wb-account-reconnect.is-ok { color: var(--ok); }
+.wb-account-reconnect.is-warn { color: var(--warn); }
+.wb-account-reconnect.is-danger { color: var(--danger); }
+.wb-accounts-box .ui-row-actions { flex-wrap: wrap; }
+.wb-accounts-box .ui-row-action { white-space: nowrap; }
+.wb-account-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.ui-modal-body > .wb-reconnect-settings { padding-left: 0; padding-right: 0; }
+
 /* --- Accounts (more than one account per app) --- */
 .wb-accounts-note { padding: var(--s-8) var(--s-16) 0; margin: 0; }
 .wb-accounts-error { padding: var(--s-8) var(--s-16) 0; }

@@ -7,7 +7,9 @@ import {
   renameAccount,
   deleteAccount,
   type AccountInfo,
+  type IntegrationDetail,
   type IntegrationSummary,
+  type ReconnectStatus,
 } from "../api";
 import { Box } from "./ui/Box";
 import { Badge } from "./ui/Badge";
@@ -18,6 +20,8 @@ import { ListRow } from "./ui/ListRow";
 import { RowAction, RowActions } from "./ui/RowActions";
 import { ConfirmDialog } from "./dialogs/ConfirmDialog";
 import { useToast } from "./ui/Toast";
+import { ListSkeleton } from "./ui/ListSkeleton";
+import { AutoReconnectPanel, reconnectSummary } from "./AutoReconnectPanel";
 
 const LABEL_MAX = 60;
 
@@ -30,26 +34,51 @@ interface Flow {
   connect: (integ: IntegrationSummary, intent?: `reconnect:${number}` | "add") => Promise<boolean>;
 }
 
+/** The legacy one-account row is stored as "default": not a name worth showing. */
+function rowTitle(a: AccountInfo, appLabel: string): string {
+  if (a.label?.trim()) return a.label.trim();
+  if (a.account !== "default") return a.account;
+  return a.remoteId || a.instanceHost || appLabel;
+}
+
 /**
- * Everything about an app's accounts that only exists once more than one
- * account per app is on: the Accounts box (from two accounts), the decision
- * dialog after adding one, and the toast when "add" met an account that was
- * already connected. Mounted only when the server says multiple accounts are
- * on, so a one-account person (or the flag off) never renders any of it.
+ * The app's accounts, first on the app page. Every connected app with an
+ * account shows its rows here: the host each account is for (cookie apps with
+ * an instance) and its auto-reconnect state (apps with a reconnect recipe).
+ *
+ * `manage` is on when the server allows several accounts per app. From two
+ * accounts the rows then carry Set default, Edit label, Reconnect and
+ * Disconnect (the page header drops its own, which would be ambiguous), and
+ * this component also owns the decision dialog after adding an account and
+ * the toast when "add" met an account that was already connected.
  */
-export function AppAccounts({ integration, flow }: { integration: IntegrationSummary; flow: Flow }) {
+export function AppAccounts({
+  integration,
+  flow,
+  manage,
+  fallbackStatus,
+}: {
+  integration: IntegrationDetail;
+  flow: Flow;
+  manage: boolean;
+  /** The default account's auto-reconnect state from GET /api/connections, for a server that does not send it per row. */
+  fallbackStatus?: ReconnectStatus;
+}) {
   const name = integration.name;
+  const appLabel = integration.displayName || integration.name;
+  const credentials = integration.autoReconnect?.credentials;
   const qc = useQueryClient();
   const toast = useToast();
   const [search, setSearch] = useSearchParams();
   const added = search.get("added");
   const refreshed = search.get("refreshed");
 
-  const { data } = useQuery({ queryKey: ["accounts", name], queryFn: () => listAccounts(name) });
+  const { data, isLoading } = useQuery({ queryKey: ["accounts", name], queryFn: () => listAccounts(name) });
   const accounts = data?.accounts ?? [];
 
   const [editing, setEditing] = useState<AccountInfo | null>(null);
   const [removing, setRemoving] = useState<AccountInfo | null>(null);
+  const [settingsFor, setSettingsFor] = useState<AccountInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // "Add account" met an account that was already connected: nothing new to name.
@@ -73,10 +102,13 @@ export function AppAccounts({ integration, flow }: { integration: IntegrationSum
     setSearch(next, { replace: true });
   }
 
+  const many = manage && accounts.length >= 2;
   const justAdded = added ? accounts.find((a) => a.account === added) : undefined;
   const currentDefault = accounts.find((a) => a.isDefault);
-  const decide = accounts.length >= 2 && justAdded && !justAdded.isDefault && !justAdded.labelCustom ? justAdded : undefined;
-  const unnamed = accounts.some((a) => !a.labelCustom);
+  const decide = many && justAdded && !justAdded.isDefault && !justAdded.labelCustom ? justAdded : undefined;
+  const unnamed = many && accounts.some((a) => !a.labelCustom);
+  const statusOf = (a: AccountInfo): ReconnectStatus | undefined =>
+    a.autoReconnect ?? (a.isDefault || accounts.length === 1 ? fallbackStatus : undefined);
 
   async function makeDefault(a: AccountInfo) {
     setError(null);
@@ -88,41 +120,84 @@ export function AppAccounts({ integration, flow }: { integration: IntegrationSum
     }
   }
 
-  if (accounts.length < 2 && !decide) return null;
+  if (isLoading) {
+    return (
+      <Box title="Accounts">
+        <ListSkeleton rows={1} />
+      </Box>
+    );
+  }
+  if (accounts.length === 0) return null;
 
   return (
     <>
-      {accounts.length >= 2 && (
-        <Box title={`Accounts (${accounts.length})`}>
-          {unnamed && (
-            <p className="wb-accounts-note space-muted">
-              Name your accounts so you and your agents can tell them apart. Edit label on each row.
-            </p>
-          )}
-          {error && <div className="ui-form-error wb-accounts-error">{error}</div>}
-          {accounts.map((a) => (
+      <Box title={`Accounts (${accounts.length})`} className="wb-accounts-box">
+        {unnamed && (
+          <p className="wb-accounts-note space-muted">
+            Name your accounts so you and your agents can tell them apart. Edit label on each row.
+          </p>
+        )}
+        {error && <div className="ui-form-error wb-accounts-error">{error}</div>}
+        {accounts.map((a) => {
+          const title = many ? accountTitle(a) : rowTitle(a, appLabel);
+          const status = statusOf(a);
+          const summary = status ? reconnectSummary(status) : undefined;
+          const facts = [
+            a.instanceHost ? <span key="host">{a.instanceHost}</span> : null,
+            summary ? (
+              <span key="reconnect" className={`wb-account-reconnect is-${summary.tone}`}>
+                <span className="wb-account-dot" aria-hidden="true" />
+                {summary.text}
+              </span>
+            ) : null,
+            a.remoteId && a.remoteId !== a.label && a.remoteId !== title ? (
+              <span key="remote">Signed in as {a.remoteId}</span>
+            ) : null,
+            !a.connected ? <span key="off">Not connected</span> : null,
+          ].filter(Boolean);
+          const canConfigure = credentials !== undefined && credentials.length > 0 && status !== undefined;
+          return (
             <ListRow
               key={a.id}
-              icon={<span className="ui-list-row-initial">{accountTitle(a).charAt(0).toUpperCase()}</span>}
-              title={accountTitle(a)}
-              chips={a.isDefault ? <Badge variant="green">Default</Badge> : undefined}
-              subtitle={
-                <>
-                  {a.remoteId && a.remoteId !== a.label && <div>Signed in as {a.remoteId}</div>}
-                  {!a.connected && <div>Not connected</div>}
-                </>
-              }
+              icon={<span className="ui-list-row-initial">{title.charAt(0).toUpperCase()}</span>}
+              title={title}
+              chips={many && a.isDefault ? <Badge variant="green">Default</Badge> : undefined}
+              subtitle={facts.length > 0 ? <span className="wb-account-facts">{facts}</span> : undefined}
               actions={
-                <RowActions>
-                  {!a.isDefault && <RowAction onClick={() => void makeDefault(a)}>Set default</RowAction>}
-                  <RowAction onClick={() => setEditing(a)}>Edit label</RowAction>
-                  <RowAction onClick={() => void flow.connect(integration, `reconnect:${a.id}`)}>Reconnect</RowAction>
-                  <RowAction danger onClick={() => setRemoving(a)}>Disconnect</RowAction>
-                </RowActions>
+                many || canConfigure ? (
+                  <RowActions>
+                    {many && !a.isDefault && <RowAction onClick={() => void makeDefault(a)}>Set default</RowAction>}
+                    {many && <RowAction onClick={() => setEditing(a)}>Edit label</RowAction>}
+                    {canConfigure && (
+                      <RowAction aria-label={`Auto-reconnect settings for ${title}`} onClick={() => setSettingsFor(a)}>
+                        Auto-reconnect
+                      </RowAction>
+                    )}
+                    {many && (
+                      <RowAction onClick={() => void flow.connect(integration, `reconnect:${a.id}`)}>Reconnect</RowAction>
+                    )}
+                    {many && (
+                      <RowAction danger onClick={() => setRemoving(a)}>
+                        Disconnect
+                      </RowAction>
+                    )}
+                  </RowActions>
+                ) : undefined
               }
             />
-          ))}
-        </Box>
+          );
+        })}
+      </Box>
+
+      {settingsFor && credentials && (
+        <Modal open size="md" onClose={() => setSettingsFor(null)} title={`Auto-reconnect: ${rowTitle(settingsFor, appLabel)}`}>
+          <AutoReconnectPanel
+            integration={name}
+            credentials={credentials}
+            status={statusOf(accounts.find((x) => x.id === settingsFor.id) ?? settingsFor)}
+            connectionId={settingsFor.id}
+          />
+        </Modal>
       )}
 
       {editing && (

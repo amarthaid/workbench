@@ -109,15 +109,18 @@ beforeEach(() => {
   vi.mocked(startAccountAuth).mockRejectedValue(new Error("stop"));
 });
 
-describe("flag off, or one account: today's page", () => {
-  it("flag off: no Add account and no Accounts box, even when the server reports accounts", async () => {
+describe("flag off, or one account: one row, page-level actions", () => {
+  it("flag off: the one account is listed, with no Add account and no per-row management", async () => {
     auth.multi = false;
     setup([acct(1, "default", "Work", { isDefault: true })]);
     renderAt();
     await screen.findByRole("button", { name: "Reconnect" });
+    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
+    expect(within(box).getByText("Work")).toBeInTheDocument();
+    expect(within(box).queryByText("Default")).toBeNull();
+    expect(within(box).queryByRole("button")).toBeNull();
     expect(screen.queryByRole("button", { name: "Add account" })).toBeNull();
-    expect(screen.queryByText(/^Accounts/)).toBeNull();
-    expect(listAccounts).not.toHaveBeenCalled();
+    expect(screen.getAllByRole("button", { name: "Disconnect" })).toHaveLength(1);
   });
 
   it("flag on, one account: only a quiet Add account; Reconnect and Disconnect stay on the page", async () => {
@@ -126,7 +129,8 @@ describe("flag off, or one account: today's page", () => {
     await screen.findByRole("button", { name: "Add account" });
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
-    expect(screen.queryByText(/^Accounts \(/)).toBeNull();
+    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
+    expect(within(box).queryByRole("button", { name: /Set default|Edit label|Reconnect|Disconnect/ })).toBeNull();
     expect(screen.queryByText("Name your accounts so you and your agents can tell them apart. Edit label on each row.")).toBeNull();
   });
 
@@ -305,6 +309,42 @@ describe("cookie app with an instance (one account)", () => {
       accounts: [acct(7, "default", "grafana.example.com", { isDefault: true })],
     } as never);
   }
+
+  it("two accounts: each row shows its own host and auto-reconnect state beside the usual actions", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({
+      ...COOKIE_DETAIL,
+      autoReconnect: { credentials: [{ key: "password", label: "Password", secret: true }] },
+    } as never);
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "grafana", connected: true, accounts: 2 }] } as never);
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [
+        acct(7, "default", "Production", {
+          isDefault: true,
+          instanceHost: "grafana.example.com",
+          autoReconnect: { bindings: { password: "pw" }, missing: [], dead: false },
+        }),
+        acct(8, "uat", "UAT", {
+          instanceHost: "uat.example.org",
+          autoReconnect: { bindings: { password: "pw" }, missing: [], dead: true, last: { at: Date.now(), ok: false, error: "x" } },
+        }),
+      ],
+    } as never);
+    renderAt("/apps/grafana");
+    const box = (await screen.findByRole("heading", { name: "Accounts (2)" })).closest("section")!;
+    const prod = within(box).getByText("Production").closest(".ui-list-row") as HTMLElement;
+    const uat = within(box).getByText("UAT").closest(".ui-list-row") as HTMLElement;
+    expect(within(prod).getByText("grafana.example.com")).toBeInTheDocument();
+    expect(within(prod).getByText("auto-reconnect ready")).toBeInTheDocument();
+    expect(within(uat).getByText("uat.example.org")).toBeInTheDocument();
+    expect(within(uat).getByText("auto-reconnect failed")).toBeInTheDocument();
+    for (const row of [prod, uat]) {
+      expect(within(row).getByRole("button", { name: "Edit label" })).toBeInTheDocument();
+      expect(within(row).getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+      expect(within(row).getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+      expect(within(row).getByRole("button", { name: /^Auto-reconnect settings for / })).toBeInTheDocument();
+    }
+    expect(within(uat).getByRole("button", { name: "Set default" })).toBeInTheDocument();
+  });
 
   it("page-level Reconnect renews that account by id, without a URL prompt or the legacy route", async () => {
     setupCookie();

@@ -251,9 +251,12 @@ export async function fetchConnections() {
 
 export async function saveReconnectBindings(
   integration: string,
-  bindings: Record<string, string>
+  bindings: Record<string, string>,
+  /** One account of a multi-account app; omitted is the default account. */
+  connectionId?: number
 ): Promise<{ success: boolean }> {
-  const res = await fetch(`${API_URL}/api/connections/${encodeURIComponent(integration)}/reconnect`, {
+  const query = connectionId === undefined ? "" : `?connectionId=${connectionId}`;
+  const res = await fetch(`${API_URL}/api/connections/${encodeURIComponent(integration)}/reconnect${query}`, {
     method: "PUT",
     headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({ bindings }),
@@ -1217,6 +1220,8 @@ export interface AccountInfo {
   connected: boolean;
   /** Cookie integrations with an instance: the host this account is for. */
   instanceHost?: string | null;
+  /** Cookie integrations with a reconnect recipe: this account's own auto-reconnect state. */
+  autoReconnect?: ReconnectStatus;
 }
 
 export class AccountApiError extends Error {
