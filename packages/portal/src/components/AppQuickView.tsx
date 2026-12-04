@@ -29,7 +29,10 @@ function chipFor(i: IntegrationSummary, connected: boolean, accounts?: number): 
 /**
  * A peek at one app from the Apps page: what it is, whether it is connected,
  * and what its tools can do. Forms and flows (headers, browser tools,
- * disconnect, removal) stay on the full page, one click away through Manage.
+ * disconnect, removal) stay on the full page, one click away through Manage app.
+ *
+ * The head (name, status, facts, description, actions) stays put; only the
+ * tools list scrolls, so the actions are always in reach of a long list.
  */
 export function AppQuickView({ integration: i, connected, accounts, busy, onConnect, onClose }: Props) {
   const label = i.displayName || i.name;
@@ -48,33 +51,34 @@ export function AppQuickView({ integration: i, connected, accounts, busy, onConn
       className="app-quick-modal"
       ariaLabel={label}
       hero={
-        <div className="app-quick-hero">
-          <IntegrationLogo name={i.name} displayName={i.displayName} logo={i.logo} size={40} />
-          <h2 className="app-quick-title">{label}</h2>
-          <Badge variant={chip.variant}>{chip.label}</Badge>
+        <div className="app-quick-head">
+          <div className="app-quick-hero">
+            <IntegrationLogo name={i.name} displayName={i.displayName} logo={i.logo} size={40} />
+            <h2 className="app-quick-title">{label}</h2>
+            <Badge variant={chip.variant}>{chip.label}</Badge>
+          </div>
+          <div className="space-detail-facts-line app-quick-facts">
+            {i.authType && <span className="space-detail-fact">{i.authType === "none" ? "no sign-in" : i.authType}</span>}
+            {!i.custom && <span className="space-detail-fact">v{i.version}</span>}
+            <span className="space-detail-fact">
+              {i.toolCount} {i.toolCount === 1 ? "tool" : "tools"}
+            </span>
+            {accounts !== undefined && accounts >= 2 && <span className="space-detail-fact">{accounts} accounts</span>}
+          </div>
+          {i.description && <p className="app-quick-desc">{i.description}</p>}
+          <div className="app-quick-actions">
+            <Link className="ui-button ui-button-primary ui-button-md" to={`/apps/${i.name}`}>
+              Manage app
+            </Link>
+            {canConnect && (
+              <Button variant="outline" disabled={busy} onClick={onConnect}>
+                {connected ? "Reconnect" : "Connect"}
+              </Button>
+            )}
+          </div>
         </div>
       }
-      footer={
-        <>
-          <Link className="ui-button ui-button-outline ui-button-md" to={`/apps/${i.name}`}>
-            Manage
-          </Link>
-          {canConnect && (
-            <Button disabled={busy} onClick={onConnect}>
-              {connected ? "Reconnect" : "Connect"}
-            </Button>
-          )}
-        </>
-      }
     >
-      <div className="space-detail-facts-line">
-        {i.authType && <span className="space-detail-fact">Auth: {i.authType}</span>}
-        {!i.custom && <span className="space-detail-fact">v{i.version}</span>}
-        <span className="space-detail-fact">
-          {i.toolCount} {i.toolCount === 1 ? "tool" : "tools"}
-        </span>
-      </div>
-      {i.description && <p className="space-detail-desc">{i.description}</p>}
       <section className="space-detail-tools" aria-label="Tools">
         <h3 className="space-detail-subhead">Tools</h3>
         {detail.isLoading ? (

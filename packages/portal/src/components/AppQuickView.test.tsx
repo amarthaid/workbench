@@ -55,7 +55,7 @@ describe("AppQuickView", () => {
     renderView();
     expect(screen.getByRole("heading", { name: "Acme" })).toBeInTheDocument();
     expect(screen.getByText("Not connected")).toBeInTheDocument();
-    expect(screen.getByText("Auth: oauth2")).toBeInTheDocument();
+    expect(screen.getByText("oauth2")).toBeInTheDocument();
     expect(screen.getByText("v1.2.0")).toBeInTheDocument();
     expect(screen.getByText("2 tools")).toBeInTheDocument();
     await screen.findByText("acme_search");
@@ -79,7 +79,7 @@ describe("AppQuickView", () => {
     renderView({ integration: { ...ACME, authType: "none" } });
     expect(screen.getByText("Built-in")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^(Connect|Reconnect)$/ })).toBeNull();
-    expect(screen.getByRole("link", { name: "Manage" })).toHaveAttribute("href", "/apps/acme");
+    expect(screen.getByRole("link", { name: "Manage app" })).toHaveAttribute("href", "/apps/acme");
     await screen.findByText("acme_search");
   });
 
@@ -93,7 +93,7 @@ describe("AppQuickView", () => {
   it("has no primary action for a headers app", async () => {
     renderView({ integration: { ...ACME, name: "custom:a2", custom: true, authType: "apikey" } });
     expect(screen.queryByRole("button", { name: /^(Connect|Reconnect)$/ })).toBeNull();
-    expect(screen.getByRole("link", { name: "Manage" })).toHaveAttribute("href", "/apps/custom:a2");
+    expect(screen.getByRole("link", { name: "Manage app" })).toHaveAttribute("href", "/apps/custom:a2");
     await screen.findByText("acme_search");
   });
 
@@ -109,13 +109,54 @@ describe("AppQuickView", () => {
     vi.mocked(fetchIntegration).mockRejectedValue(new Error("boom"));
     renderView();
     expect(await screen.findByText("Could not load the tools.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Manage" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Manage app" })).toBeInTheDocument();
   });
 
   it("says so when the app has no tools", async () => {
     vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, tools: [] } as never);
     renderView();
     expect(await screen.findByText("This app exposes no tools.")).toBeInTheDocument();
+  });
+
+  it("puts Manage app (primary) and Reconnect in the head, above the tools", async () => {
+    renderView({ connected: true });
+    const manage = screen.getByRole("link", { name: "Manage app" });
+    const reconnect = screen.getByRole("button", { name: "Reconnect" });
+    expect(manage).toHaveClass("ui-button-primary");
+    expect(reconnect).toHaveClass("ui-button-outline");
+    const tools = screen.getByRole("region", { name: "Tools" });
+    for (const action of [manage, reconnect]) {
+      expect(action.compareDocumentPosition(tools) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(tools.contains(action)).toBe(false);
+    }
+    // The head stays put: it is outside the scrolling body that holds the tools.
+    const body = tools.closest(".ui-modal-body")!;
+    expect(body.contains(manage)).toBe(false);
+    expect(body.contains(screen.getByText("Track work"))).toBe(false);
+    await screen.findByText("acme_search");
+  });
+
+  it("counts accounts in the facts line from two up", async () => {
+    const { unmount } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <AppQuickView integration={ACME} connected accounts={1} busy={false} onConnect={vi.fn()} onClose={vi.fn()} />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    expect(screen.queryByText(/accounts$/)).toBeNull();
+    unmount();
+    renderView({ connected: true, accounts: 2 });
+    expect(screen.getByText("2 accounts")).toBeInTheDocument();
+    expect(screen.getByText("Connected (2)")).toBeInTheDocument();
+    await screen.findByText("acme_search");
+  });
+
+  it("Reconnect with several accounts still goes through the one connect flow", async () => {
+    const props = renderView({ connected: true, accounts: 3 });
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(props.onConnect).toHaveBeenCalledTimes(1);
+    await screen.findByText("acme_search");
   });
 
   it("closes from the Close button", async () => {
