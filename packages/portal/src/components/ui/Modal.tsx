@@ -1,5 +1,20 @@
 import { useEffect, useId, useRef, type ReactNode } from "react";
 
+// What Tab can land on inside the panel. Disabled controls and anything
+// hidden from layout are skipped by the browser, so they are skipped here too.
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+
+// Open panels, newest last. Only the top one traps Tab, so a dialog opened
+// over another (a connect flow over the quick view) keeps its own focus.
+const openPanels: HTMLElement[] = [];
+
+function focusables(panel: HTMLElement): HTMLElement[] {
+  return Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+    (el) => !el.closest("[inert]") && el.getAttribute("aria-hidden") !== "true"
+  );
+}
+
 export interface ModalProps {
   open: boolean;
   onClose: () => void;
@@ -37,11 +52,40 @@ export function Modal({ open, onClose, title, hero, size = "md", dismissible = t
     triggerRef.current = document.activeElement;
     panelRef.current?.focus();
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") onCloseRef.current();
+      if (e.key === "Escape") {
+        onCloseRef.current();
+        return;
+      }
+      // A minimal focus trap: Tab and Shift+Tab cycle inside the panel, so a
+      // keyboard user cannot walk out into the page behind the backdrop.
+      if (e.key !== "Tab") return;
+      const panel = panelRef.current;
+      if (!panel || openPanels[openPanels.length - 1] !== panel) return;
+      const items = focusables(panel);
+      if (items.length === 0) {
+        e.preventDefault();
+        panel.focus();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      const inside = active instanceof Node && panel.contains(active);
+      if (e.shiftKey && (!inside || active === first || active === panel)) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (!inside || active === last)) {
+        e.preventDefault();
+        first.focus();
+      }
     }
+    const self = panelRef.current;
+    if (self) openPanels.push(self);
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("keydown", onKeyDown);
+      const at = self ? openPanels.lastIndexOf(self) : -1;
+      if (at >= 0) openPanels.splice(at, 1);
       // Return focus to the trigger. A call site that navigates or replaces the
       // page on close has no live trigger left, and focus() on a detached node
       // is a no-op — so this is safe there and load-bearing for a dialog the

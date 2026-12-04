@@ -26,6 +26,60 @@ describe("Modal", () => {
     expect(onClose).toHaveBeenCalledOnce();
   });
 
+  it("traps Tab inside the panel: Tab on the last control wraps to the first, Shift+Tab on the first to the last", () => {
+    render(
+      <>
+        <button>Outside</button>
+        <Modal open onClose={vi.fn()} title="Trap" footer={<button>Save</button>}>
+          <input aria-label="Name" />
+          <button disabled>Off</button>
+        </Modal>
+      </>
+    );
+    const close = screen.getByRole("button", { name: "Close" });
+    const save = screen.getByRole("button", { name: "Save" });
+    save.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(save);
+    // Focus that escaped the panel is pulled back in on the next Tab.
+    screen.getByRole("button", { name: "Outside" }).focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(close);
+  });
+
+  it("leaves Tab alone in the middle of the panel", () => {
+    render(
+      <Modal open onClose={vi.fn()} title="Trap" footer={<button>Save</button>}>
+        <input aria-label="Name" />
+      </Modal>
+    );
+    const input = screen.getByLabelText("Name");
+    input.focus();
+    const ev = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    document.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
+  });
+
+  it("only the top modal traps Tab when two are open", () => {
+    render(
+      <>
+        <Modal open onClose={vi.fn()} title="Under" footer={<button>Under save</button>}>
+          <span />
+        </Modal>
+        <Modal open onClose={vi.fn()} title="Over" footer={<button>Over save</button>}>
+          <input aria-label="Over name" />
+        </Modal>
+      </>
+    );
+    // Mid-panel in the top dialog: the one underneath must not pull focus to itself.
+    const input = screen.getByLabelText("Over name");
+    input.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(input);
+  });
+
   it("calls onClose on backdrop click but not on content click", () => {
     const onClose = vi.fn();
     render(<Modal open onClose={onClose}>Body text</Modal>);
