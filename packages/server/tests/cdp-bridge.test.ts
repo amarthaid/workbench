@@ -287,6 +287,25 @@ describe("the first command starts the browser", () => {
     expect(links).toHaveLength(0);
   });
 
+  it("409s, retryable, when the browser is open on another server that did not let go in time", async () => {
+    ensureSessionMock.mockRejectedValue(
+      new Error("BROWSER_BUSY_ELSEWHERE: the browser is open on another server (pod-b); try again in a few seconds")
+    );
+    const res = await app.inject({ method: "POST", url: `${BASE}/commands`, headers: headers(), payload: command });
+    expect(res.statusCode).toBe(409);
+    expect(res.headers["retry-after"]).toBe("2");
+    expect(res.json()).toMatchObject({ error: "BROWSER_BUSY_ELSEWHERE", retryable: true });
+    expect(res.json().message).toMatch(/try again in a few seconds/);
+    expect(links).toHaveLength(0);
+  });
+
+  it("503s, retryable, while this server is shutting down", async () => {
+    ensureSessionMock.mockRejectedValue(new Error("BROWSER_SHUTTING_DOWN: this server is shutting down; retry"));
+    const res = await app.inject({ method: "POST", url: `${BASE}/commands`, headers: headers(), payload: command });
+    expect(res.statusCode).toBe(503);
+    expect(res.json()).toMatchObject({ error: "BROWSER_SHUTTING_DOWN", retryable: true });
+  });
+
   it("503s when the browser cannot start", async () => {
     ensureSessionMock.mockRejectedValue(new Error("chromium exited (code 21)"));
     const res = await app.inject({

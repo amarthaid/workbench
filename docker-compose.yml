@@ -30,6 +30,10 @@ services:
     volumes:
       - ./data:/data
       - ../custom-plugins:/app/custom-plugins:ro
+    # Room for the graceful shutdown (SHUTDOWN_TIMEOUT_MS, 25 s by default):
+    # Docker's default of 10 s SIGKILLs the server before it has closed its
+    # browsers. See docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
+    stop_grace_period: 30s
 
   sample-oauth:
     build:

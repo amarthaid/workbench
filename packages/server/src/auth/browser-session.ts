@@ -3,7 +3,19 @@ import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import { config } from "../config";
-import { activeProfiles, spawnProfileChromium, cdpCall, userProfileDir } from "./profile-chromium";
+import { hostname } from "node:os";
+import { join } from "node:path";
+import {
+  activeProfiles,
+  spawnProfileChromium,
+  cdpCall,
+  userProfileDir,
+  stopChromiumGracefully,
+  profilesBaseDir,
+  profileDirName,
+  clearOwnDeadLock,
+} from "./profile-chromium";
+import { listReleaseRequests, withdrawRelease } from "./profile-lease";
 import { CDP_ORIGIN } from "./cdp-origin";
 import { trimProfileCaches } from "./profile-disk";
 import { installBrowserNetGuard, type BrowserNetGuard } from "./agent-net-guard";
@@ -288,7 +300,29 @@ export function ensureSession(userId: string): Promise<WarmSession> {
   return started;
 }
 
+// Set by closeAllBrowserSessions: a draining process starts no new chromium.
+let shuttingDown = false;
+
+const SHUTTING_DOWN_MESSAGE = "BROWSER_SHUTTING_DOWN: this server is shutting down; retry";
+const shuttingDownError = (): Error | null => (shuttingDown ? new Error(SHUTTING_DOWN_MESSAGE) : null);
+
+/** How long a chromium closed outside shutdown (idle reap, release request) gets to exit by itself. */
+export const BROWSER_STOP_GRACE_MS = 5_000;
+
+/**
+ * Chromium being closed right now, by user. A close is graceful and takes up
+ * to BROWSER_STOP_GRACE_MS; a new session for the same user waits for it, or
+ * it would find the old browser's lock still in place.
+ */
+const closingSessions = new Map<string, Promise<unknown>>();
+
 async function startSession(userId: string): Promise<WarmSession> {
+  if (shuttingDown) throw new Error(SHUTTING_DOWN_MESSAGE);
+  const closing = closingSessions.get(userId);
+  if (closing) {
+    await closing.catch(() => undefined);
+    if (shuttingDown) throw new Error(SHUTTING_DOWN_MESSAGE);
+  }
   if (activeProfiles.has(userId)) {
     throw new Error("BROWSER_SESSION_BUSY: a browser session is already active for this user");
   }
@@ -314,8 +348,9 @@ async function startSession(userId: string): Promise<WarmSession> {
         ? {
             env: { ...audio.pm.clientEnv(), PULSE_SINK: audio.devices.sink, PULSE_SOURCE: audio.devices.source },
             extraArgs: ["--autoplay-policy=no-user-gesture-required"],
+            aborted: shuttingDownError,
           }
-        : {}
+        : { aborted: shuttingDownError }
     );
     const proxyUser = process.env.CAPTURE_PROXY_USERNAME;
     const proxyPass = process.env.CAPTURE_PROXY_PASSWORD;
@@ -351,10 +386,23 @@ async function startSession(userId: string): Promise<WarmSession> {
       }, { suppressPasskeys: config.BROWSER_DISABLE_PASSKEYS });
     } catch (e) {
       // No guard, no browser: an agent tab must never run unguarded.
-      try { spawned.proc.kill(); } catch { /* noop */ }
+      await stopChromiumGracefully(spawned.proc, { graceMs: BROWSER_STOP_GRACE_MS });
       throw e;
     }
     await attachTab(session, spawned.cdpPageTargetId, spawned.cdpPageWsUrl);
+    if (shuttingDown) {
+      // Shutdown began while this spawn was in flight. closeAllBrowserSessions
+      // has already taken its list, so nobody else would close this one.
+      for (const t of session.tabs.values()) { try { t.cdp.close(); } catch { /* noop */ } }
+      try { session.authWs?.close(); } catch { /* noop */ }
+      const browser = session.browserCdp;
+      await stopChromiumGracefully(spawned.proc, {
+        graceMs: BROWSER_STOP_GRACE_MS,
+        browserClose: browser ? () => browser.send("Browser.close") : undefined,
+      });
+      try { browser?.close(); } catch { /* noop */ }
+      throw new Error(SHUTTING_DOWN_MESSAGE);
+    }
     warmSessions.set(userId, session);
     // Kick off download routing, but do not block on it: opening a browser
     // must not wait on a second socket, and must not hang if that socket never
@@ -671,32 +719,200 @@ export async function liveTabUrl(userId: string): Promise<string | null> {
   }
 }
 
-export async function closeBrowserSession(userId: string): Promise<void> {
-  const s = warmSessions.get(userId);
-  if (!s) return;
+/** Drop the session from every map and close its sockets; the process is the caller's to stop. */
+function detachSession(userId: string, s: WarmSession): void {
   warmSessions.delete(userId);
   activeProfiles.delete(userId);
   cancelDownloads(userId);
-  // Release now, not on proc exit: a re-spawn before that exit must get a
-  // fresh manager, and the stale exit handler is guarded by `pm` identity.
-  if (s.audio) void releasePulse(s.audio.key, s.audio.pm).catch(() => undefined);
   for (const t of [...s.tabs.values(), ...s.privateTabs.values()]) { try { t.cdp.close(); } catch { /* noop */ } }
   s.tabs.clear();
   s.privateTabs.clear();
   s.privateIds.clear();
   s.closedPrivate.clear();
-  try { s.browserCdp?.close(); } catch { /* noop */ }
   try { s.authWs?.close(); } catch { /* noop */ }
-  try { s.proc.kill("SIGKILL"); } catch { /* noop */ }
+}
+
+/**
+ * Close a user's chromium gracefully: CDP Browser.close (SIGTERM as fallback),
+ * SIGKILL only after graceMs. A SIGKILLed chromium leaves its SingletonLock on
+ * the shared profile volume, naming this live host, and no other host may
+ * delete it. Resolves once the process is gone.
+ */
+export async function closeBrowserSession(userId: string, graceMs = BROWSER_STOP_GRACE_MS): Promise<void> {
+  const s = warmSessions.get(userId);
+  if (!s) return;
+  detachSession(userId, s);
+  // Release now, not on proc exit: a re-spawn before that exit must get a
+  // fresh manager, and the stale exit handler is guarded by `pm` identity.
+  if (s.audio) void releasePulse(s.audio.key, s.audio.pm).catch(() => undefined);
+  const browser = s.browserCdp;
+  const stopping = stopChromiumGracefully(s.proc, {
+    graceMs,
+    browserClose: browser ? () => browser.send("Browser.close") : undefined,
+  }).finally(() => {
+    try { browser?.close(); } catch { /* noop */ }
+    if (closingSessions.get(userId) === stopping) closingSessions.delete(userId);
+  });
+  closingSessions.set(userId, stopping);
   // The process exit handler emits again; listeners must be idempotent.
   emitSafe("session-exit", userId);
+  await stopping;
+}
+
+/**
+ * Shutdown: close every chromium this process owns, gracefully, so each one
+ * removes its own SingletonLock from the shared profile volume (a SIGKILLed
+ * one leaves it behind). Starts no new sessions after this is called. One
+ * budget covers everything: spawns already in flight get at most half of it
+ * (a spawn that lands after this started closes itself, see startSession;
+ * one still pending when the wait ends gets a close chained onto it), then
+ * each browser is asked to close and SIGKILLed if still running when the
+ * budget is nearly spent, and the audio release is cut at what is left.
+ * Returns how many had to be killed.
+ */
+export async function closeAllBrowserSessions(budgetMs: number): Promise<{ closed: number; killed: number }> {
+  shuttingDown = true;
+  const deadline = Date.now() + budgetMs;
+  const left = () => Math.max(0, deadline - Date.now());
+  const pending = [...startingSessions.values()];
+  if (pending.length) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise((r) => { timer = setTimeout(r, Math.floor(budgetMs / 2)); }),
+    ]);
+    clearTimeout(timer);
+    // Belt and braces: whatever still lands gets closed the moment it does.
+    for (const p of pending) {
+      void p.then((s) => closeBrowserSession(s.userId, BROWSER_STOP_GRACE_MS), () => undefined);
+    }
+  }
+  const all = [...warmSessions.entries()];
+  // Keep a slice of the budget for the SIGKILL and the audio release.
+  const reserve = Math.min(500, Math.floor(budgetMs / 10));
+  const graceMs = Math.max(50, left() - reserve);
+  const results = await Promise.all(
+    all.map(async ([userId, s]) => {
+      detachSession(userId, s);
+      const browser = s.browserCdp;
+      const how = await stopChromiumGracefully(s.proc, {
+        graceMs,
+        browserClose: browser ? () => browser.send("Browser.close") : undefined,
+      });
+      try { browser?.close(); } catch { /* noop */ }
+      if (s.audio) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+          releasePulse(s.audio.key, s.audio.pm).catch(() => undefined),
+          new Promise((r) => { timer = setTimeout(r, Math.max(10, left())); }),
+        ]);
+        clearTimeout(timer);
+      }
+      emitSafe("session-exit", userId);
+      return how;
+    })
+  );
+  // Closes started before shutdown (idle reap, release requests) also hold locks.
+  if (closingSessions.size) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.allSettled([...closingSessions.values()]),
+      new Promise((r) => { timer = setTimeout(r, Math.max(10, left())); }),
+    ]);
+    clearTimeout(timer);
+  }
+  return { closed: all.length, killed: results.filter((r) => r === "killed").length };
+}
+
+/** Test seam. */
+export function resetShutdownForTests(): void {
+  shuttingDown = false;
 }
 
 export function reapIdleSessions(now = Date.now()): void {
   const cutoff = now - config.BROWSER_SESSION_TTL_SECONDS * 1000;
   for (const [userId, s] of warmSessions) {
-    if (s.lastActivity < cutoff) void closeBrowserSession(userId);
+    if (s.lastActivity < cutoff) void closeBrowserSession(userId).catch(() => undefined);
   }
+}
+
+// ─── Release requests ─────────────────────────────────────────────────────
+// A process that needs a profile whose lock is held by a live owner drops a
+// marker under <profiles>/.release/ (auth/profile-chromium.ts) and waits.
+// The owner closes that chromium here, which removes the lock, and the
+// requester spawns on it a moment later. See
+// docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
+
+/** A marker nobody answered for this long is dropped: its requester gave up long ago. */
+const RELEASE_MARKER_MAX_AGE_MS = 60_000;
+
+export interface ReleaseWatchOpts {
+  /** True while someone is watching this user's browser (live view): ignore the request then. */
+  isBusy?: (userId: string) => boolean;
+  /** Test seams. */
+  baseDir?: string;
+  hostname?: string;
+  now?: number;
+  log?: (m: string) => void;
+}
+
+/**
+ * One pass over the release markers. Returns the users whose chromium was
+ * closed. A marker for a profile whose chromium this process owns is
+ * answered by closing it gracefully, unless the live view is streaming it
+ * (then the requester times out with a retryable error). A marker for a
+ * profile locked by this host but owned by nothing (a chromium that died
+ * here) is answered by clearing that lock.
+ */
+export async function handleReleaseRequests(opts: ReleaseWatchOpts = {}): Promise<string[]> {
+  const base = opts.baseDir ?? profilesBaseDir();
+  const host = opts.hostname ?? hostname();
+  const log = opts.log ?? ((m: string) => console.log(m));
+  const now = opts.now ?? Date.now();
+  const released: string[] = [];
+  const requests = await listReleaseRequests(base);
+  if (!requests.length) return released;
+  const byDir = new Map<string, string>();
+  for (const userId of warmSessions.keys()) byDir.set(profileDirName(userId), userId);
+  const starting = new Set([...activeProfiles, ...startingSessions.keys(), ...closingSessions.keys()].map(profileDirName));
+  for (const req of requests) {
+    const userId = byDir.get(req.dirName);
+    if (userId) {
+      if (opts.isBusy?.(userId)) continue; // the marker stays; answered once the view goes away
+      log(`[browser] closing a browser another server (${req.host || "unknown"}) asked for`);
+      await closeBrowserSession(userId).catch(() => undefined);
+      await withdrawRelease(base, req.dirName);
+      released.push(userId);
+      continue;
+    }
+    if (starting.has(req.dirName)) continue;
+    if (await clearOwnDeadLock(join(base, req.dirName), host).catch(() => false)) {
+      log(`[browser] cleared a dead browser's profile lock another server asked for`);
+      await withdrawRelease(base, req.dirName);
+      continue;
+    }
+    if (req.at && now - req.at > RELEASE_MARKER_MAX_AGE_MS) await withdrawRelease(base, req.dirName);
+  }
+  return released;
+}
+
+let releaseWatcher: NodeJS.Timeout | null = null;
+export function startReleaseWatcher(opts: ReleaseWatchOpts & { intervalMs?: number } = {}): void {
+  if (releaseWatcher) return;
+  let running = false;
+  releaseWatcher = setInterval(() => {
+    if (running || shuttingDown) return;
+    running = true;
+    void handleReleaseRequests(opts)
+      .catch((e: unknown) => console.warn(`[browser] release watcher: ${(e as Error).message}`))
+      .finally(() => { running = false; });
+  }, opts.intervalMs ?? 1000);
+  releaseWatcher.unref?.();
+}
+
+export function stopReleaseWatcher(): void {
+  if (releaseWatcher) clearInterval(releaseWatcher);
+  releaseWatcher = null;
 }
 
 let reaperStarted = false;

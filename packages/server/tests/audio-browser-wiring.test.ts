@@ -22,6 +22,11 @@ vi.mock("../src/auth/profile-chromium", () => ({
   spawnProfileChromium: spawnMock,
   activeProfiles: new Set<string>(),
   userProfileDir: (u: string) => `/tmp/profiles/${u}`,
+  profilesBaseDir: () => "/tmp/profiles",
+  profileDirName: (u: string) => u,
+  clearOwnDeadLock: vi.fn(async () => false),
+  // Graceful stop, as the real one starts it: SIGTERM (no CDP socket here).
+  stopChromiumGracefully: vi.fn(async (p: { kill(sig: string): void }) => { p.kill("SIGTERM"); return "exited"; }),
   cdpCall: vi.fn(),
 }));
 vi.mock("../src/audio/pulse", () => ({
@@ -178,7 +183,9 @@ describe("chromium spawn with audio", () => {
     const boom = () => { throw new Error("listener boom"); };
     browserEvents.on("session-exit", boom);
     await expect(closeBrowserSession("user-8")).resolves.toBeUndefined();
-    expect(proc.kill).toHaveBeenCalledWith("SIGKILL");
+    // Stopped gracefully (so it removes its profile lock), not SIGKILLed.
+    expect(proc.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(proc.kill).not.toHaveBeenCalledWith("SIGKILL");
     browserEvents.off("session-exit", boom);
   });
 

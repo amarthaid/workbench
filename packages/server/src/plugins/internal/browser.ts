@@ -396,6 +396,33 @@ const tools: PluginTool[] = [
   },
 ];
 
+/**
+ * A browser that could not start for a reason that passes on its own comes
+ * back as a structured, retryable result rather than a thrown error, so an
+ * agent knows to wait and call again: BROWSER_BUSY_ELSEWHERE (this user's
+ * browser is open on another server, which has been asked to close it) and
+ * BROWSER_SHUTTING_DOWN (this server is draining).
+ */
+export function withRetryableBrowserErrors(tool: PluginTool): PluginTool {
+  const handler = tool.handler;
+  return {
+    ...tool,
+    handler: async (ctx: any, args: any) => {
+      try {
+        return await handler(ctx, args);
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        for (const code of ["BROWSER_BUSY_ELSEWHERE", "BROWSER_SHUTTING_DOWN"] as const) {
+          if (message.startsWith(code)) {
+            return { error: code, retryable: true, retry_after_ms: 2000, detail: message.slice(code.length + 2) };
+          }
+        }
+        throw e;
+      }
+    },
+  };
+}
+
 export const browserPlugin: Plugin = {
   integration: {
     name: BROWSER_INTEGRATION_NAME,
@@ -406,5 +433,5 @@ export const browserPlugin: Plugin = {
       "Built-in headless browser the agent drives directly (navigate, click, type, screenshot). Open a live view to take over by hand.",
     categories: ["browser"],
   },
-  tools,
+  tools: tools.map(withRetryableBrowserErrors),
 };

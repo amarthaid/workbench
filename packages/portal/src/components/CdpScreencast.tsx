@@ -44,6 +44,8 @@ export default function CdpScreencast({ cdpProxyUrl, width }: Props) {
   const channelLostRef = useRef<(() => void) | null>(null);
   // Distinguishes "never worked" from "worked, then ended" for the error text.
   const everLiveRef = useRef(false);
+  // The server's error code behind the last lost channel, for the final message.
+  const lastErrorRef = useRef<string | null>(null);
   const remoteSizeRef = useRef({ width: 0, height: 0 });
   const [status, setStatus] = useState<"connecting" | "live" | "closed" | "error">("connecting");
   const [error, setError] = useState<string | null>(null);
@@ -72,7 +74,18 @@ export default function CdpScreencast({ cdpProxyUrl, width }: Props) {
         // Dropping this on the floor is the bad outcome: frames keep arriving,
         // so the view looks live while input goes nowhere. Give the stream up
         // instead and let the retry loop re-attach.
-        if (res.status === 404 || res.status === 409) channelLostRef.current?.();
+        //
+        // 409 also covers BROWSER_BUSY_ELSEWHERE (the browser is still open
+        // on another server, which has been asked to close it) and 503
+        // BROWSER_SHUTTING_DOWN (this server is draining): both pass in a
+        // second or two, so re-attach with the same backoff.
+        if (res.status === 404 || res.status === 409 || res.status === 503) {
+          void res
+            .json()
+            .then((b: { error?: string }) => { lastErrorRef.current = b?.error ?? null; })
+            .catch(() => undefined);
+          channelLostRef.current?.();
+        }
       })
       .catch(() => undefined);
   }, [cdpProxyUrl]);
@@ -139,6 +152,8 @@ export default function CdpScreencast({ cdpProxyUrl, width }: Props) {
     }
 
     function onCdp(raw: string) {
+      // Chromium is talking to us: whatever made an earlier attempt fail is over.
+      lastErrorRef.current = null;
       let msg: CdpMessage;
       try {
         msg = JSON.parse(raw);
@@ -264,7 +279,12 @@ export default function CdpScreencast({ cdpProxyUrl, width }: Props) {
           }
           if (++attempt > MAX_RECONNECTS) {
             setStatus("error");
-            setError(e instanceof Error ? e.message : "Connection lost");
+            const code = lastErrorRef.current;
+            setError(
+              code === "BROWSER_BUSY_ELSEWHERE" || code === "BROWSER_SHUTTING_DOWN"
+                ? "Browser is busy on another server, try again in a few seconds"
+                : e instanceof Error ? e.message : "Connection lost"
+            );
             return;
           }
           setStatus("connecting");

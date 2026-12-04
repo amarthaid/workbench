@@ -307,6 +307,40 @@ export async function revokeAgent(clientId: string): Promise<{ revoked: number }
   }
   return res.json();
 }
+// ─── Retryable browser starts ─────────────────────────────────────────────
+// A request that starts this user's browser can fail for a reason that passes
+// on its own: BROWSER_BUSY_ELSEWHERE (409: the browser is still open on
+// another server, which has been asked to close it; usually done within a
+// second or two, for example right after a deploy or a scale event) and
+// BROWSER_SHUTTING_DOWN (503: the server that got the request is draining).
+// The server already waited a few seconds before answering, so retry a few
+// times with a growing pause before showing an error.
+const RETRYABLE_BROWSER_ERRORS = new Set(["BROWSER_BUSY_ELSEWHERE", "BROWSER_SHUTTING_DOWN"]);
+
+export const BROWSER_BUSY_MESSAGE =
+  "Your browser is still open on another server. Try again in a few seconds.";
+
+export async function fetchRetryingBrowserStart(
+  doFetch: () => Promise<Response>,
+  opts: { attempts?: number; sleep?: (ms: number) => Promise<void> } = {}
+): Promise<Response> {
+  const attempts = opts.attempts ?? 3;
+  const pause = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let attempt = 1; ; attempt++) {
+    const res = await doFetch();
+    if ((res.status !== 409 && res.status !== 503) || attempt >= attempts) return res;
+    const body = (await res.clone().json().catch(() => null)) as { error?: string } | null;
+    if (!body?.error || !RETRYABLE_BROWSER_ERRORS.has(body.error)) return res;
+    const after = Number(res.headers.get("Retry-After"));
+    await pause((after > 0 ? after * 1000 : 1000) * attempt);
+  }
+}
+
+/** The text to show for a failed browser start: a plain sentence for the retryable codes. */
+function browserStartError(detail: { error?: string; retryable?: boolean }, fallback: string): string {
+  if (detail.retryable && detail.error && RETRYABLE_BROWSER_ERRORS.has(detail.error)) return BROWSER_BUSY_MESSAGE;
+  return detail.error || fallback;
+}
 
 export type StartAuthResult =
   | {
@@ -328,9 +362,11 @@ export async function startIntegrationAuth(
   // routing key first — the auth type isn't known until the response, and one
   // extra POST on a connect click is cheaper than a session on a stray replica.
   await ensureBrowserSessionKey();
-  const res = await fetch(`${API_URL}/api/auth/${integration}${qs}`, {
-    headers: { ...getHeaders(), ...browserSessionHeaders() },
-  });
+  const res = await fetchRetryingBrowserStart(() =>
+    fetch(`${API_URL}/api/auth/${integration}${qs}`, {
+      headers: { ...getHeaders(), ...browserSessionHeaders() },
+    })
+  );
   if (res.status === 401) {
     localStorage.removeItem("awb_token");
     window.location.href = "/login";
@@ -338,7 +374,7 @@ export async function startIntegrationAuth(
   }
   if (!res.ok) {
     const detail = await res.json().catch(() => ({}));
-    throw new Error(detail.error || "Failed to start integration auth");
+    throw new Error(browserStartError(detail, "Failed to start integration auth"));
   }
   const data = await res.json();
   if (data.type) return data as StartAuthResult;
@@ -498,14 +534,15 @@ export async function resetBrowserSession(): Promise<{ success: boolean }> {
 // User-initiated browser live view. Optional url navigates the warm session
 // there first. Returns a short-lived /browser?t= link to open in a new tab.
 export async function openBrowserLiveUrl(url?: string): Promise<{ url: string }> {
-  const res = await fetch(`${API_URL}/api/browser-session/live-url`, {
-    method: "POST",
-    headers: getHeaders(),
-    body: JSON.stringify(url ? { url } : {}),
-  });
+  const res = await fetchRetryingBrowserStart(() =>
+    fetch(`${API_URL}/api/browser-session/live-url`, {
+      method: "POST",
+      headers: getHeaders(),
+      body: JSON.stringify(url ? { url } : {}),
+    })
+  );
   if (!res.ok) {
-    const msg = (await res.json().catch(() => ({}))).error || "Failed to open live view";
-    throw new Error(msg);
+    throw new Error(browserStartError(await res.json().catch(() => ({})), "Failed to open live view"));
   }
   return res.json();
 }

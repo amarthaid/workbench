@@ -1,11 +1,15 @@
 import { chromium } from "playwright";
-import { spawn, ChildProcess } from "node:child_process";
+import { spawn, execFileSync, ChildProcess } from "node:child_process";
 import { mkdirSync, chmodSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { readlink } from "node:fs/promises";
+import { hostname } from "node:os";
+import { join, dirname, basename } from "node:path";
+import cluster from "node:cluster";
 import { createServer } from "node:net";
 import WebSocket from "ws";
 import { config } from "../config";
 import { CDP_ORIGIN } from "./cdp-origin";
+import { leaseName, leaseState, requestRelease, withdrawRelease, type LeaseState } from "./profile-lease";
 
 // Userdata dirs can't be shared by two Chromium processes — one active session
 // (capture OR warm browser) per user at a time. Shared by cookie.ts and
@@ -30,19 +34,305 @@ export function userProfileDir(userId: string): string {
 // Chromium writes SingletonLock/Socket/Cookie into the profile to stop two
 // processes sharing one user-data-dir. The lock is a symlink encoding
 // "<hostname>-<pid>". On a persistent/shared volume (e.g. a k8s PVC) a pod that
-// dies uncleanly — OOM, SIGKILL, a rolling deploy — leaves these behind. The
-// next pod sees a lock naming a host that no longer exists and refuses to start
-// ("profile appears to be in use by another Chromium process … on another
-// computer"), exiting code 21 before DevTools ever comes up.
+// dies uncleanly (OOM, SIGKILL) leaves these behind. The next pod sees a lock
+// naming a host that no longer exists and refuses to start ("profile appears
+// to be in use by another Chromium process ... on another computer"), exiting
+// code 21 before DevTools ever comes up.
 //
-// We already serialize same-process sessions via activeProfiles, so any lock we
-// find here is stale by definition: no live session we know of owns it. Clear
-// it so chromium can recreate its own. rmSync swallows ENOENT, so a clean
-// profile is a no-op.
-export function clearStaleSingletonLocks(userDataDir: string): void {
-  for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
-    rmSync(join(userDataDir, name), { force: true });
+// A lock is not always stale, though: the hash ring that pins a user to a pod
+// moves on deploys and on HPA scale events, so a user's request can land here
+// while their chromium is alive on another pod that is going nowhere.
+// Deleting a live lock starts a second chromium on the same profile. Whether
+// the owner is alive is decided by liveness, never by a timer:
+//   - no lock: nothing to do, return at once;
+//   - another host: its lease on the shared volume (auth/profile-lease.ts) is
+//     stale or missing, so it is dead: clear at once. Live: ask it to release
+//     the profile (a marker it watches for), poll for the lock to go, and fail
+//     with the retryable BROWSER_BUSY_ELSEWHERE if it does not;
+//   - this host, pid gone: stale, clear;
+//   - this host, pid is a chromium this process tracks for the profile: keep;
+//   - this host, live pid that is not a chromium on this profile (a container
+//     restart reuses the hostname and the pid numbers): stale, clear;
+//   - this host, a chromium on this profile we do not track: another worker's
+//     (CLUSTER_ENABLED) or another server on this machine: ask it to release
+//     like another host; an orphan whose server is gone: stop it, clear;
+//   - a lock that is not a symlink or names no pid: clear;
+//   - a lock that cannot be read (ESTALE, EIO, EACCES): keep polling, then
+//     fail retryable, never delete.
+// See docs/findings/2026-06-09-chromium-singleton-lock-stale.md and
+// docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
+const SINGLETON_FILES = ["SingletonLock", "SingletonSocket", "SingletonCookie"] as const;
+
+export type LockOutcome = "none" | "kept-live-local" | "cleared" | "released";
+
+/** Retryable: the profile is in use by a live browser elsewhere that did not let go in time. */
+export class BrowserBusyElsewhereError extends Error {
+  readonly code = "BROWSER_BUSY_ELSEWHERE";
+  constructor(detail: string) {
+    super(`BROWSER_BUSY_ELSEWHERE: ${detail}; try again in a few seconds`);
   }
+}
+
+export function isBrowserBusyElsewhere(e: unknown): boolean {
+  return e instanceof Error && e.message.startsWith("BROWSER_BUSY_ELSEWHERE");
+}
+
+export interface ProcInfo {
+  /** The full command line, arguments separated by NUL (from /proc) or spaces (from ps). */
+  cmdline: string;
+  ppid: number;
+}
+
+export interface ClearLockOpts {
+  /** Defaults to os.hostname(). */
+  hostname?: string;
+  /** Defaults to a signal-0 probe. */
+  isAlive?: (pid: number) => boolean;
+  /** How long to wait for a live owner to release the lock. Defaults to config.BROWSER_LOCK_WAIT_MS. */
+  waitMs?: number;
+  pollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  /** Another host's lease. Defaults to the lease files on the profiles volume. */
+  leaseState?: (host: string) => Promise<LeaseState>;
+  /** Ask the owner to close its browser. Defaults to a marker under <profiles>/.release/. */
+  requestRelease?: () => Promise<void>;
+  /** Take the request back. Defaults to removing that marker. */
+  withdrawRelease?: () => Promise<void>;
+  /** Whether pid is a chromium this process spawned on this profile and still tracks. */
+  ownsPid?: (pid: number) => boolean;
+  /** Command line and parent of a local pid, or null when it cannot be read. */
+  procInfo?: (pid: number) => ProcInfo | null;
+  /** Stop an orphaned local chromium on this profile. */
+  stopOrphan?: (pid: number) => Promise<void>;
+  /** Checked on every poll: a returned Error ends the wait with it (shutdown). */
+  aborted?: () => Error | null;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: it exists, it just is not ours to signal.
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** /proc on Linux, `ps` elsewhere (macOS dev), null when neither answers. */
+export function readProcInfo(pid: number): ProcInfo | null {
+  try {
+    const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // "<pid> (<comm>) <state> <ppid> ...": comm may hold spaces and parens.
+    const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+    return { cmdline, ppid };
+  } catch { /* no /proc, or the pid is gone */ }
+  if (existsSync("/proc/self")) return null;
+  try {
+    const out = execFileSync("ps", ["-o", "ppid=,command=", "-p", String(pid)], { encoding: "utf8", timeout: 2000 }).trim();
+    const m = /^(\d+)\s+(.*)$/s.exec(out);
+    return m ? { ppid: Number(m[1]), cmdline: m[2] } : null;
+  } catch {
+    return null;
+  }
+}
+
+function cmdlineHasProfile(cmdline: string, userDataDir: string): boolean {
+  const arg = `--user-data-dir=${userDataDir}`;
+  if (cmdline.includes("\0")) return cmdline.split("\0").includes(arg);
+  return ` ${cmdline} `.includes(` ${arg} `);
+}
+
+// Chromium processes this process spawned, by user-data-dir, until they exit.
+const ownedChromium = new Map<string, number>();
+
+export function ownsChromiumPid(userDataDir: string, pid: number): boolean {
+  return ownedChromium.get(userDataDir) === pid;
+}
+
+type LockRead = { host: string; pid: number } | "invalid" | "unreadable" | null;
+
+/**
+ * The lock's "<hostname>-<pid>" target. null: no lock. "invalid": a regular
+ * file (EINVAL) or a target that names no pid. "unreadable": any other error
+ * (ESTALE, EIO, EACCES on a network volume), which says nothing about the
+ * owner and so must not be treated as stale.
+ */
+async function readLockOwner(userDataDir: string): Promise<LockRead> {
+  let target: string;
+  try {
+    target = await readlink(join(userDataDir, "SingletonLock"));
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    if (code === "EINVAL") return "invalid";
+    return "unreadable";
+  }
+  const cut = target.lastIndexOf("-");
+  const pid = cut > 0 ? Number(target.slice(cut + 1)) : NaN;
+  if (!Number.isInteger(pid) || pid <= 0) return "invalid";
+  return { host: target.slice(0, cut), pid };
+}
+
+function removeSingletonFiles(userDataDir: string): void {
+  for (const name of SINGLETON_FILES) rmSync(join(userDataDir, name), { force: true });
+}
+
+/**
+ * For the release watcher: a lock that names this host and a pid that is
+ * gone (a chromium that crashed or was SIGKILLed here). Other hosts see our
+ * live lease and will not touch it, so this host clears it. True when cleared.
+ */
+export async function clearOwnDeadLock(
+  userDataDir: string,
+  host = hostname(),
+  isAlive: (pid: number) => boolean = pidAlive,
+  procInfo: (pid: number) => ProcInfo | null = readProcInfo
+): Promise<boolean> {
+  const owner = await readLockOwner(userDataDir);
+  if (owner === null || typeof owner === "string" || owner.host !== host) return false;
+  if (isAlive(owner.pid)) {
+    // A recycled pid is not an owner either; anything we cannot see is.
+    const info = procInfo(owner.pid);
+    if (info === null || cmdlineHasProfile(info.cmdline, userDataDir)) return false;
+  }
+  removeSingletonFiles(userDataDir);
+  return true;
+}
+
+/** The lease file name for this process (one per worker when workers share a hostname). */
+export function thisLeaseName(host = hostname()): string {
+  return config.CLUSTER_ENABLED && cluster.isWorker ? leaseName(host, process.pid) : leaseName(host);
+}
+
+/** Interval at which this process refreshes its lease. */
+export function leaseIntervalMs(): number {
+  return Math.max(1000, Math.min(5000, Math.floor(config.BROWSER_HOST_LEASE_TTL_MS / 4)));
+}
+
+async function stopLocalOrphan(pid: number, isAlive: (pid: number) => boolean, sleep: (ms: number) => Promise<void>): Promise<void> {
+  try { process.kill(pid, "SIGTERM"); } catch { return; }
+  for (let i = 0; i < 30 && isAlive(pid); i++) await sleep(100);
+  if (isAlive(pid)) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+}
+
+export async function clearStaleSingletonLocks(userDataDir: string, opts: ClearLockOpts = {}): Promise<LockOutcome> {
+  const host = opts.hostname ?? hostname();
+  const isAlive = opts.isAlive ?? pidAlive;
+  const waitMs = opts.waitMs ?? config.BROWSER_LOCK_WAIT_MS;
+  const pollMs = opts.pollMs ?? 250;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const base = profilesBaseDir();
+  const dirName = basename(userDataDir);
+  const getLease = opts.leaseState ?? ((h: string) => leaseState(base, h, config.BROWSER_HOST_LEASE_TTL_MS));
+  const request = opts.requestRelease ?? (() => requestRelease(base, dirName, thisLeaseName(host)));
+  const withdraw = opts.withdrawRelease ?? (() => withdrawRelease(base, dirName));
+  const ownsPid = opts.ownsPid ?? ((pid: number) => ownsChromiumPid(userDataDir, pid));
+  const procInfo = opts.procInfo ?? readProcInfo;
+  const stopOrphan = opts.stopOrphan ?? ((pid: number) => stopLocalOrphan(pid, isAlive, sleep));
+
+  const deadline = Date.now() + waitMs;
+  let requested = false;
+  let waitingOn = "";
+  const clear = (why: string): LockOutcome => {
+    console.warn(`[chromium-lock] clearing a stale profile lock: ${why}`);
+    removeSingletonFiles(userDataDir);
+    return "cleared";
+  };
+  try {
+    for (;;) {
+      const stop = opts.aborted?.();
+      if (stop) throw stop;
+      const owner = await readLockOwner(userDataDir);
+      if (owner === null) return requested || waitingOn ? "released" : "none";
+      if (owner === "invalid") return clear("not a <host>-<pid> symlink");
+
+      let live: string | null = null;
+      if (owner === "unreadable") {
+        live = "the profile lock could not be read";
+      } else if (owner.host !== host) {
+        const lease = await getLease(owner.host);
+        if (lease === "dead") return clear(`host ${owner.host} has no live lease`);
+        live = `the browser is open on another server (${owner.host})`;
+      } else if (!isAlive(owner.pid)) {
+        return clear(`pid ${owner.pid} on this host is gone`);
+      } else if (ownsPid(owner.pid)) {
+        return "kept-live-local";
+      } else {
+        const info = procInfo(owner.pid);
+        if (info === null) {
+          // Cannot see the process: keep the old, conservative answer and let
+          // chromium's own singleton check decide.
+          return "kept-live-local";
+        }
+        if (!cmdlineHasProfile(info.cmdline, userDataDir)) {
+          return clear(`pid ${owner.pid} on this host is not a chromium on this profile`);
+        }
+        // A chromium on this profile that this process does not track. Its
+        // server is gone when it was reparented (ppid 1, or us when we are
+        // PID 1) or its parent is dead: an orphan nobody will close.
+        if (info.ppid === 1 || info.ppid === process.pid || !isAlive(info.ppid)) {
+          console.warn(`[chromium-lock] stopping orphaned chromium ${owner.pid} on this profile`);
+          await stopOrphan(owner.pid);
+          return clear(`orphaned chromium ${owner.pid} stopped`);
+        }
+        live = `the browser is open in another server process on this host (${info.ppid})`;
+      }
+
+      // A live owner: never delete its lock. Ask it to let go, then wait.
+      if (!requested && owner !== "unreadable") {
+        requested = true;
+        await request().catch((e: unknown) => {
+          console.warn(`[chromium-lock] could not write the release request: ${(e as NodeJS.ErrnoException).code ?? String(e)}`);
+        });
+      }
+      if (waitingOn !== live) {
+        waitingOn = live;
+        console.warn(`[chromium-lock] ${live}; waiting up to ${waitMs}ms for it to be released`);
+      }
+      const left = deadline - Date.now();
+      if (left <= 0) throw new BrowserBusyElsewhereError(live);
+      await sleep(Math.min(pollMs, left));
+    }
+  } finally {
+    if (requested) await withdraw().catch(() => undefined);
+  }
+}
+
+/**
+ * Stop a chromium so that it cleans up after itself. A SIGKILLed chromium
+ * leaves its SingletonLock behind, which a pod on another host then has to
+ * wait out. Ask nicely first (CDP Browser.close when a socket is at hand,
+ * otherwise SIGTERM, which chromium also treats as a clean shutdown), then
+ * SIGKILL whatever is left after graceMs.
+ */
+export async function stopChromiumGracefully(
+  proc: Pick<ChildProcess, "kill" | "once" | "exitCode" | "signalCode">,
+  opts: { graceMs: number; browserClose?: () => Promise<unknown> }
+): Promise<"exited" | "killed"> {
+  const gone = () => proc.exitCode !== null || proc.signalCode !== null;
+  if (gone()) return "exited";
+  let timer: NodeJS.Timeout | undefined;
+  const exited = new Promise<boolean>((resolve) => {
+    proc.once("exit", () => resolve(true));
+    timer = setTimeout(() => resolve(false), opts.graceMs);
+  });
+  let asked = false;
+  if (opts.browserClose) {
+    // Bounded: a hung socket must not eat the grace period.
+    asked = await Promise.race([
+      opts.browserClose().then(() => true, () => false),
+      new Promise<boolean>((r) => setTimeout(() => r(false), Math.min(1000, opts.graceMs)).unref?.()),
+    ]);
+  }
+  if (!asked && !gone()) {
+    try { proc.kill("SIGTERM"); } catch { /* already gone */ }
+  }
+  const ok = gone() || (await exited);
+  clearTimeout(timer);
+  if (ok) return "exited";
+  try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+  return "killed";
 }
 
 async function getFreePort(): Promise<number> {
@@ -150,7 +440,7 @@ export async function cdpCall(
 }
 
 export interface SpawnStageTimings {
-  /** free-port lookup + mkdir + stale-lock clear, before exec */
+  /** free-port lookup + mkdir + stale-lock clear (including any wait for another host's lock), before exec */
   prepareMs: number;
   /** exec → DevTools /json/version answers. Dominated by chromium's own startup. */
   devtoolsMs: number;
@@ -206,14 +496,20 @@ function disablePasswordManager(userDataDir: string): void {
 // activeProfiles lock (acquire before calling, release on failure/teardown).
 export async function spawnProfileChromium(
   userId: string,
-  opts: { startUrl?: string; env?: NodeJS.ProcessEnv; extraArgs?: string[] } = {}
+  opts: {
+    startUrl?: string;
+    env?: NodeJS.ProcessEnv;
+    extraArgs?: string[];
+    /** Checked during the lock wait and right before exec: a returned Error stops the spawn (shutdown). */
+    aborted?: () => Error | null;
+  } = {}
 ): Promise<SpawnedChromium> {
   const t0 = Date.now();
   const remotePort = await pickDebugPort();
   const userDataDir = userProfileDir(userId);
   mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
   chmodSync(userDataDir, 0o700);
-  clearStaleSingletonLocks(userDataDir);
+  await clearStaleSingletonLocks(userDataDir, { aborted: opts.aborted });
   disablePasswordManager(userDataDir);
   const execPath = chromium.executablePath();
   const args = [
@@ -252,8 +548,17 @@ export async function spawnProfileChromium(
   if (opts.startUrl) args.push(opts.startUrl);
   // Capture stderr so a launch failure (missing lib, crashed renderer, unwritable
   // profile dir, OOM) surfaces as a real reason instead of an opaque CDP timeout.
+  // The lock wait can take seconds; a shutdown that began meanwhile must not
+  // get a fresh chromium on a draining process.
+  const stop = opts.aborted?.();
+  if (stop) throw stop;
   const tSpawn = Date.now();
   const proc = spawn(execPath, args, { stdio: ["ignore", "ignore", "pipe"], detached: false, env: opts.env ?? process.env });
+  const pid = proc.pid;
+  if (pid !== undefined) {
+    ownedChromium.set(userDataDir, pid);
+    proc.once("exit", () => { if (ownedChromium.get(userDataDir) === pid) ownedChromium.delete(userDataDir); });
+  }
 
   let stderrTail = "";
   proc.stderr?.on("data", (chunk: Buffer) => {
@@ -313,9 +618,11 @@ export async function spawnProfileChromium(
       timings,
     };
   } catch (e) {
-    // Don't leak a half-alive chromium when startup fails. Prefer the concrete
-    // launch failure (exit code + stderr) over the generic poll-timeout error.
-    try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+    // Don't leak a half-alive chromium when startup fails, and stop it so it
+    // removes its lock: a SIGKILLed one leaves a lock naming this (live) host,
+    // which another host must not delete. Prefer the concrete launch failure
+    // (exit code + stderr) over the generic poll-timeout error.
+    await stopChromiumGracefully(proc, { graceMs: 3000 });
     throw launchFailure() ?? e;
   }
 }

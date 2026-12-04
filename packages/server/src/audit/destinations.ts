@@ -126,7 +126,12 @@ export function createDestination(): AuditDestination {
   return dests.length === 1 ? dests[0] : new FanOutDestination(dests);
 }
 
-/** On shutdown: send what the Kafka copy still holds, within `timeoutMs`. No-op without Kafka. */
-export async function flushAuditDestinations(timeoutMs: number): Promise<void> {
-  await kafkaCopy?.flush(timeoutMs);
+/**
+ * On shutdown: send what the Kafka copy still holds, within `timeoutMs`.
+ * `final: false` sends and keeps the copy running (the early flush while
+ * HTTP drains); the final one also disconnects. No-op without Kafka.
+ */
+export async function flushAuditDestinations(timeoutMs: number, opts: { final?: boolean } = {}): Promise<void> {
+  if (opts.final === false) await kafkaCopy?.sendQueued(timeoutMs);
+  else await kafkaCopy?.flush(timeoutMs);
 }

@@ -59,6 +59,14 @@ RUN apt-get update \
 # works headless in-container. Installed world-readable so any runtime uid works.
 RUN npx playwright install --with-deps chromium \
  && chmod -R a+rx /ms-playwright
+# The global tsx is for operators running one-off scripts in the container
+# (for example the SQLite to PostgreSQL migration). The server itself does not
+# run under the tsx CLI: that CLI is a wrapper process that becomes PID 1,
+# forwards SIGTERM to its child and SIGKILLs the child if it has not exited
+# within a few tens of milliseconds, which kills a graceful shutdown (and every
+# chromium with it) on the spot. Run node directly with tsx as a loader
+# instead (resolved from /app/node_modules/tsx), so the server is PID 1 and
+# gets the signal itself. Plugins are still import()ed as .ts files.
 RUN npm install -g tsx@4.19.4
 EXPOSE 3000
-CMD ["tsx", "server/index.js"]
+CMD ["node", "--import", "tsx", "server/index.js"]

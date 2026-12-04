@@ -37,6 +37,7 @@ values so the suite runs without setup.
 | `PORTAL_DIST_DIR` | string | `./portal` | no | First candidate path for the built portal SPA |
 | `INSTANCE_SETTINGS_POLL_SECONDS` | positive integer | `5` | no | How often each process re-reads the admin-set instance settings (disabled integrations, custom-app policy). A change made through one process applies there at once; other workers and pods pick it up within this many seconds |
 | `PLUGINS_DIR` | string | `./plugins` | no | External plugin directory. Always resolved to an absolute path before import |
+| `SHUTDOWN_TIMEOUT_MS` | positive integer | `25000` | no | Upper bound on graceful shutdown after `SIGTERM`/`SIGINT`: stop taking requests, close every Chromium the process owns, flush audit, close the database. The process exits when it runs out even if a step hangs. Keep it below `terminationGracePeriodSeconds` minus the `preStop` sleep (Kubernetes) or `stop_grace_period` (Compose, whose default is 10 s). See [graceful shutdown](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md) |
 
 > [!WARNING] The default `PORTAL_URL` does not match the dev portal
 > The Vite dev server binds port 3000 with `strictPort`, so the default
@@ -88,6 +89,8 @@ not portal-side.
 | `BROWSER_PROFILES_DIR` | string | `dirname(DATABASE_URL)/browser-profiles` | no | Root for per-user Chromium profiles |
 | `BROWSER_SESSION_TTL_SECONDS` | positive integer | `300` | no | Idle cutoff before a warm browser session is killed. Checked every 30 seconds |
 | `BROWSER_LAUNCH_TIMEOUT_MS` | positive integer | `15000` | no | How long a chromium launch may take to bring DevTools up before the call fails. A cold start in a container measured 5.3 s; raise it on slow storage or small nodes |
+| `BROWSER_LOCK_WAIT_MS` | integer, 0 to 25000 | `10000` | no | How long a Chromium spawn waits for a profile `SingletonLock` held by a **live** owner (another pod, or another worker on this host) to be released after asking it to close that browser. The owner normally does so in 1-2 s. Past the wait the spawn fails with the retryable `BROWSER_BUSY_ELSEWHERE` and the lock is left alone; it is never deleted while its owner is alive. A lock whose host lease has lapsed is cleared at once. Capped below the 30 s browser forward timeout. See [graceful shutdown](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md) |
+| `BROWSER_HOST_LEASE_TTL_MS` | integer, at least 4000 | `20000` | no | A host counts as alive while its lease file under `<profiles>/.hosts/` was refreshed within this window; each process refreshes it every TTL/4 (at most every 5 s) and removes it on graceful shutdown. Keep it well above the volume's attribute cache time and the clock skew between nodes |
 | `BROWSER_PROFILE_TTL_DAYS` | non-negative integer | `30` | no | Age at which an unused whole profile is **deleted**. `0` disables deletion |
 | `BROWSER_PROFILE_REAP_INTERVAL_SECONDS` | positive integer | `3600` | no | Disk-reaper interval. It also runs once immediately at boot |
 | `BROWSER_DISK_CACHE_MB` | non-negative integer | `32` | no | Becomes Chromium's `--disk-cache-size` |

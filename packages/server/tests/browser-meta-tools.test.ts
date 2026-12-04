@@ -94,6 +94,23 @@ describe("browser plugin tools", () => {
     expect(out).toEqual({ session_id: "T1" });
   });
 
+  it("browser_* tools return a busy-elsewhere browser as a retryable error, not a throw", async () => {
+    openTabMock.mockRejectedValue(
+      new Error("BROWSER_BUSY_ELSEWHERE: the browser is open on another server (pod-b); try again in a few seconds")
+    );
+    const out = await (tool("browser_start").handler as any)({ userId: "u1" }, {});
+    expect(out).toMatchObject({ error: "BROWSER_BUSY_ELSEWHERE", retryable: true, retry_after_ms: 2000 });
+    expect(out.detail).toMatch(/^the browser is open on another server/);
+    openTabMock.mockRejectedValue(new Error("BROWSER_SHUTTING_DOWN: this server is shutting down; retry"));
+    await expect((tool("browser_start").handler as any)({ userId: "u1" }, {})).resolves.toMatchObject({
+      error: "BROWSER_SHUTTING_DOWN",
+      retryable: true,
+    });
+    // Any other failure still throws.
+    openTabMock.mockRejectedValue(new Error("chromium exited (code 21)"));
+    await expect((tool("browser_start").handler as any)({ userId: "u1" }, {})).rejects.toThrow(/code 21/);
+  });
+
   it("browser_start surfaces the tab cap", async () => {
     openTabMock.mockResolvedValue({ ok: false, error: "BROWSER_TAB_LIMIT", limit: 8 });
     const out = await (tool("browser_start").handler as any)({ userId: "u1" }, {});

@@ -2,6 +2,7 @@ import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { FastifyInstance, FastifyReply } from "fastify";
+import { browserRetryable } from "../auth/cdp-bridge";
 import { Integration, effectOf } from "@a-workbench/shared";
 import { registry } from "../plugins/registry";
 import { createAuthState, makeBinding } from "../auth/oauth";
@@ -325,6 +326,12 @@ async function startCookieConnect(
     cdpProxyUrl: `/api/auth/cookie/${integration}/cdp`,
     loginUrl: eff.loginUrl,
   };
+}
+
+/** Answer a retryable browser-start failure (BROWSER_BUSY_ELSEWHERE, BROWSER_SHUTTING_DOWN); null when it is not one. */
+function sendBrowserRetry(reply: FastifyReply, err: unknown) {
+  const retry = browserRetryable(err);
+  return retry ? reply.status(retry.status).header("Retry-After", String(retry.retryAfterSeconds)).send(retry.body) : null;
 }
 
 function sendCookieConnectError(reply: FastifyReply, err: CookieConnectError) {
@@ -739,6 +746,8 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         return await startCookieConnect(user.userId, integration, integ.auth, { instanceUrl });
       } catch (err) {
         if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
+        const retry = sendBrowserRetry(reply, err);
+        if (retry) return retry;
         throw err;
       }
     }
@@ -1057,6 +1066,8 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       if (message.includes("BROWSER_SESSION_BUSY")) {
         return reply.status(409).send({ error: "A cookie capture is in progress. Finish or cancel it first." });
       }
+      const retry = sendBrowserRetry(reply, err);
+      if (retry) return retry;
       return reply.status(400).send({ error: message });
     }
   });
@@ -1116,6 +1127,10 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
           cdpProxyUrl: "/api/browser-session/cdp",
         };
       } catch (err) {
+        // The link is spent by now. Warming was only a head start: the live
+        // view starts the browser itself on its first command and retries a
+        // busy one, so a retryable failure here still opens the view.
+        if (browserRetryable(err)) return { type: "browser", cdpProxyUrl: "/api/browser-session/cdp" };
         return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
       }
     }
@@ -1136,6 +1151,8 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
         };
       } catch (err) {
         if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
+        const retry = sendBrowserRetry(reply, err);
+        if (retry) return retry;
         return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
       }
     }
@@ -1368,6 +1385,8 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
           return await startCookieConnect(userId, integration, integ.auth, { instanceUrl: q.value, intent });
         } catch (err) {
           if (err instanceof CookieConnectError) return sendCookieConnectError(reply, err);
+          const retry = sendBrowserRetry(reply, err);
+          if (retry) return retry;
           return reply.status(400).send({ error: err instanceof Error ? err.message : String(err) });
         }
       }

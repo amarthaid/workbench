@@ -12,6 +12,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { CAPABILITY_RE, sessionForCapability } from "./capability";
 import { forwardAudioStream } from "./stream-forward";
 import type { AudioSession } from "./session";
+import { trackLongLived } from "../shutdown";
 
 export const PING_MS = 15_000;
 /**
@@ -127,6 +128,8 @@ export async function registerAudioRoutes(app: FastifyInstance, overrides: Parti
       // Headers sit in Node's buffer until the first body byte; with no audio
       // yet a client (fetch included) would wait on the response line.
       res.write(": open\n\n");
+      // Shutdown ends the stream; the reader reconnects (and finds the call gone).
+      trackLongLived(res);
       for (const chunk of queued.splice(0)) send(chunk);
       if (s.ended) {
         try { res.end(); } catch { /* noop */ }
@@ -166,6 +169,9 @@ export async function registerAudioRoutes(app: FastifyInstance, overrides: Parti
         "X-Accel-Buffering": "no",
       });
       res.write("\n");
+      // Shutdown drops the uplink (res 'close' aborts it below); the call's
+      // chromium is closing anyway.
+      trackLongLived(res, () => res.destroy());
       const heartbeat = setInterval(() => { try { res.write("\n"); } catch { /* gone */ } }, deps.uplinkHeartbeatMs);
       heartbeat.unref?.();
 

@@ -163,6 +163,67 @@ describe("CdpScreencast transport", () => {
     await waitFor(() => expect(streams).toBe(2), { timeout: 4000 });
   });
 
+  it("re-attaches when the browser is busy on another server, and says so if it stays busy", async () => {
+    // 409 BROWSER_BUSY_ELSEWHERE: the browser is still open on another server
+    // that has been asked to close it. Retry with backoff, then a plain message.
+    let streams = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/attach")) {
+        return new Response(JSON.stringify({ sessionKey: "key-abc" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/events")) {
+        streams++;
+        return openStream(["event: ready\n\n"]);
+      }
+      if (url.endsWith("/commands")) {
+        return new Response(JSON.stringify({ error: "BROWSER_BUSY_ELSEWHERE", retryable: true }), {
+          status: 409,
+          headers: { "Retry-After": "2" },
+        });
+      }
+      return new Response(null, { status: 204 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { container } = render(<CdpScreencast cdpProxyUrl="/api/browser-session/cdp" width={320} />);
+    await waitFor(() => expect(streams).toBe(2), { timeout: 4000 });
+    await waitFor(() => expect(container.textContent).toContain("busy on another server"), { timeout: 8000 });
+    expect(streams).toBe(4); // the first attempt plus three re-attaches
+  }, 12_000);
+
+  it("re-attaches when the server answering is shutting down", async () => {
+    let streams = 0;
+    let commands = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/attach")) {
+        return new Response(JSON.stringify({ sessionKey: "key-abc" }), {
+          status: 201,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/events")) {
+        streams++;
+        return openStream(["event: ready\n\n"]);
+      }
+      if (url.endsWith("/commands")) {
+        commands++;
+        return new Response(JSON.stringify({ error: "BROWSER_SHUTTING_DOWN", retryable: true }), {
+          status: commands === 1 ? 503 : 202,
+        });
+      }
+      return new Response(null, { status: 204 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<CdpScreencast cdpProxyUrl="/api/browser-session/cdp" width={320} />);
+    await waitFor(() => expect(streams).toBe(2), { timeout: 4000 });
+  });
+
   it("stops without retrying when attach is refused", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

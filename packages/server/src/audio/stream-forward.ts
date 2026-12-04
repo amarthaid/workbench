@@ -16,6 +16,7 @@ import https from "node:https";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { config } from "../config";
 import { SESSION_HEADER } from "../auth/cdp-bridge";
+import { trackLongLived } from "../shutdown";
 
 export const HOP_HEADER = "x-workbench-audio-hop";
 const HOP_BY_HOP = new Set(["connection", "keep-alive", "transfer-encoding", "content-length", "upgrade", "te", "trailer"]);
@@ -67,6 +68,8 @@ export async function forwardAudioStream(opts: {
         if (v !== undefined && !HOP_BY_HOP.has(k)) out[k] = v;
       }
       reply.raw.writeHead(res.statusCode ?? 502, out);
+      // A forwarded SSE/uplink lives as long as the call; shutdown drops it.
+      trackLongLived(reply.raw, () => { reply.raw.destroy(); upstream.destroy(); });
       // Owner socket died mid-body: the reply is already ours, so end it
       // rather than answering (the caller only 404s on a false return).
       res.on("error", () => { reply.raw.destroy(); upstream.destroy(); });

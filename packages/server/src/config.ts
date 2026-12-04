@@ -93,6 +93,11 @@ export const configSchema = z.object({
   INSTANCE_SETTINGS_POLL_SECONDS: z.coerce.number().int().positive().default(5),
   PORTAL_URL: z.string().url().default("http://localhost:5173"),
   PORTAL_DIST_DIR: z.string().default("./portal"),
+  // Upper bound on graceful shutdown after SIGTERM/SIGINT: drain HTTP, close
+  // every chromium this process owns, flush audit, close the DB. The process
+  // exits when this runs out even if a step hangs. Keep it below the pod's
+  // terminationGracePeriodSeconds minus the preStop sleep.
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(25_000),
   CONNECT_TTL_SECONDS: z.coerce.number().int().positive().default(600),
   OAUTH_ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
   BROWSER_PROFILES_DIR: z.string().optional(),
@@ -104,6 +109,19 @@ export const configSchema = z.object({
   // a container measured 5.3s; the old fixed 40×100ms budget failed the first
   // call of every fresh container and passed the second.
   BROWSER_LAUNCH_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+  // How long a spawn waits for a chromium SingletonLock held by a live owner
+  // (another pod, or another worker on this host) to be released after asking
+  // it to close that browser. The owner normally closes it in 1-2 s; past
+  // this the request fails with the retryable BROWSER_BUSY_ELSEWHERE and the
+  // lock is left alone. A lock whose host lease is stale is cleared at once,
+  // without waiting. Capped well under the browser forward hop's 30 s timeout
+  // (auth/affinity-forward.ts), so the error, not a timeout, reaches the client.
+  BROWSER_LOCK_WAIT_MS: z.coerce.number().int().nonnegative().max(25_000).default(10_000),
+  // A host is alive while its lease file on the shared profiles volume
+  // (<profiles>/.hosts/) was touched within this window. Each process touches
+  // its lease every TTL/4 (at most every 5 s). Keep it well above the NFS
+  // attribute cache time (a few seconds) and any clock skew between nodes.
+  BROWSER_HOST_LEASE_TTL_MS: z.coerce.number().int().min(4_000).default(20_000),
   // Whole-profile deletion after this many days unused. Deleting a profile logs
   // that user out of every cookie-auth integration, so it is deliberately far
   // more conservative than the cache trim, which costs nothing. 0 = never.
