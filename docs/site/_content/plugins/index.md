@@ -73,7 +73,7 @@ flowchart TD
   B --> C[browser + jots]
   B --> D{plugins base path found?}
   D -- no --> G
-  D -- yes --> E[Loop over the 16 built-in names]
+  D -- yes --> E[Loop over the 18 built-in names]
   E --> F[import manifest.ts + tools/index.ts]
   F --> G[Resolve PLUGINS_DIR to an absolute path]
   G --> H{directory exists?}

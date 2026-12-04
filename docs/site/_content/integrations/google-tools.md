@@ -1,9 +1,9 @@
 ---
 title: Gmail, Drive, Docs & more
-description: Scopes and complete tool lists for each of the seven google-* plugins.
+description: Scopes and complete tool lists for each of the eight google-* plugins.
 ---
 
-Seven plugins, 39 tools between them, each connected independently. Operator setup — Cloud project, consent screen, and the seven OAuth clients — is on [Google setup & scopes](google.md). This page is the per-plugin breakdown.
+Eight plugins, 43 tools between them, each connected independently. Operator setup — Cloud project, consent screen, and the eight OAuth clients — is on [Google setup & scopes](google.md). This page is the per-plugin breakdown.
 
 | Plugin | Tools | Proxy base |
 |---|---|---|
@@ -14,6 +14,7 @@ Seven plugins, 39 tools between them, each connected independently. Operator set
 | `google-sheets` | 5 | `https://sheets.googleapis.com/v4` |
 | `google-slides` | 5 | `https://slides.googleapis.com/v1` |
 | `google-gemini` | 1 | `https://generativelanguage.googleapis.com/v1beta` |
+| `google-firebase-remote-config` | 4 | none (no curl proxy) |
 
 ## Gmail
 
@@ -121,3 +122,22 @@ Read with `google_docs_get_plaintext` unless you need the structure — the full
 | `google_gemini_generate` | Generate content from a prompt; `model` defaults to `gemini-1.5-flash` |
 
 Google quota-limits the Generative Language API independently of the other Google plugins. See [the Gemini API rate-limit documentation](https://ai.google.dev/gemini-api/docs/rate-limits).
+
+## Firebase
+
+**Scope:** `https://www.googleapis.com/auth/cloud-platform`
+
+Firebase Remote Config, read-only, as the connected Google account: it reads what that
+person's own roles allow (Firebase Remote Config Viewer is enough). Why `cloud-platform`
+and what it does and does not grant: [Firebase Remote Config](google.md#firebase-remote-config). A Space never lends its owner's access to these tools (`delegable: false`): each viewer reads with their own.
+
+| Tool | Purpose |
+|---|---|
+| `google_firebase_rc_list_projects` | Firebase projects the account can see, to find a project ID |
+| `google_firebase_rc_get` | The live Remote Config template or a past version, filtered by key, prefix or group |
+| `google_firebase_rc_list_versions` | Published Remote Config versions: who, when, how, rollbacks |
+| `google_firebase_rc_diff` | What changed between two Remote Config versions |
+
+Remote Config templates are often larger than one tool result. `google_firebase_rc_get` with `namesOnly: true` lists every key with its group and type; fetch values with `keys`, `prefix` or `group`.
+
+With user credentials Google bills quota to the Cloud project that owns the OAuth client, so the Firebase Remote Config and Firebase Management APIs must be enabled there. A call to a disabled API fails with `SERVICE_DISABLED`, and the error says which project to fix.

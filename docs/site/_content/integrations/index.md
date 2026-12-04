@@ -3,7 +3,7 @@ title: Integrations
 description: Every integration workbench ships with, how connecting works, and the conventions every provider setup follows.
 ---
 
-An integration is a plugin: a manifest that declares how to authenticate, plus a set of tools your agent can call. A stock install loads **16 plugins from disk (194 tools)**. It adds **two internal plugins built into the server**: `browser` (9 tools) and `jots` (5 tools). That is 208 tools behind one MCP endpoint. An agent reaches them through `execute_tools` rather than a list: `tools/list` on `/mcp` returns only the 9 meta-tools.
+An integration is a plugin: a manifest that declares how to authenticate, plus a set of tools your agent can call. A stock install loads **17 plugins from disk (198 tools)**. It adds **two internal plugins built into the server**: `browser` (9 tools) and `jots` (5 tools). That is 212 tools behind one MCP endpoint. An agent reaches them through `execute_tools` rather than a list: `tools/list` on `/mcp` returns only the 9 meta-tools.
 
 Credentials are per user. As the operator, you register one OAuth app per integration. Each user then grants their own access. The server stores each user's tokens encrypted against their own account.
 
@@ -27,6 +27,7 @@ Credentials are per user. As the operator, you register one OAuth app per integr
 | `google-slides` | OAuth 2.0 | 5 | [Google tools](google-tools.md) |
 | `google-calendar` | OAuth 2.0 | 7 | [Google tools](google-tools.md) |
 | `google-gemini` | OAuth 2.0 | 1 | [Google tools](google-tools.md) |
+| `google-firebase-remote-config` | OAuth 2.0 | 4 | [Google tools](google-tools.md) |
 | `httpbin-cookie` | Cookie | 3 | — (cookie-auth reference plugin) |
 | `browser` | None (internal) | 9 | [Browser](browser.md) |
 | `jots` | None (internal) | 3 | [Jots](jots.md) |
@@ -44,8 +45,8 @@ Credentials are per user. As the operator, you register one OAuth app per integr
 - [Asana](asana.md) — Projects, tasks, assignments, and comments.
 - [New Relic](newrelic.md) — NRQL, entities, dashboards, and alerting via NerdGraph.
 - [CleverTap](clevertap.md) — Profiles, events, campaigns, and reports (read-only, multi-project).
-- [Google setup](google.md) — One Cloud project, one consent screen, seven OAuth clients.
-- [Google tools](google-tools.md) — Gmail, Drive, Docs, Sheets, Slides, Calendar, Gemini.
+- [Google setup](google.md) — One Cloud project, one consent screen, eight OAuth clients.
+- [Google tools](google-tools.md) — Gmail, Drive, Docs, Sheets, Slides, Calendar, Gemini, Firebase Remote Config.
 - [Browser](browser.md) — The built-in headless browser your agent drives directly.
 - [Jots](jots.md) — Built-in static hosting for artifacts the agent produces.
 - [Spaces](spaces.md): live apps that call integrations as whoever opens them.

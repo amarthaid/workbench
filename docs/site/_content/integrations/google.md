@@ -1,9 +1,9 @@
 ---
 title: Google setup & scopes
-description: Create the Google Cloud project, consent screen, and seven OAuth clients that the google-* plugins need.
+description: Create the Google Cloud project, consent screen, and eight OAuth clients that the google-* plugins need.
 ---
 
-Google Workspace ships as **seven separate plugins**, one per product. Each has its own manifest, its own scopes, its own OAuth client, and its own row in the connections table. A user who connects Gmail grants Gmail only. Drive stays unconnected until they connect it too.
+Google ships as **eight separate plugins**, one per product. Each has its own manifest, its own scopes, its own OAuth client, and its own row in the connections table. A user who connects Gmail grants Gmail only. Drive stays unconnected until they connect it too.
 
 That split is the point: one consent prompt per product, and no way for a Calendar tool to reach a user's mail. It does mean the operator setup is one Cloud project with several clients, rather than one client for everything.
 
@@ -16,6 +16,7 @@ That split is the point: one consent prompt per product, and no way for a Calend
 | `google-slides` | `https://www.googleapis.com/auth/presentations`, `https://www.googleapis.com/auth/drive.file` |
 | `google-calendar` | `https://www.googleapis.com/auth/calendar` |
 | `google-gemini` | `https://www.googleapis.com/auth/generative-language.retriever` |
+| `google-firebase-remote-config` | `https://www.googleapis.com/auth/cloud-platform` (see [Firebase Remote Config](#firebase-remote-config)) |
 
 Per-plugin tool lists are on [Google tools](google-tools.md).
 
@@ -37,7 +38,7 @@ Each plugin asks for the narrowest scope that still lets its tools work. It adds
 :::steps
 ### Create or pick a Cloud project
 
-[console.cloud.google.com/projectcreate](https://console.cloud.google.com/projectcreate). One project can hold all seven clients.
+[console.cloud.google.com/projectcreate](https://console.cloud.google.com/projectcreate). One project can hold all eight clients.
 
 ### Enable one API per plugin you will ship
 
@@ -52,6 +53,7 @@ In the [API Library](https://console.cloud.google.com/apis/library), enable only
 | `google-slides` | Google Slides API |
 | `google-calendar` | Google Calendar API |
 | `google-gemini` | Generative Language API |
+| `google-firebase-remote-config` | Firebase Remote Config API, Firebase Management API |
 
 Fewer enabled APIs means a smaller verification surface later.
 
@@ -59,7 +61,7 @@ Fewer enabled APIs means a smaller verification surface later.
 
 [console.cloud.google.com/auth/overview](https://console.cloud.google.com/auth/overview). Choose **Internal** if a Google Workspace org owns the project — no verification needed — or **External** otherwise.
 
-Under **Scopes**, add every scope string from the table at the top of this page that belongs to a plugin you are enabling. One consent screen covers all seven clients.
+Under **Scopes**, add every scope string from the table at the top of this page that belongs to a plugin you are enabling. One consent screen covers all eight clients.
 
 Under **Test users**, add every Google account that will connect while the app is in Testing status. Without this they get `Error 403: access_denied`.
 
@@ -87,6 +89,7 @@ Repeat **Create Client** → **Web application** for each plugin. Each gets only
 | `google-slides` | `https://<host>/api/auth/plugin/google-slides/callback` |
 | `google-calendar` | `https://<host>/api/auth/plugin/google-calendar/callback` |
 | `google-gemini` | `https://<host>/api/auth/plugin/google-gemini/callback` |
+| `google-firebase-remote-config` | `https://<host>/api/auth/plugin/google-firebase-remote-config/callback` |
 
 Add the `http://localhost:3000` equivalent to the same client for local development.
 :::
@@ -110,10 +113,58 @@ GOOGLE_CALENDAR_CLIENT_ID=...
 GOOGLE_CALENDAR_CLIENT_SECRET=...
 GOOGLE_GEMINI_CLIENT_ID=...
 GOOGLE_GEMINI_CLIENT_SECRET=...
+GOOGLE_FIREBASE_REMOTE_CONFIG_CLIENT_ID=...
+GOOGLE_FIREBASE_REMOTE_CONFIG_CLIENT_SECRET=...
 ```
 
 > [!WARNING] `GOOGLE_CLIENT_ID` is not a fallback
 > It configures portal SSO and nothing else. A `google-*` plugin with no `_CLIENT_ID` of its own shows as unconfigured in the portal. It will not connect, no matter what `GOOGLE_CLIENT_ID` is set to.
+
+## Firebase Remote Config
+
+`google-firebase-remote-config` asks for `cloud-platform`, because no narrower scope lets a person
+grant an app Remote Config read access (`firebase.remoteconfig` works for service
+accounts only). That sounds broader than it is:
+
+- **A scope adds no permission.** The token can do only what the person's own IAM
+  roles allow. Someone whose only role is **Firebase Remote Config Viewer** connects,
+  and the plugin can view Remote Config on the projects where they hold it, and
+  nothing else. Nobody needs a new role or Cloud console access to use the plugin.
+- **Read-only is the plugin's guarantee.** Every tool sends `GET`, and the manifest
+  declares no curl proxy, so an agent cannot send a write with the stored token. A
+  person with an editor role still holds a token that could write if it leaked; it is
+  stored encrypted like every other connection.
+- **Google's consent screen** shows its fixed text for this scope ("See, edit,
+  configure, and delete your Google Cloud data"), whatever the person's roles are.
+- `cloud-platform` is a sensitive scope: an External app needs Google's verification
+  to leave Testing; an Internal (Workspace) app does not. Workspace admins can restrict
+  apps that request Cloud scopes and can set Google Cloud session length, which forces
+  people to reconnect when it expires.
+- **Give it an OAuth client of its own.** Google adds every scope a person has
+  granted one client to each new token from that client (`include_granted_scopes`).
+  If `google-firebase-remote-config` shares a client with Drive, Gmail or another Google plugin,
+  that plugin's token carries `cloud-platform` too, and those plugins do have a curl
+  proxy.
+
+### Whose access each read uses
+
+Every read runs with the Google access of whoever connected, never someone else's:
+
+| Caller | Reads with | Limited by |
+|---|---|---|
+| A person, through their agent | their own connection | their IAM roles |
+| A Space | each viewer's own connection | that viewer's IAM roles |
+| An agent with its own Google account | the agent's connection | the roles that account holds |
+
+- **Spaces never lend the owner's access.** All four tools are `delegable: false`, so a
+  Space with **Delegate my access** turned on refuses them (`403 TOOL_NOT_DELEGABLE`)
+  and a delegated Space action cannot use them. A viewer sees only the Remote Config
+  their own account can see.
+- **Give an agent's Google account only Firebase Remote Config Viewer**, on the
+  projects it needs. Its grant is `cloud-platform` like everyone else's, so its roles
+  are the only thing that narrows it. An account holding just that role lists those
+  projects and reads their Remote Config, and is refused everywhere else
+  (`403 ... GET_TEMPLATE`).
 
 ## Connect
 

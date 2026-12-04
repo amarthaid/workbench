@@ -14,6 +14,7 @@ const BUILTIN_INTEGRATIONS = [
   "google-gemini",
   "google-docs",
   "google-slides",
+  "google-firebase-remote-config",
   "atlassian-jira",
   "atlassian-confluence",
   "atlassian-bitbucket",

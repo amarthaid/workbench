@@ -1,9 +1,9 @@
 ---
 title: Tool catalog
-description: Every tool a stock install loads — 194 plugin tools across 16 integrations, plus 12 built-in tools.
+description: Every tool a stock install loads — 198 plugin tools across 17 integrations, plus 12 built-in tools.
 ---
 
-A stock install registers **206 tools**: 194 from the 16 built-in plugins, plus 9
+A stock install registers **210 tools**: 198 from the 17 built-in plugins, plus 9
 browser tools and 3 jots tools from the two internal plugins.
 
 None of them appear in MCP `tools/list` — that returns only the
@@ -21,6 +21,7 @@ arguments with `get_tool_schema`, and run it with `execute_tools`.
 | `google-calendar` | oauth2 | yes | 7 |
 | `google-docs` | oauth2 | yes | 5 |
 | `google-drive` | oauth2 | yes | 8 |
+| `google-firebase-remote-config` | oauth2 | no | 4 |
 | `google-gemini` | oauth2 | yes | 1 |
 | `google-gmail` | oauth2 | yes | 8 |
 | `google-sheets` | oauth2 | yes | 5 |
@@ -236,6 +237,17 @@ to `https://gitlab.com` — the same tools work against a self-hosted instance.
 > `192.168.*`, `169.254.*`, `0.0.0.0`, and IPv6 loopback/ULA/link-local. This is a
 > string check on the hostname, so a public DNS name resolving to a private address is
 > not caught.
+
+## google-firebase-remote-config
+
+Firebase Remote Config, read-only, as the connected user. See [Google tools](../integrations/google-tools.md#firebase).
+
+| Tool | Purpose |
+|---|---|
+| `google_firebase_rc_list_projects` | List Firebase projects, to find a project ID |
+| `google_firebase_rc_get` | Read a Remote Config template, filtered by key, prefix or group |
+| `google_firebase_rc_list_versions` | List published Remote Config versions |
+| `google_firebase_rc_diff` | Compare two Remote Config versions |
 
 ## google-gemini
 
