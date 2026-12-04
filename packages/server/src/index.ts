@@ -29,7 +29,7 @@ import { loadPlugins } from "./plugins/loader";
 import { registry } from "./plugins/registry";
 import { isIntegrationDisabled, loadSettings, startSettingsPoll } from "./settings/instance-settings";
 import { migrateCustomAppsPolicy } from "./permissions/custom-apps-migration";
-import { startBrowserReaper } from "./auth/browser-session";
+import { startBrowserReaper, closeAllBrowserSessions } from "./auth/browser-session";
 import { registerCdpBridgeRoutes, startChannelReaper } from "./auth/cdp-bridge";
 import cluster from "node:cluster";
 import { availableParallelism } from "node:os";
@@ -40,6 +40,12 @@ import { registerMetricsRoute, startMetricsListener } from "./telemetry/metrics-
 import { flushAuditDestinations } from "./audit/destinations";
 import { installAuditContext } from "./audit/context";
 import { trustProxyOption } from "./trust-proxy";
+import { buildShutdownSteps, drainWorkers, isDraining, runShutdown } from "./shutdown";
+import type { FastifyInstance } from "fastify";
+
+// Set once the app exists, so a SIGTERM can drain it. A signal before then
+// has no HTTP to drain.
+let liveApp: FastifyInstance | null = null;
 
 async function main() {
   const app = Fastify({
@@ -130,6 +136,9 @@ async function main() {
   // catches genuine client-route 404s.
   await registerPortal(app);
 
+  // A SIGTERM during boot: do not start listening on a process that is leaving.
+  if (isDraining()) return;
+  liveApp = app;
   await app.listen({ port: parseInt(config.PORT), host: "0.0.0.0" });
   console.log(`Server running on port ${config.PORT}`);
   await startMetricsListener();
@@ -151,10 +160,28 @@ if (config.CLUSTER_ENABLED) {
   if (cluster.isPrimary) {
     console.log(`[cluster] primary ${process.pid} — forking ${numWorkers} workers`);
     for (let i = 0; i < numWorkers; i++) cluster.fork();
+    let stopping = false;
     cluster.on("exit", (worker, code) => {
+      if (stopping) return;
       console.warn(`[cluster] worker ${worker.process.pid} exited (code=${code}), restarting`);
       cluster.fork();
     });
+    // The pod's SIGTERM reaches the primary only. Pass it on and wait: a
+    // worker whose primary exits first is disconnected and dies on the spot,
+    // with no graceful shutdown and its chromium SIGKILLed.
+    const stopCluster = (signal: NodeJS.Signals) => {
+      if (stopping) return;
+      stopping = true;
+      console.log(`[cluster] ${signal} received, stopping workers`);
+      const workers = Object.values(cluster.workers ?? {}).filter((w) => w !== undefined);
+      // Workers bound themselves by SHUTDOWN_TIMEOUT_MS; a little slack for their exit.
+      void drainWorkers(workers, signal, config.SHUTDOWN_TIMEOUT_MS + 2000).then((killed) => {
+        if (killed) console.warn(`[cluster] ${killed} worker(s) killed after the shutdown deadline`);
+        process.exit(0);
+      });
+    };
+    process.on("SIGTERM", () => stopCluster("SIGTERM"));
+    process.on("SIGINT", () => stopCluster("SIGINT"));
   } else {
     registerShutdown();
     main().catch(console.error);
@@ -165,18 +192,32 @@ if (config.CLUSTER_ENABLED) {
 }
 
 function registerShutdown() {
-  const shutdown = async (signal: string) => {
-    console.log(`[shutdown] ${signal} received — draining connection pool`);
-    await shutdownAllPulse().catch(() => undefined);
-    // Before the pool closes: the Kafka copy is best-effort, so it gets a short deadline.
-    await flushAuditDestinations(5000).catch(() => undefined);
-    await db.close();
-    process.exit(0);
+  let started = false;
+  const shutdown = (signal: string) => {
+    // Idempotent, and `on` not `once`: a second signal (Ctrl-C twice, or the
+    // primary forwarding the one the terminal already sent) must not fall
+    // through to the default handler and kill the process mid-drain.
+    if (started) return;
+    started = true;
+    const budget = config.SHUTDOWN_TIMEOUT_MS;
+    console.log(`[shutdown] ${signal} received, draining (deadline ${budget}ms)`);
+    void runShutdown(
+      buildShutdownSteps(
+        {
+          app: () => liveApp,
+          closeBrowsers: closeAllBrowserSessions,
+          stopPulse: shutdownAllPulse,
+          flushAudit: flushAuditDestinations,
+          closeDb: () => db.close(),
+        },
+        budget
+      ),
+      { deadlineMs: budget, exit: (code) => process.exit(code) }
+    );
   };
-  process.once("SIGTERM", () => shutdown("SIGTERM"));
-  process.once("SIGINT",  () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT",  () => shutdown("SIGINT"));
   // A crash must not leave PulseAudio daemons behind. 'exit' handlers run
   // synchronously: shutdownAllPulse sends the kills before its first await.
   process.once("exit", () => { void shutdownAllPulse(); });
 }
-

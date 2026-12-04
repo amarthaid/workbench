@@ -123,6 +123,42 @@ export async function clearStaleSingletonLocks(userDataDir: string, opts: ClearL
   return "cleared";
 }
 
+/**
+ * Stop a chromium so that it cleans up after itself. A SIGKILLed chromium
+ * leaves its SingletonLock behind, which a pod on another host then has to
+ * wait out. Ask nicely first (CDP Browser.close when a socket is at hand,
+ * otherwise SIGTERM, which chromium also treats as a clean shutdown), then
+ * SIGKILL whatever is left after graceMs.
+ */
+export async function stopChromiumGracefully(
+  proc: Pick<ChildProcess, "kill" | "once" | "exitCode" | "signalCode">,
+  opts: { graceMs: number; browserClose?: () => Promise<unknown> }
+): Promise<"exited" | "killed"> {
+  const gone = () => proc.exitCode !== null || proc.signalCode !== null;
+  if (gone()) return "exited";
+  let timer: NodeJS.Timeout | undefined;
+  const exited = new Promise<boolean>((resolve) => {
+    proc.once("exit", () => resolve(true));
+    timer = setTimeout(() => resolve(false), opts.graceMs);
+  });
+  let asked = false;
+  if (opts.browserClose) {
+    // Bounded: a hung socket must not eat the grace period.
+    asked = await Promise.race([
+      opts.browserClose().then(() => true, () => false),
+      new Promise<boolean>((r) => setTimeout(() => r(false), Math.min(1000, opts.graceMs)).unref?.()),
+    ]);
+  }
+  if (!asked && !gone()) {
+    try { proc.kill("SIGTERM"); } catch { /* already gone */ }
+  }
+  const ok = gone() || (await exited);
+  clearTimeout(timer);
+  if (ok) return "exited";
+  try { proc.kill("SIGKILL"); } catch { /* already gone */ }
+  return "killed";
+}
+
 async function getFreePort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
     const srv = createServer();

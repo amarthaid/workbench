@@ -6,6 +6,7 @@ import { config } from "../config";
 import { verifySession } from "./session";
 import { defaultTab, getWarmSession } from "./browser-session";
 import { CDP_ORIGIN } from "./cdp-origin";
+import { trackLongLived } from "../shutdown";
 
 // Browser-facing CDP transport: plain HTTP instead of a WebSocket, and
 // routable across replicas.
@@ -381,6 +382,8 @@ export function registerCdpBridgeRoutes(app: FastifyInstance): void {
         }
       };
       channel.sink = mine;
+      // Shutdown ends the stream so the portal reconnects to a live pod.
+      trackLongLived(res);
       // "ready" means the stream is attached, NOT that chromium is running —
       // it may not be yet. The client sends its first command on this signal,
       // and that command is what starts chromium.

@@ -93,6 +93,11 @@ export const configSchema = z.object({
   INSTANCE_SETTINGS_POLL_SECONDS: z.coerce.number().int().positive().default(5),
   PORTAL_URL: z.string().url().default("http://localhost:5173"),
   PORTAL_DIST_DIR: z.string().default("./portal"),
+  // Upper bound on graceful shutdown after SIGTERM/SIGINT: drain HTTP, close
+  // every chromium this process owns, flush audit, close the DB. The process
+  // exits when this runs out even if a step hangs. Keep it below the pod's
+  // terminationGracePeriodSeconds minus the preStop sleep.
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().positive().default(25_000),
   CONNECT_TTL_SECONDS: z.coerce.number().int().positive().default(600),
   OAUTH_ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
   BROWSER_PROFILES_DIR: z.string().optional(),

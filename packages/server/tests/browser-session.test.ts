@@ -63,6 +63,8 @@ import {
   listTabs,
   touchTab,
   browserClient,
+  closeAllBrowserSessions,
+  resetShutdownForTests,
 } from "../src/auth/browser-session";
 import type { WarmSession } from "../src/auth/browser-session";
 import { activeProfiles } from "../src/auth/profile-chromium";
@@ -85,6 +87,76 @@ beforeEach(() => {
   });
   activeProfiles.clear();
   wsUrls.length = 0;
+});
+
+describe("closeAllBrowserSessions (shutdown)", () => {
+  function liveProc(exitAfterMs: number | null) {
+    const { EventEmitter } = require("node:events");
+    const p = new EventEmitter();
+    p.exitCode = null;
+    p.signalCode = null;
+    p.kill = vi.fn((sig: string) => {
+      if (sig === "SIGKILL") { p.signalCode = "SIGKILL"; p.emit("exit", null, "SIGKILL"); }
+      return true;
+    });
+    if (exitAfterMs !== null) {
+      // Chromium exits by itself once Browser.close lands, removing its lock.
+      p.once("asked", () => setTimeout(() => { p.exitCode = 0; p.emit("exit", 0, null); }, exitAfterMs));
+    }
+    return p;
+  }
+  function spawnWith(proc: unknown) {
+    spawnMock.mockResolvedValueOnce({
+      proc,
+      remotePort: 9999,
+      cdpBrowserWsUrl: "ws://127.0.0.1:9999/browser",
+      cdpPageWsUrl: "ws://127.0.0.1:9999/page",
+      cdpPageTargetId: "T0",
+    });
+  }
+  afterEach(() => resetShutdownForTests());
+
+  it("closes every owned chromium over CDP without SIGKILL and releases the profile", async () => {
+    const pa = liveProc(5);
+    const pb = liveProc(5);
+    spawnWith(pa);
+    const a = await ensureSession("u-sd-a");
+    spawnWith(pb);
+    const b = await ensureSession("u-sd-b");
+    for (const [s, p] of [[a, pa], [b, pb]] as const) {
+      const send = s.browserCdp!.send.bind(s.browserCdp!);
+      vi.spyOn(s.browserCdp!, "send").mockImplementation(async (method: string, ...rest: unknown[]) => {
+        if (method === "Browser.close") p.emit("asked");
+        return send(method, ...(rest as [Record<string, unknown>?, string?]));
+      });
+    }
+
+    await expect(closeAllBrowserSessions(1000)).resolves.toEqual({ closed: 2, killed: 0 });
+
+    for (const [s, p] of [[a, pa], [b, pb]] as const) {
+      expect(s.browserCdp!.send).toHaveBeenCalledWith("Browser.close");
+      expect(p.kill).not.toHaveBeenCalledWith("SIGKILL");
+    }
+    expect(getWarmSession("u-sd-a")).toBeUndefined();
+    expect(getWarmSession("u-sd-b")).toBeUndefined();
+    expect(activeProfiles.size).toBe(0);
+  });
+
+  it("SIGKILLs a chromium that does not exit within the grace period", async () => {
+    const p = liveProc(null);
+    spawnWith(p);
+    await ensureSession("u-sd-stuck");
+    await expect(closeAllBrowserSessions(50)).resolves.toEqual({ closed: 1, killed: 1 });
+    expect(p.kill).toHaveBeenLastCalledWith("SIGKILL");
+    expect(activeProfiles.has("u-sd-stuck")).toBe(false);
+  });
+
+  it("starts no new chromium once shutdown has begun", async () => {
+    await closeAllBrowserSessions(10);
+    await expect(ensureSession("u-sd-late")).rejects.toThrow(/BROWSER_SHUTTING_DOWN/);
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(activeProfiles.has("u-sd-late")).toBe(false);
+  });
 });
 
 describe("reapIdleSessions", () => {

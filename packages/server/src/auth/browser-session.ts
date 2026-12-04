@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import WebSocket from "ws";
 import { config } from "../config";
-import { activeProfiles, spawnProfileChromium, cdpCall, userProfileDir } from "./profile-chromium";
+import { activeProfiles, spawnProfileChromium, cdpCall, userProfileDir, stopChromiumGracefully } from "./profile-chromium";
 import { CDP_ORIGIN } from "./cdp-origin";
 import { trimProfileCaches } from "./profile-disk";
 import { installBrowserNetGuard, type BrowserNetGuard } from "./agent-net-guard";
@@ -288,7 +288,13 @@ export function ensureSession(userId: string): Promise<WarmSession> {
   return started;
 }
 
+// Set by closeAllBrowserSessions: a draining process starts no new chromium.
+let shuttingDown = false;
+
 async function startSession(userId: string): Promise<WarmSession> {
+  if (shuttingDown) {
+    throw new Error("BROWSER_SHUTTING_DOWN: this server is shutting down; retry");
+  }
   if (activeProfiles.has(userId)) {
     throw new Error("BROWSER_SESSION_BUSY: a browser session is already active for this user");
   }
@@ -690,6 +696,48 @@ export async function closeBrowserSession(userId: string): Promise<void> {
   try { s.proc.kill("SIGKILL"); } catch { /* noop */ }
   // The process exit handler emits again; listeners must be idempotent.
   emitSafe("session-exit", userId);
+}
+
+/**
+ * Shutdown: close every chromium this process owns, gracefully, so each one
+ * removes its own SingletonLock from the shared profile volume (a SIGKILLed
+ * one leaves it for the next pod to wait out). Starts no new sessions after
+ * this is called, waits for spawns already in flight, then asks each browser
+ * to close (CDP Browser.close, else SIGTERM) and SIGKILLs any still running
+ * after graceMs. Returns how many had to be killed.
+ */
+export async function closeAllBrowserSessions(graceMs: number): Promise<{ closed: number; killed: number }> {
+  shuttingDown = true;
+  // A spawn in flight lands in warmSessions when it finishes (or fails).
+  await Promise.race([
+    Promise.allSettled([...startingSessions.values()]),
+    new Promise((r) => setTimeout(r, graceMs).unref?.()),
+  ]);
+  const all = [...warmSessions.entries()];
+  const results = await Promise.all(
+    all.map(async ([userId, s]) => {
+      warmSessions.delete(userId);
+      activeProfiles.delete(userId);
+      cancelDownloads(userId);
+      for (const t of [...s.tabs.values(), ...s.privateTabs.values()]) { try { t.cdp.close(); } catch { /* noop */ } }
+      try { s.authWs?.close(); } catch { /* noop */ }
+      const browser = s.browserCdp;
+      const how = await stopChromiumGracefully(s.proc, {
+        graceMs,
+        browserClose: browser ? () => browser.send("Browser.close") : undefined,
+      });
+      try { s.browserCdp?.close(); } catch { /* noop */ }
+      if (s.audio) await releasePulse(s.audio.key, s.audio.pm).catch(() => undefined);
+      emitSafe("session-exit", userId);
+      return how;
+    })
+  );
+  return { closed: all.length, killed: results.filter((r) => r === "killed").length };
+}
+
+/** Test seam. */
+export function resetShutdownForTests(): void {
+  shuttingDown = false;
 }
 
 export function reapIdleSessions(now = Date.now()): void {

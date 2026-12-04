@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, existsSync, rmSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import {
   profilesBaseDir,
   activeProfiles,
   clearStaleSingletonLocks,
+  stopChromiumGracefully,
 } from "../src/auth/profile-chromium";
 
 describe("profile-chromium dirs", () => {
@@ -119,5 +121,52 @@ describe("clearStaleSingletonLocks", () => {
     await expect(clearStaleSingletonLocks(dir, { hostname: "pod-a", sleep })).resolves.toBe("cleared");
     expect(sleep).not.toHaveBeenCalled();
     expect(present("SingletonLock")).toBe(false);
+  });
+});
+
+describe("stopChromiumGracefully", () => {
+  function fakeProc(onSignal?: (sig: string, p: any) => void) {
+    const p: any = new EventEmitter();
+    p.exitCode = null;
+    p.signalCode = null;
+    p.kill = vi.fn((sig: string) => { onSignal?.(sig, p); return true; });
+    return p;
+  }
+  const exit = (p: any, code: number | null, signal: string | null = null) => {
+    p.exitCode = code;
+    p.signalCode = signal;
+    p.emit("exit", code, signal);
+  };
+
+  it("asks over CDP first and does not signal a browser that exits", async () => {
+    const p = fakeProc();
+    const browserClose = vi.fn(async () => { setTimeout(() => exit(p, 0), 5); return {}; });
+    await expect(stopChromiumGracefully(p, { graceMs: 1000, browserClose })).resolves.toBe("exited");
+    expect(browserClose).toHaveBeenCalledOnce();
+    expect(p.kill).not.toHaveBeenCalled();
+  });
+
+  it("falls back to SIGTERM when CDP is unavailable", async () => {
+    const p = fakeProc((sig, proc) => { if (sig === "SIGTERM") setTimeout(() => exit(proc, null, "SIGTERM"), 5); });
+    const browserClose = vi.fn(async () => { throw new Error("socket closed"); });
+    await expect(stopChromiumGracefully(p, { graceMs: 1000, browserClose })).resolves.toBe("exited");
+    expect(p.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(p.kill).not.toHaveBeenCalledWith("SIGKILL");
+  });
+
+  it("SIGKILLs a browser still running after the grace period", async () => {
+    const p = fakeProc();
+    const t0 = Date.now();
+    await expect(stopChromiumGracefully(p, { graceMs: 50 })).resolves.toBe("killed");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(45);
+    expect(p.kill).toHaveBeenCalledWith("SIGTERM");
+    expect(p.kill).toHaveBeenLastCalledWith("SIGKILL");
+  });
+
+  it("is a no-op for a process that already exited", async () => {
+    const p = fakeProc();
+    p.exitCode = 0;
+    await expect(stopChromiumGracefully(p, { graceMs: 1000 })).resolves.toBe("exited");
+    expect(p.kill).not.toHaveBeenCalled();
   });
 });
