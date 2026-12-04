@@ -3,7 +3,7 @@ import { screen, waitFor, fireEvent, render } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderWithClient } from "../test-utils";
-import { AutoReconnectPanel } from "./AutoReconnectPanel";
+import { AutoReconnectPanel, reconnectSummary } from "./AutoReconnectPanel";
 
 vi.mock("../api", () => ({
   fetchVaultSecrets: vi.fn(),
@@ -158,5 +158,39 @@ describe("AutoReconnectPanel", () => {
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "acme_pw" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(saveReconnectBindings).toHaveBeenCalledWith("acme", { password: "acme_pw" }));
+  });
+});
+
+describe("per-account bindings", () => {
+  it("saves against the account it was opened for", async () => {
+    renderPanel({ connectionId: 42 });
+    await screen.findAllByRole("option", { name: "acme_pw" });
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "acme_pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saveReconnectBindings).toHaveBeenCalledWith("acme", { password: "acme_pw" }, 42));
+  });
+});
+
+describe("reconnectSummary", () => {
+  const base = { bindings: {}, missing: [] as string[], dead: false };
+  it("names the state an account row shows, with a tone", () => {
+    expect(reconnectSummary(base)).toEqual({ text: "auto-reconnect ready", tone: "ok" });
+    expect(reconnectSummary({ ...base, missing: ["password"] })).toEqual({ text: "auto-reconnect needs credentials", tone: "warn" });
+    expect(reconnectSummary({ ...base, dead: true })).toEqual({ text: "session expired", tone: "warn" });
+    expect(reconnectSummary({ ...base, dead: true, last: { at: 1, ok: false } })).toEqual({ text: "auto-reconnect failed", tone: "danger" });
+    expect(reconnectSummary({ ...base, last: { at: Date.now() - 120000, ok: true } })).toEqual({ text: "auto-reconnected 2m ago", tone: "ok" });
+  });
+
+  it("puts a failure's reason on the row, cut short, with the whole of it in the title", () => {
+    const failed = { ...base, dead: true };
+    expect(reconnectSummary({ ...failed, last: { at: 1, ok: false, error: "login form changed" } })).toEqual({
+      text: "auto-reconnect failed: login form changed",
+      tone: "danger",
+      title: "Auto-reconnect failed: login form changed",
+    });
+    const long = "x".repeat(80);
+    const s = reconnectSummary({ ...failed, last: { at: 1, ok: false, error: long } });
+    expect(s.text).toBe(`auto-reconnect failed: ${"x".repeat(47)}\u2026`);
+    expect(s.title).toBe(`Auto-reconnect failed: ${long}`);
   });
 });

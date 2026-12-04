@@ -3,6 +3,7 @@ import { render, screen, waitFor, fireEvent, within } from "@testing-library/rea
 import { MemoryRouter, Routes, Route, Link } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import AppDetail from "./AppDetail";
+import { ToastProvider } from "../components/ui/Toast";
 
 vi.mock("../api", () => ({
   fetchIntegration: vi.fn(),
@@ -17,16 +18,48 @@ vi.mock("../api", () => ({
   updateCustomAppHeaders: vi.fn(),
   fetchVaultSecrets: vi.fn().mockResolvedValue([]),
   saveReconnectBindings: vi.fn(),
+  listAccounts: vi.fn(),
+  setDefaultAccount: vi.fn(),
+  renameAccount: vi.fn(),
+  deleteAccount: vi.fn(),
 }));
 
+const auth = vi.hoisted(() => ({ sessionTransfer: false }));
 vi.mock("../context/AuthContext", () => ({
-  useAuth: () => ({ user: { id: "u1", email: "dev@example.com" }, token: "t", isLoading: false, login: vi.fn(), logout: vi.fn() }),
+  useAuth: () => ({
+    user: { id: "u1", email: "dev@example.com", sessionTransferEnabled: auth.sessionTransfer },
+    token: "t",
+    isLoading: false,
+    login: vi.fn(),
+    logout: vi.fn(),
+  }),
 }));
 
 vi.mock("../components/CookieAuthPopup", () => ({ default: () => null }));
 vi.mock("../components/ApiKeyAuthModal", () => ({ default: () => null }));
 
-import { fetchIntegration, fetchConnections, fetchVaultSecrets, startIntegrationAuth, disconnectIntegration, updateCustomAppHeaders, removeCustomApp } from "../api";
+import {
+  fetchIntegration,
+  fetchConnections,
+  fetchVaultSecrets,
+  listAccounts,
+  saveReconnectBindings,
+  startIntegrationAuth,
+  disconnectIntegration,
+  updateCustomAppHeaders,
+  removeCustomApp,
+} from "../api";
+
+const account = (id: number, over: Record<string, unknown> = {}) => ({
+  id,
+  account: "default",
+  label: null,
+  labelCustom: false,
+  remoteId: null,
+  isDefault: true,
+  connected: true,
+  ...over,
+});
 
 const DETAIL = {
   name: "acme",
@@ -47,19 +80,23 @@ function renderAt(name: string) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={[`/apps/${name}`]}>
-        <Routes>
-          <Route path="/apps/:name" element={<AppDetail />} />
-        </Routes>
-      </MemoryRouter>
+      <ToastProvider>
+        <MemoryRouter initialEntries={[`/apps/${name}`]}>
+          <Routes>
+            <Route path="/apps/:name" element={<AppDetail />} />
+          </Routes>
+        </MemoryRouter>
+      </ToastProvider>
     </QueryClientProvider>
   );
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
+  auth.sessionTransfer = false;
   vi.mocked(fetchIntegration).mockResolvedValue(DETAIL);
   vi.mocked(fetchConnections).mockResolvedValue({ connections: [] });
+  vi.mocked(listAccounts).mockResolvedValue({ accounts: [] });
 });
 
 describe("AppDetail", () => {
@@ -133,36 +170,204 @@ describe("AppDetail", () => {
     await waitFor(() => expect(disconnectIntegration).toHaveBeenCalledWith("acme"));
   });
 
-  it("shows session transfer only for cookie integrations", async () => {
+  it("puts auth, version, categories and tool count on one meta line, with no Status table", async () => {
     renderAt("acme");
-    await screen.findByRole("heading", { level: 1, name: "Acme" });
-    expect(screen.queryByRole("heading", { name: "Session transfer" })).toBeNull();
-
-    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie" });
-    renderAt("acme");
-    expect(await screen.findByRole("heading", { name: "Session transfer" })).toBeInTheDocument();
+    const head = (await screen.findByRole("heading", { level: 1, name: "Acme" })).closest("header")!;
+    expect(within(head).getByText("oauth2")).toBeInTheDocument();
+    expect(within(head).getByText("v1.0.0")).toBeInTheDocument();
+    expect(within(head).getByText("issues")).toBeInTheDocument();
+    expect(within(head).getByText("2 tools")).toBeInTheDocument();
+    expect(within(head).getByText("Track work")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Status" })).toBeNull();
+    expect(screen.queryByText("Connection")).toBeNull();
   });
 
-  it("shows the auto-reconnect panel only for cookie apps with a recipe", async () => {
+  it("says the app supports auto-reconnect on the meta line, before any account exists", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie", autoReconnect: { credentials: [] } });
+    renderAt("acme");
+    const head = (await screen.findByRole("heading", { level: 1, name: "Acme" })).closest("header")!;
+    expect(within(head).getByText("supports auto-reconnect")).toBeInTheDocument();
+  });
+
+  it("does not claim auto-reconnect for an app without a recipe", async () => {
+    renderAt("acme");
+    const head = (await screen.findByRole("heading", { level: 1, name: "Acme" })).closest("header")!;
+    expect(within(head).queryByText("supports auto-reconnect")).toBeNull();
+  });
+
+  it("puts Accounts first, before Tools, with each account's host", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({
+      ...DETAIL,
+      authType: "cookie",
+      instance: { label: "Acme URL", default: "https://acme.example.com" },
+    });
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [account(4, { label: "acme.example.com", instanceHost: "acme.example.com" })],
+    } as never);
+    renderAt("acme");
+    const accounts = await screen.findByRole("heading", { name: "Accounts (1)" });
+    const tools = screen.getByRole("heading", { name: "Tools (2)" });
+    expect(accounts.compareDocumentPosition(tools) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const box = accounts.closest("section")!;
+    expect(within(box).getAllByText("acme.example.com").length).toBeGreaterThan(0);
+    // One account: no Default chip, and the page-level Reconnect / Disconnect stay.
+    expect(within(box).queryByText("Default")).toBeNull();
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+  });
+
+  it("an OAuth app with one account lists it under a readable name", async () => {
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({ accounts: [account(1, { remoteId: "dev@example.com" })] } as never);
+    renderAt("acme");
+    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
+    expect(within(box).getByText("dev@example.com")).toBeInTheDocument();
+    expect(within(box).queryByText("default")).toBeNull();
+  });
+
+  it("shows no Accounts box before the first connect", async () => {
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: false, accounts: 0 }] });
+    renderAt("acme");
+    await screen.findByRole("heading", { name: "Tools (2)" });
+    await waitFor(() => expect(fetchConnections).toHaveBeenCalled());
+    expect(screen.getByRole("button", { name: "Connect" })).toBeInTheDocument();
+    // No row to list: no fetch, and no skeleton that would shift the page.
+    expect(listAccounts).not.toHaveBeenCalled();
+    expect(screen.queryByRole("heading", { name: /^Accounts/ })).toBeNull();
+    expect(document.querySelector(".ui-list-skeleton-row")).toBeNull();
+  });
+
+  it("hides session transfer by default, even for a cookie app", async () => {
     vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie" });
     renderAt("acme");
-    await screen.findByRole("heading", { name: "Session transfer" });
-    expect(screen.queryByRole("heading", { name: "Auto-reconnect" })).toBeNull();
+    await screen.findByRole("heading", { level: 1, name: "Acme" });
+    expect(screen.queryByText("Advanced")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "Session transfer" })).toBeNull();
+  });
 
+  it("with the admin setting on, puts session transfer in a collapsed Advanced section at the bottom", async () => {
+    auth.sessionTransfer = true;
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie" });
+    renderAt("acme");
+    const summary = await screen.findByText("Advanced");
+    const details = summary.closest("details")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(within(details).getByRole("button", { name: "Export session" })).toBeInTheDocument();
+    const tools = screen.getByRole("heading", { name: "Tools (2)" });
+    expect(tools.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(summary);
+    expect(details).toHaveAttribute("open");
+  });
+
+  it("never shows session transfer for a non-cookie app, whatever the setting", async () => {
+    auth.sessionTransfer = true;
+    renderAt("acme");
+    await screen.findByRole("heading", { level: 1, name: "Acme" });
+    expect(screen.queryByText("Advanced")).toBeNull();
+  });
+
+  it("folds auto-reconnect into the account rows: no separate card, settings one click away", async () => {
     vi.mocked(fetchIntegration).mockResolvedValue({
       ...DETAIL,
       authType: "cookie",
       autoReconnect: { credentials: [{ key: "password", label: "Password", secret: true }] },
     });
-    vi.mocked(fetchConnections).mockResolvedValue({
-      connections: [{ name: "acme", connected: true, autoReconnect: { bindings: {}, missing: ["password"], dead: false } }],
-    });
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [account(9, { label: "Work", autoReconnect: { bindings: {}, missing: ["password"], dead: false } })],
+    } as never);
+    vi.mocked(fetchVaultSecrets).mockResolvedValue([{ name: "acme_pw" }] as never);
+    vi.mocked(saveReconnectBindings).mockResolvedValue({ success: true });
     renderAt("acme");
-    expect(await screen.findByRole("heading", { name: "Auto-reconnect" })).toBeInTheDocument();
-    expect(await screen.findByText("Bind credentials to enable")).toBeInTheDocument();
+    expect(await screen.findByText("auto-reconnect needs credentials")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Auto-reconnect" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Auto-reconnect settings for Work" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Bind credentials to enable")).toBeInTheDocument();
+    await within(dialog).findByRole("option", { name: "acme_pw" });
+    fireEvent.change(within(dialog).getByLabelText("Password"), { target: { value: "acme_pw" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(saveReconnectBindings).toHaveBeenCalledWith("acme", { password: "acme_pw" }, 9));
   });
 
-  it("does not carry panel edits from one app to another", async () => {
+  it("shows each account's own auto-reconnect state", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({
+      ...DETAIL,
+      authType: "cookie",
+      autoReconnect: { credentials: [] },
+    });
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [account(9, { label: "Work", autoReconnect: { bindings: {}, missing: [], dead: false } })],
+    } as never);
+    renderAt("acme");
+    expect(await screen.findByText("auto-reconnect ready")).toBeInTheDocument();
+    // An SSO recipe has nothing to bind, but still gets the action: its dialog says how it signs in again.
+    expect(screen.getByRole("button", { name: "Auto-reconnect settings for Work" })).toBeInTheDocument();
+  });
+
+  it("an SSO recipe that failed shows the reason on the row, and its action opens the dialog", async () => {
+    const error = "the identity provider asked for a second factor that no stored session can answer";
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie", autoReconnect: { credentials: [] } });
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: false, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [
+        account(9, {
+          label: "Work",
+          connected: false,
+          autoReconnect: { bindings: {}, missing: [], dead: true, last: { at: Date.now(), ok: false, error } },
+        }),
+      ],
+    } as never);
+    renderAt("acme");
+    const state = await screen.findByText(/^auto-reconnect failed: the identity provider/);
+    // Cut short on the row, whole in the tooltip.
+    expect(state.textContent!.length).toBeLessThan(`auto-reconnect failed: ${error}`.length);
+    expect(state.closest("[title]")).toHaveAttribute("title", `Auto-reconnect failed: ${error}`);
+    fireEvent.click(screen.getByRole("button", { name: "Auto-reconnect settings for Work" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(`Auto-reconnect failed (${error}), reconnect manually`)).toBeInTheDocument();
+    expect(within(dialog).getByText("Signs in again with your existing SSO session")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("combobox")).toBeNull();
+  });
+
+  it("an app without a recipe shows no auto-reconnect state", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie" });
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [account(9, { label: "Work", instanceHost: "acme.example.com" })],
+    } as never);
+    renderAt("acme");
+    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
+    expect(within(box).queryByText(/auto-reconnect/)).toBeNull();
+    expect(within(box).queryByRole("button", { name: /Auto-reconnect/ })).toBeNull();
+  });
+
+  it("hides a lone account row that has nothing to show and nothing to do", async () => {
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: true, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({ accounts: [account(9, { label: "Work" })] } as never);
+    renderAt("acme");
+    await waitFor(() => expect(listAccounts).toHaveBeenCalled());
+    await screen.findByRole("button", { name: "Reconnect" });
+    // Let the accounts query settle before asserting the box never appeared.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByRole("heading", { name: /^Accounts/ })).toBeNull();
+  });
+
+  it("an older server that sends no account count still lists an expired cookie account with reconnect state", async () => {
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie", autoReconnect: { credentials: [] } });
+    vi.mocked(fetchConnections).mockResolvedValue({
+      connections: [{ name: "acme", connected: false, autoReconnect: { bindings: {}, missing: [], dead: true } }],
+    });
+    vi.mocked(listAccounts).mockResolvedValue({ accounts: [account(9, { label: "Work", connected: false })] } as never);
+    renderAt("acme");
+    const box = (await screen.findByRole("heading", { name: "Accounts (1)" })).closest("section")!;
+    // The row lacks autoReconnect, so the connection entry's state stands in for it.
+    expect(within(box).getByText("session expired")).toBeInTheDocument();
+  });
+
+  it("does not carry settings edits from one app to another", async () => {
     const detail = (name: string) => ({
       ...DETAIL,
       name,
@@ -173,30 +378,44 @@ describe("AppDetail", () => {
     vi.mocked(fetchIntegration).mockImplementation(async (n: string) => detail(n));
     vi.mocked(fetchConnections).mockResolvedValue({
       connections: [
-        { name: "alpha", connected: true, autoReconnect: { bindings: {}, missing: ["password"], dead: false } },
-        { name: "beta", connected: true, autoReconnect: { bindings: { password: "beta_pw" }, missing: [], dead: false } },
+        { name: "alpha", connected: true },
+        { name: "beta", connected: true },
       ],
     });
+    vi.mocked(listAccounts).mockImplementation(async (n: string) => ({
+      accounts: [
+        account(n === "alpha" ? 1 : 2, {
+          label: n,
+          autoReconnect:
+            n === "alpha"
+              ? { bindings: {}, missing: ["password"], dead: false }
+              : { bindings: { password: "beta_pw" }, missing: [], dead: false },
+        }),
+      ],
+    }) as never);
     vi.mocked(fetchVaultSecrets).mockResolvedValue([{ name: "alpha_pw" }, { name: "beta_pw" }] as never);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    // Beta is already cached, so navigating never passes through a loading state
-    // that would unmount the panel and hide a missing key.
     qc.setQueryData(["integration", "beta"], detail("beta"));
     render(
       <QueryClientProvider client={qc}>
-        <MemoryRouter initialEntries={["/apps/alpha"]}>
-          <Link to="/apps/beta">go beta</Link>
-          <Routes>
-            <Route path="/apps/:name" element={<AppDetail />} />
-          </Routes>
-        </MemoryRouter>
+        <ToastProvider>
+          <MemoryRouter initialEntries={["/apps/alpha"]}>
+            <Link to="/apps/beta">go beta</Link>
+            <Routes>
+              <Route path="/apps/:name" element={<AppDetail />} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
       </QueryClientProvider>
     );
+    fireEvent.click(await screen.findByRole("button", { name: "Auto-reconnect settings for alpha" }));
     await screen.findAllByRole("option", { name: "alpha_pw" });
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "alpha_pw" } });
     expect(screen.getByLabelText("Password")).toHaveValue("alpha_pw");
     fireEvent.click(screen.getByText("go beta"));
     await waitFor(() => expect(screen.getByRole("heading", { level: 1, name: "beta" })).toBeInTheDocument());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Auto-reconnect settings for beta" }));
     await waitFor(() => expect(screen.getByLabelText("Password")).toHaveValue("beta_pw"));
   });
 

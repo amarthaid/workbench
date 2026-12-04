@@ -24,7 +24,6 @@ import { TypedNameConfirm } from "../components/dialogs/TypedNameConfirm";
 import { RowAction, RowActions } from "../components/ui/RowActions";
 import { ToolsAccordion } from "../components/ToolsAccordion";
 import { integrationTools } from "../components/integration-tools";
-import { AutoReconnectPanel } from "../components/AutoReconnectPanel";
 import { CustomAppHeadersEditor } from "../components/CustomAppHeadersEditor";
 import IntegrationLogo from "../components/IntegrationLogo";
 import { useConnectFlow } from "../hooks/useConnectFlow";
@@ -66,7 +65,9 @@ export default function AppDetail() {
     return rows.find((c) => c.name === name);
   }, [connectionsData, name]);
   const connected = connectionRow?.connected === true;
-  const accountCount = connectionRow?.accounts ?? (connected ? 1 : 0);
+  // An older server sends no count: a connected app, or one with reconnect
+  // state (which lives on a connection row, expired or not), has one.
+  const accountCount = connectionRow?.accounts ?? (connected || connectionRow?.autoReconnect ? 1 : 0);
 
   if (isLoading) {
     return (
@@ -102,112 +103,111 @@ export default function AppDetail() {
   // Past one account the Accounts box carries Reconnect and Disconnect per account,
   // so the page-level ones would be ambiguous and are not shown.
   const manyAccounts = accountsOn && accountCount >= 2;
+  // Which apps list their accounts: every registry app a person signs in to.
+  const listsAccounts = !data.custom && (data.authType === "oauth2" || data.authType === "cookie" || data.authType === "apikey");
+  const showSessionTransfer = data.authType === "cookie" && user?.sessionTransferEnabled === true;
+  const toolCount = data.tools.length;
 
   return (
     <>
       <Link className="wb-page-back" to="/apps">← Apps</Link>
 
-      <PageHeader
-        title={label}
-        icon={<IntegrationLogo name={data.name} displayName={data.displayName} logo={data.logo} size={32} />}
-        actions={
-          alwaysOn ? undefined : (
-            <>
-              {!headersApp && !manyAccounts && (
-                <Button variant="outline" onClick={() => flow.connect(data)}>
-                  {connected ? "Reconnect" : "Connect"}
-                </Button>
+      <header className="wb-page-head app-detail-head">
+        <IntegrationLogo name={data.name} displayName={data.displayName} logo={data.logo} size={40} />
+        <div className="app-detail-head-main">
+          <div className="app-detail-title-line">
+            <h1 className="wb-page-title">{label}</h1>
+            {alwaysOn ? (
+              <Badge variant="neutral">Built-in</Badge>
+            ) : connected ? (
+              <Badge variant="green">Connected</Badge>
+            ) : (
+              <Badge variant="neutral">Not connected</Badge>
+            )}
+          </div>
+          <div className="app-detail-meta">
+            <span className="app-detail-meta-item">{alwaysOn ? "always on" : data.authType}</span>
+            {!data.custom && <span className="app-detail-meta-item">v{data.version}</span>}
+            {data.categories && data.categories.length > 0 && (
+              <span className="app-detail-meta-item wb-chip-row">
+                {data.categories.map((c) => <Badge key={c} variant="neutral">{c}</Badge>)}
+              </span>
+            )}
+            <span className="app-detail-meta-item">
+              {toolCount} {toolCount === 1 ? "tool" : "tools"}
+            </span>
+            {data.autoReconnect && <span className="app-detail-meta-item">supports auto-reconnect</span>}
+            {data.instance && !connected && (
+              <span className="app-detail-meta-item">
+                {data.instance.label}: {data.instance.default}
+              </span>
+            )}
+          </div>
+          <p className="app-detail-desc">{data.description ?? "No description provided."}</p>
+        </div>
+        {!alwaysOn && (
+          <div className="wb-page-actions">
+            {!headersApp && !manyAccounts && (
+              <Button variant="outline" onClick={() => flow.connect(data)}>
+                {connected ? "Reconnect" : "Connect"}
+              </Button>
+            )}
+            {accountsOn && connected && (
+              <Button variant="ghost" onClick={() => void flow.connect(data, "add")}>
+                Add account
+              </Button>
+            )}
+            <RowActions>
+              {connected && !headersApp && !manyAccounts && (
+                <RowAction danger onClick={() => flow.disconnect(data.name)}>
+                  Disconnect
+                </RowAction>
               )}
-              {accountsOn && connected && (
-                <Button variant="ghost" onClick={() => void flow.connect(data, "add")}>
-                  Add account
-                </Button>
+              {data.custom && (
+                <RowAction danger disabled={deleteBusy} onClick={() => setConfirmDelete(true)}>
+                  Remove app
+                </RowAction>
               )}
-              <RowActions>
-                {connected && !headersApp && !manyAccounts && (
-                  <RowAction danger onClick={() => flow.disconnect(data.name)}>
-                    Disconnect
-                  </RowAction>
-                )}
-                {data.custom && (
-                  <RowAction danger disabled={deleteBusy} onClick={() => setConfirmDelete(true)}>
-                    Remove app
-                  </RowAction>
-                )}
-              </RowActions>
-            </>
-          )
-        }
-      />
+            </RowActions>
+          </div>
+        )}
+      </header>
 
       {flow.error && <div className="ui-form-error">{flow.error}</div>}
 
       <div className="wb-section-gap">
-        <Box title="Status">
-          <BoxRow>
-            <span className="wb-detail-desc">{data.description ?? "No description provided."}</span>
-          </BoxRow>
-          <BoxRow>
-            <span className="wb-detail-key">Connection</span>
-            <span className="wb-detail-val">
-              {alwaysOn ? (
-                <Badge variant="neutral">Built-in · always on</Badge>
-              ) : connected ? (
-                <Badge variant="green">Connected</Badge>
-              ) : (
-                <Badge variant="neutral">Not connected</Badge>
-              )}
-            </span>
-          </BoxRow>
-          <BoxRow>
-            <span className="wb-detail-key">Auth</span>
-            <span className="wb-detail-val">{data.authType}</span>
-          </BoxRow>
-          {!data.custom && (
-            <BoxRow>
-              <span className="wb-detail-key">Version</span>
-              <span className="wb-detail-val">v{data.version}</span>
-            </BoxRow>
-          )}
-          {data.categories && data.categories.length > 0 && (
-            <BoxRow>
-              <span className="wb-detail-key">Categories</span>
-              <span className="wb-detail-val wb-chip-row">
-                {data.categories.map((c) => <Badge key={c} variant="neutral">{c}</Badge>)}
-              </span>
-            </BoxRow>
-          )}
-          {data.instance && (
-            <BoxRow>
-              <span className="wb-detail-key">{data.instance.label}</span>
-              <span className="wb-detail-val">{data.instance.default}</span>
-            </BoxRow>
-          )}
-        </Box>
-
-        {accountsOn && connected && <AppAccounts integration={data} flow={flow} />}
+        {/* No account row yet (or the connections list still loading): nothing to
+            fetch and no skeleton, so the page does not shift for an app never connected. */}
+        {listsAccounts && accountCount > 0 && (
+          <AppAccounts
+            key={data.name}
+            integration={data}
+            flow={flow}
+            manage={accountsOn}
+            expected={accountCount}
+            fallbackStatus={connectionRow?.autoReconnect}
+          />
+        )}
 
         {headersApp && (
           <CustomAppHeaders id={data.name.replace(/^custom:/, "")} names={data.headerNames ?? []} />
         )}
-        {data.authType === "cookie" && <SessionTransfer name={data.name} />}
-        {data.authType === "cookie" && data.autoReconnect && (
-          <AutoReconnectPanel
-            key={data.name}
-            integration={data.name}
-            credentials={data.autoReconnect.credentials}
-            status={connectionRow?.autoReconnect}
-          />
-        )}
         {data.name === "browser" && <BrowserControls />}
 
-        <Box title={`Tools (${data.tools.length})`}>
-          {data.tools.length === 0 ? (
+        <Box title={`Tools (${toolCount})`}>
+          {toolCount === 0 ? (
             <EmptyState message="This app exposes no tools." />
           ) : (
             <ToolsAccordion tools={integrationTools(data)} defaultOpen="all" singleApp />
           )}
         </Box>
+
+        {showSessionTransfer && (
+          <details className="app-detail-advanced">
+            <summary>Advanced</summary>
+            <SessionTransfer name={data.name} />
+          </details>
+        )}
       </div>
 
       {flow.dialogs}

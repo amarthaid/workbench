@@ -19,6 +19,7 @@ export interface ConfigView {
   browser_blocked_domains: string[];
   browser_allowed_domains: string[];
   space_origins: SpaceOrigin[];
+  session_transfer_enabled: boolean;
 }
 
 export type ConfigResult =
@@ -39,6 +40,7 @@ export function getConfigView(): ConfigView {
     browser_blocked_domains: getSettings().browser_blocked_domains,
     browser_allowed_domains: getSettings().browser_allowed_domains,
     space_origins: getSettings().space_origins,
+    session_transfer_enabled: getSettings().session_transfer_enabled,
   };
 }
 
@@ -67,6 +69,24 @@ export async function setIntegrationEnabled(
     user_id: actor.userId,
     action: "ADMIN_INTEGRATION_SET",
     tool: `admin.config.integration ${name}=${enabled ? "enabled" : "disabled"}`,
+    success: true,
+  });
+  return { ok: true };
+}
+
+/**
+ * Show or hide the cookie session export/import section on app pages for
+ * everyone. Only the portal's section follows it: the export and import HTTP
+ * routes stay as they are, so a script that uses them keeps working.
+ */
+export async function setSessionTransferEnabled(actor: AdminActor, body: unknown): Promise<ConfigResult> {
+  const enabled = (body as { enabled?: unknown } | null | undefined)?.enabled;
+  if (typeof enabled !== "boolean") return { ok: false, status: 400, error: "invalid_body" };
+  await saveSetting("session_transfer_enabled", enabled, actor.userId);
+  await auditLogger.log({
+    user_id: actor.userId,
+    action: "ADMIN_SESSION_TRANSFER_SET",
+    tool: `admin.config.session-transfer ${enabled ? "enabled" : "disabled"}`,
     success: true,
   });
   return { ok: true };

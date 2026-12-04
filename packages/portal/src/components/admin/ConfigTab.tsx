@@ -4,6 +4,7 @@ import {
   fetchAdminConfig,
   setAdminBrowserBlockedDomains,
   setAdminIntegrationEnabled,
+  setAdminSessionTransfer,
   type AdminConfig,
 } from "../../api";
 import { Badge } from "../ui/Badge";
@@ -12,6 +13,7 @@ import { Button } from "../ui/Button";
 import { DataTable } from "../ui/DataTable";
 import { EmptyState } from "../ui/EmptyState";
 import { Modal } from "../ui/Modal";
+import { Switch } from "../ui/Switch";
 import { ADMIN_STALE_MS, CardBody } from "./CardBody";
 import { SpaceOriginsCard } from "./SpaceOriginsCard";
 
@@ -113,6 +115,17 @@ export default function ConfigTab() {
 
       {data && <SpaceOriginsCard origins={data.space_origins ?? []} onSaved={refresh} />}
 
+      {data && (
+        <SessionTransferSetting
+          enabled={data.session_transfer_enabled === true}
+          onSaved={() => {
+            setError(null);
+            refresh();
+          }}
+          onError={onError}
+        />
+      )}
+
       <Modal
         open={confirm !== null}
         onClose={() => setConfirm(null)}
@@ -137,6 +150,50 @@ export default function ConfigTab() {
         </p>
       </Modal>
     </div>
+  );
+}
+
+/**
+ * Whether app pages show the session export/import section. Off by default:
+ * it moves a live login between workbenches, which most people never need.
+ */
+function SessionTransferSetting({
+  enabled,
+  onSaved,
+  onError,
+}: {
+  enabled: boolean;
+  onSaved: () => void;
+  onError: (e: unknown) => void;
+}) {
+  const save = useMutation({
+    mutationFn: (next: boolean) => setAdminSessionTransfer(next),
+    onSuccess: onSaved,
+    onError,
+  });
+  // Follow the click at once; the refetch confirms it.
+  const shown = save.isPending && save.variables !== undefined ? save.variables : enabled;
+  return (
+    <Box title="Session transfer">
+      <BoxRow className="wb-setting-row">
+        <div className="wb-setting-text">
+          <span id="admin-session-transfer-label" className="wb-setting-label">
+            Show session export and import on app pages
+          </span>
+          <p id="admin-session-transfer-desc" className="wb-detail-desc">
+            Adds an Advanced section to cookie app pages for moving a captured login to another workbench. The export
+            and import API works either way. People see the change the next time they load the portal.
+          </p>
+        </div>
+        <Switch
+          checked={shown}
+          disabled={save.isPending}
+          aria-labelledby="admin-session-transfer-label"
+          aria-describedby="admin-session-transfer-desc"
+          onChange={(next) => save.mutate(next)}
+        />
+      </BoxRow>
+    </Box>
   );
 }
 

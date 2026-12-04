@@ -2053,12 +2053,33 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 }
 .ui-modal-hero-close:hover { background: rgba(0, 0, 0, .7); }
 .ui-modal-hero-close:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
-/* The app quick view: a plain band instead of cover art, so Close takes the normal text colors. */
-.app-quick-modal { padding: 0; }
-.app-quick-modal .ui-modal-body { padding: var(--s-16) var(--s-24) 0; }
-.app-quick-modal .ui-modal-foot { margin-top: var(--s-16); padding: 0 var(--s-24) var(--s-24); }
-.app-quick-hero { display: flex; align-items: center; gap: var(--s-12); padding: var(--s-24) 88px var(--s-16) var(--s-24); background: var(--bg-sunk); border-bottom: 1px solid var(--border); }
-.app-quick-title { margin: 0; font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; color: var(--text); overflow-wrap: anywhere; }
+/* The app quick view: a plain band instead of cover art, so Close takes the normal text colors.
+   The band (name, facts, description, actions) stays put and only the tools
+   list scrolls, inside the panel's 90vh cap. The description is held to three
+   lines (the whole of it is on the app page) and the tools keep a floor of
+   height; on a very short screen the band itself scrolls past 55vh, with
+   Close and the actions pinned so they never leave the band. */
+.app-quick-modal { padding: 0; display: flex; flex-direction: column; overflow: hidden; }
+.app-quick-modal .ui-modal-hero { flex: none; display: flex; flex-direction: column; }
+.app-quick-modal .ui-modal-body { flex: 1 1 auto; min-height: min(120px, 30vh); overflow-y: auto; padding: var(--s-16) var(--s-24) var(--s-24); }
+.app-quick-head { min-height: 0; max-height: 55vh; overflow-y: auto; overscroll-behavior: contain; padding: var(--s-24) var(--s-24) 0; background: var(--bg-sunk); border-bottom: 1px solid var(--border); }
+.app-quick-hero { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-8) var(--s-12); padding-right: 64px; }
+.app-quick-facts { margin: var(--s-12) 0 0; }
+.app-quick-desc {
+  margin: var(--s-8) 0 0;
+  color: var(--text-2);
+  font-size: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+@media (max-height: 480px) { .app-quick-desc { -webkit-line-clamp: 2; line-clamp: 2; } }
+.app-quick-actions { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: var(--s-8); margin-top: var(--s-8); padding: var(--s-8) 0 var(--s-16); background: var(--bg-sunk); }
+.app-quick-title { margin: 0; min-width: 0; font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; color: var(--text); overflow-wrap: break-word; }
 .app-quick-modal .ui-modal-hero-close { background: transparent; color: var(--text-2); }
 .app-quick-modal .ui-modal-hero-close:hover { background: var(--bg-sunk); color: var(--text); }
 .app-quick-modal .ui-modal-hero-close:focus-visible { outline-color: var(--accent); }
@@ -2292,6 +2313,48 @@ button.wb-app-cell-link:focus-visible { outline: none; }
   .waiting-step[data-status="declined"] .waiting-line { background: repeating-linear-gradient(180deg, var(--border-strong) 0 4px, transparent 4px 8px); }
 }
 @keyframes waiting-drift-v { to { background-position: 0 8px; } }
+
+/* --- App detail page: one compact head instead of a Status table --- */
+.app-detail-head { display: flex; align-items: flex-start; gap: var(--s-12); }
+.app-detail-head > .wb-page-actions { flex: none; }
+.app-detail-head-main { flex: 1; min-width: 0; }
+.app-detail-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4) var(--s-12); min-height: 32px; }
+.app-detail-meta { display: flex; flex-wrap: wrap; align-items: center; row-gap: var(--s-4); margin-top: var(--s-4); font-size: 13px; color: var(--text-3); }
+.app-detail-meta-item { display: inline-flex; align-items: center; }
+.app-detail-meta-item + .app-detail-meta-item::before { content: "\00B7"; margin: 0 var(--s-8); color: var(--text-4); }
+.app-detail-desc { margin: var(--s-8) 0 0; color: var(--text-2); font-size: 14px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .app-detail-head { flex-wrap: wrap; }
+  .app-detail-head > .wb-page-actions { flex-basis: 100%; }
+}
+/* Rarely needed tools, collapsed at the bottom. The section opens below the
+   summary, so nothing above it moves. */
+.app-detail-advanced > summary { display: inline-flex; align-items: center; gap: var(--s-8); cursor: pointer; font-size: 13px; font-weight: 600; color: var(--text-2); list-style: none; }
+.app-detail-advanced > summary::-webkit-details-marker { display: none; }
+.app-detail-advanced > summary::before { content: "\203A"; display: inline-block; width: 10px; transition: transform .15s ease; }
+.app-detail-advanced[open] > summary::before { transform: rotate(90deg); }
+.app-detail-advanced > summary:hover { color: var(--text); }
+.app-detail-advanced > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.app-detail-advanced[open] > summary { margin-bottom: var(--s-12); }
+
+/* An account row's second line: host, auto-reconnect state, who is signed in. */
+.wb-account-facts { display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; }
+.wb-account-facts > * + *::before { content: "\00B7"; margin: 0 var(--s-8); color: var(--text-4); }
+.wb-account-reconnect { display: inline-flex; align-items: center; gap: var(--s-4); min-width: 0; max-width: 100%; }
+.wb-account-reconnect-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wb-account-reconnect.is-ok { color: var(--ok); }
+.wb-account-reconnect.is-warn { color: var(--warn); }
+.wb-account-reconnect.is-danger { color: var(--danger); }
+.wb-accounts-box .ui-row-actions { flex-wrap: wrap; }
+.wb-accounts-box .ui-row-action { white-space: nowrap; }
+.wb-account-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.ui-modal-body > .wb-reconnect-settings { padding-left: 0; padding-right: 0; }
+
+/* Admin config: one labelled on/off setting per row. */
+.wb-setting-row { justify-content: space-between; gap: var(--s-16); padding: var(--s-12); }
+.wb-setting-text { display: grid; gap: var(--s-4); min-width: 0; }
+.wb-setting-label { font-size: 14px; font-weight: 500; color: var(--text); }
+.wb-setting-text .wb-detail-desc { margin: 0; }
 
 /* --- Accounts (more than one account per app) --- */
 .wb-accounts-note { padding: var(--s-8) var(--s-16) 0; margin: 0; }

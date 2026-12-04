@@ -129,7 +129,7 @@ describe("Apps", () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /^Acme/ }));
     const dialog = await screen.findByRole("dialog");
-    const manage = within(dialog).getByRole("link", { name: "Manage" });
+    const manage = within(dialog).getByRole("link", { name: "Manage app" });
     expect(manage).toHaveAttribute("href", "/apps/acme");
     fireEvent.click(manage);
     expect(await screen.findByText("Detail page")).toBeInTheDocument();
@@ -154,7 +154,7 @@ describe("Apps", () => {
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Not configured")).toBeInTheDocument();
     expect(within(dialog).queryByRole("button", { name: /^(Connect|Reconnect)$/ })).toBeNull();
-    expect(within(dialog).getByRole("link", { name: "Manage" })).toBeInTheDocument();
+    expect(within(dialog).getByRole("link", { name: "Manage app" })).toBeInTheDocument();
   });
 
   it("does not open the quick view from the tile Connect button", async () => {

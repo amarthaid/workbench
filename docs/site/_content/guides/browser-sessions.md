@@ -153,6 +153,11 @@ curl -X POST https://workbench.example.com/api/integrations/httpbin-cookie/sessi
 An empty or invalid bundle is rejected with 400. A successful import marks the
 connection CONNECTED, same as a capture.
 
+The portal has buttons for both on the app page, in a collapsed **Advanced**
+section below the tools, but only once an admin turns on **Session transfer**
+in the admin Config tab (see [Instance config](../deploy/admin.md#instance-config)).
+The endpoints above work either way.
+
 ## The profile reaper
 
 Persistent profiles grow without bound, and they live on the same volume as the

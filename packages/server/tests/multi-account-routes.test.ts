@@ -42,6 +42,7 @@ import { stopReaper, createPending, getPending } from "../src/auth/connections";
 import { storeToken, listAccounts, getToken } from "../src/auth/tokens";
 import { upsertSpace, updateSpaceMeta, getSpace, toolsHash } from "../src/spaces/store";
 import { signAccessToken } from "../src/auth/oauth-server/tokens";
+import { resetSettingsForTest, setSettingsForTest } from "../src/settings/instance-settings";
 
 const USER = "user-ma";
 const auth = { authorization: "Bearer valid-jwt" };
@@ -244,6 +245,15 @@ describe("GET /api/auth/me", () => {
     expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().multiAccountEnabled).toBe(true);
     flag.MULTI_ACCOUNT_ENABLED = false;
     expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().multiAccountEnabled).toBe(false);
+  });
+
+  it("reports the admin's session transfer setting, off by default", async () => {
+    await adapter.run("INSERT INTO users (id, email) VALUES (?, ?) ON CONFLICT DO NOTHING", [USER, "dev@example.com"]);
+    resetSettingsForTest();
+    expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().sessionTransferEnabled).toBe(false);
+    setSettingsForTest({ session_transfer_enabled: true });
+    expect((await app.inject({ method: "GET", url: "/api/auth/me", headers: auth })).json().sessionTransferEnabled).toBe(true);
+    resetSettingsForTest();
   });
 });
 

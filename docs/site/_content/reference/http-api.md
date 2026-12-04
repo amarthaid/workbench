@@ -55,7 +55,7 @@ Protected routes answer 401 `{ "error": "Unauthorized" }`.
 | GET | `/api/auth/keycloak` | none | — | `{ url }` | 503 if not configured |
 | GET | `/api/auth/google/callback` | provider redirect | query `code`, `state`, `error`; cookie `awb_oauth_binding` | 302 to `PORTAL_URL#token=<sessionJWT>`, or 302 to the MCP client's `redirect_uri` when `state` carries a ticket | 400 on provider `error`, missing `code`, or failure |
 | GET | `/api/auth/keycloak/callback` | provider redirect | query `code`, `state`, `error` | 302 to `PORTAL_URL#token=<sessionJWT>` | 400 |
-| GET | `/api/auth/me` | session or api-key | — | `{ id, email, isAdmin, canCreateCustomApps }` | 401, 404 |
+| GET | `/api/auth/me` | session or api-key | — | `{ id, email, isAdmin, canCreateCustomApps, multiAccountEnabled, sessionTransferEnabled }` | 401, 404 |
 | GET | `/api/activity` | session or api-key | query `limit`, `cursor`, `integration`, `status`, `since`, `until`, `delegated`, `space`, `auth`, `person` (a `since` range is capped at 90 days) | `{ stored, events[], next_cursor }` for the caller's own calls and delegated calls they are part of; `auth_method`, `client_name`, `source_ip` and `user_agent` are null on a call someone else made through the caller's Space | 400 (`invalid_status`, `invalid_since`, `invalid_until`, `invalid_range`, `range_too_large`, `invalid_delegated`, `invalid_space`, `invalid_auth`, `invalid_person`), 401 |
 | GET | `/api/activity/people` | session or api-key | query `since`, `until` | `{ stored, people: [{ email, count }] }`, the other parties on the caller's delegated calls, max 50 | 400, 401 |
 | GET | `/api/admin/overview/instance` | session only, admin | — | `{ version, db_backend, cluster_enabled, audit_log_dest, audit_stored, user_count, admin_count }` | 401, 403 |
@@ -70,10 +70,11 @@ Protected routes answer 401 `{ "error": "Unauthorized" }`.
 | POST | `/api/admin/users/:id/disable` | session only, admin | — | `{ ok: true }` | 400 `cannot_disable_self` / `cannot_disable_admin`, 401, 403, 404 |
 | POST | `/api/admin/users/:id/enable` | session only, admin | — | `{ ok: true }` | 401, 403, 404 |
 | POST | `/api/admin/users/:id/revoke-key` | session only, admin | — | `{ ok: true }` | 401, 403, 404 |
-| GET | `/api/admin/config` | session only, admin | none | `{ integrations: [{ name, display_name, enabled }], browser_blocked_domains, browser_allowed_domains, space_origins: [{ origin, uses: ("embed" \| "media" \| "code" \| "link")[], added_by, added_at }] }` | 401, 403 |
+| GET | `/api/admin/config` | session only, admin | none | `{ integrations: [{ name, display_name, enabled }], browser_blocked_domains, browser_allowed_domains, space_origins: [{ origin, uses: ("embed" \| "media" \| "code" \| "link")[], added_by, added_at }], session_transfer_enabled }` | 401, 403 |
 | PUT | `/api/admin/config/integrations/:name` | session only, admin | `{ enabled: boolean }` | `{ ok: true }` | 400, 401, 403, 404 `unknown_integration` |
 | PUT | `/api/admin/config/custom-apps` | session only, admin | `{ mode: "all" \| "none" \| "allowlist", user_ids? }` | `{ ok: true }` | 400 `invalid_policy` / `unknown_user`, 401, 403 |
 | PUT | `/api/admin/config/browser-blocked-domains` | session only, admin | `{ domains: string[], allowed?: string[] }` (each a whole list, max 1000; `allowed` omitted = unchanged) | `{ ok: true }` | 400 `invalid_body` / `invalid_domains` (with `invalid[]`), 401, 403 |
+| PUT | `/api/admin/config/session-transfer` | session only, admin | `{ enabled: boolean }` | `{ ok: true }`; audited as `ADMIN_SESSION_TRANSFER_SET` | 400 `invalid_body`, 401, 403 |
 | PUT | `/api/admin/space-origins` | session only, admin | `{ origins: [{ origin, uses }] }` replaces the whole list (max 100; `origin` an https origin or origin plus path prefix, max 200 characters; `uses` a non-empty subset of `embed`, `media`, `code`, `link`) | `{ space_origins: [...] }` as in `GET /api/admin/config`; `added_by` and `added_at` are kept for unchanged origins and stamped for new ones; one audit row per add, removal and change of uses | 400 `invalid_body` / `invalid_origins` (with a `message` naming the entry), 401, 403 |
 | POST | `/api/auth/logout` | **none** | — | `{ success: true }` | — |
 

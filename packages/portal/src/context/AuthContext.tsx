@@ -11,6 +11,8 @@ interface AuthUser {
   canCreateCustomApps?: boolean;
   /** More than one account per integration is on. Absent (older server) means off. */
   multiAccountEnabled?: boolean;
+  /** An admin turned on the session export/import section. Absent (older server) means off. */
+  sessionTransferEnabled?: boolean;
 }
 
 interface AuthContextType {

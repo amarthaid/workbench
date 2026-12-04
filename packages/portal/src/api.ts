@@ -251,9 +251,12 @@ export async function fetchConnections() {
 
 export async function saveReconnectBindings(
   integration: string,
-  bindings: Record<string, string>
+  bindings: Record<string, string>,
+  /** One account of a multi-account app; omitted is the default account. */
+  connectionId?: number
 ): Promise<{ success: boolean }> {
-  const res = await fetch(`${API_URL}/api/connections/${encodeURIComponent(integration)}/reconnect`, {
+  const query = connectionId === undefined ? "" : `?connectionId=${connectionId}`;
+  const res = await fetch(`${API_URL}/api/connections/${encodeURIComponent(integration)}/reconnect${query}`, {
     method: "PUT",
     headers: { ...authHeaders(), "Content-Type": "application/json" },
     body: JSON.stringify({ bindings }),
@@ -1148,6 +1151,8 @@ export interface AdminConfig {
   browser_allowed_domains: string[];
   /** Hosts every Space may load from. Absent on an older server: treat as empty. */
   space_origins?: SpaceOrigin[];
+  /** Show the session export/import section on cookie app pages. Absent on an older server: off. */
+  session_transfer_enabled?: boolean;
 }
 
 export type SpaceOriginUse = "embed" | "media" | "code" | "link";
@@ -1164,6 +1169,9 @@ export const fetchAdminConfig = () => adminGet<AdminConfig>("/api/admin/config",
 
 export const setAdminIntegrationEnabled = (name: string, enabled: boolean) =>
   adminPut(`/api/admin/config/integrations/${encodeURIComponent(name)}`, { enabled });
+
+export const setAdminSessionTransfer = (enabled: boolean) =>
+  adminPut("/api/admin/config/session-transfer", { enabled });
 
 export const setAdminBrowserBlockedDomains = (domains: string[], allowed?: string[]) =>
   adminPut("/api/admin/config/browser-blocked-domains", allowed === undefined ? { domains } : { domains, allowed });
@@ -1217,6 +1225,8 @@ export interface AccountInfo {
   connected: boolean;
   /** Cookie integrations with an instance: the host this account is for. */
   instanceHost?: string | null;
+  /** Cookie integrations with a reconnect recipe: this account's own auto-reconnect state. */
+  autoReconnect?: ReconnectStatus;
 }
 
 export class AccountApiError extends Error {

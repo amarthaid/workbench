@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   fetchAdminUsers: vi.fn(),
   setAdminIntegrationEnabled: vi.fn(),
   setAdminBrowserBlockedDomains: vi.fn(),
+  setAdminSessionTransfer: vi.fn(),
 }));
 vi.mock("../../api", async (orig) => ({ ...(await orig<typeof import("../../api")>()), ...api }));
 
@@ -32,6 +33,7 @@ beforeEach(() => {
   });
   api.setAdminIntegrationEnabled.mockResolvedValue(undefined);
   api.setAdminBrowserBlockedDomains.mockResolvedValue(undefined);
+  api.setAdminSessionTransfer.mockResolvedValue(undefined);
 });
 
 describe("ConfigTab integrations", () => {
@@ -133,5 +135,37 @@ describe("ConfigTab browser blocklist", () => {
     fireEvent.change(box, { target: { value: "com" } });
     fireEvent.click(screen.getByRole("button", { name: "Save blocklist" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("not valid domains: com");
+  });
+});
+
+describe("ConfigTab session transfer", () => {
+  it("is a switch, off when the server says nothing (an older server)", async () => {
+    renderWithClient(<ConfigTab />);
+    const sw = await screen.findByRole("switch", { name: "Show session export and import on app pages" });
+    expect(sw).toHaveAttribute("aria-checked", "false");
+  });
+
+  it("turning it on saves at once and refreshes", async () => {
+    renderWithClient(<ConfigTab />);
+    const sw = await screen.findByRole("switch", { name: "Show session export and import on app pages" });
+    fireEvent.click(sw);
+    await waitFor(() => expect(api.setAdminSessionTransfer).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(api.fetchAdminConfig).toHaveBeenCalledTimes(2));
+  });
+
+  it("shows the stored state and turns it off", async () => {
+    api.fetchAdminConfig.mockResolvedValue({ ...CONFIG, session_transfer_enabled: true });
+    renderWithClient(<ConfigTab />);
+    const sw = await screen.findByRole("switch", { name: "Show session export and import on app pages" });
+    expect(sw).toHaveAttribute("aria-checked", "true");
+    fireEvent.click(sw);
+    await waitFor(() => expect(api.setAdminSessionTransfer).toHaveBeenCalledWith(false));
+  });
+
+  it("shows a failed save", async () => {
+    api.setAdminSessionTransfer.mockRejectedValue(new Error("Forbidden"));
+    renderWithClient(<ConfigTab />);
+    fireEvent.click(await screen.findByRole("switch", { name: "Show session export and import on app pages" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Forbidden");
   });
 });
