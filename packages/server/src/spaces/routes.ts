@@ -12,6 +12,15 @@ import { getSpace, isValidSpaceName, spaceDir, touchSpace, walkFiles } from "./s
 import { sigExpiresAt, verifySig } from "./sig";
 import { realpathInside, sendFile, withTrailingSlash } from "../static/send-file";
 import { SDK_SOURCE } from "./sdk";
+
+/** Strong ETag of the SDK text: it changes exactly when a deploy changes the SDK. */
+const SDK_ETAG = `"${crypto.createHash("sha256").update(SDK_SOURCE).digest("hex").slice(0, 32)}"`;
+
+function etagMatches(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false;
+  const list = (Array.isArray(header) ? header.join(",") : header).split(",").map((t) => t.trim().replace(/^W\//, ""));
+  return list.includes("*") || list.includes(etag);
+}
 import { getSettings } from "../settings/instance-settings";
 import type { SpaceOrigin, SpaceOriginUse } from "../settings/space-origins";
 
@@ -147,8 +156,14 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     }
   }
 
-  app.get("/s/_sdk/workbench.js", async (_req, reply) => {
-    setSpaceHeaders(reply, "public, max-age=86400");
+  // The SDK lives at one fixed URL that every Space hard-codes, so a long
+  // max-age let a CDN (and browsers) keep serving the previous SDK for a day
+  // after a deploy: Spaces then lacked new APIs such as workbench.route. It is
+  // revalidated on every load instead; an unchanged SDK is a small 304.
+  app.get("/s/_sdk/workbench.js", async (req, reply) => {
+    setSpaceHeaders(reply, "public, no-cache");
+    reply.header("etag", SDK_ETAG);
+    if (etagMatches(req.headers["if-none-match"], SDK_ETAG)) return reply.code(304).send();
     reply.header("content-type", "text/javascript; charset=utf-8");
     return reply.send(SDK_SOURCE);
   });
