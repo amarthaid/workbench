@@ -2325,7 +2325,8 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 /* An account row's second line: host, auto-reconnect state, who is signed in. */
 .wb-account-facts { display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; }
 .wb-account-facts > * + *::before { content: "\00B7"; margin: 0 var(--s-8); color: var(--text-4); }
-.wb-account-reconnect { display: inline-flex; align-items: center; gap: var(--s-4); }
+.wb-account-reconnect { display: inline-flex; align-items: center; gap: var(--s-4); min-width: 0; max-width: 100%; }
+.wb-account-reconnect-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wb-account-reconnect.is-ok { color: var(--ok); }
 .wb-account-reconnect.is-warn { color: var(--warn); }
 .wb-account-reconnect.is-danger { color: var(--danger); }

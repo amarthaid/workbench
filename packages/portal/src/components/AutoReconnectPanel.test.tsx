@@ -180,4 +180,17 @@ describe("reconnectSummary", () => {
     expect(reconnectSummary({ ...base, dead: true, last: { at: 1, ok: false } })).toEqual({ text: "auto-reconnect failed", tone: "danger" });
     expect(reconnectSummary({ ...base, last: { at: Date.now() - 120000, ok: true } })).toEqual({ text: "auto-reconnected 2m ago", tone: "ok" });
   });
+
+  it("puts a failure's reason on the row, cut short, with the whole of it in the title", () => {
+    const failed = { ...base, dead: true };
+    expect(reconnectSummary({ ...failed, last: { at: 1, ok: false, error: "login form changed" } })).toEqual({
+      text: "auto-reconnect failed: login form changed",
+      tone: "danger",
+      title: "Auto-reconnect failed: login form changed",
+    });
+    const long = "x".repeat(80);
+    const s = reconnectSummary({ ...failed, last: { at: 1, ok: false, error: long } });
+    expect(s.text).toBe(`auto-reconnect failed: ${"x".repeat(47)}\u2026`);
+    expect(s.title).toBe(`Auto-reconnect failed: ${long}`);
+  });
 });

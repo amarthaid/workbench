@@ -19,12 +19,20 @@ function statusLine(status: ReconnectStatus | undefined): string {
 
 export type ReconnectTone = "ok" | "warn" | "danger";
 
+const REASON_MAX = 48;
+
 /**
  * The short state an account row shows beside its host: a few words and a
- * tone for the dot. The settings dialog carries the full status line.
+ * tone for the dot. A failure carries its reason, cut short on the row with
+ * the whole of it in `title`; the settings dialog has the full status line.
  */
-export function reconnectSummary(status: ReconnectStatus): { text: string; tone: ReconnectTone } {
-  if (status.last?.ok === false) return { text: "auto-reconnect failed", tone: "danger" };
+export function reconnectSummary(status: ReconnectStatus): { text: string; tone: ReconnectTone; title?: string } {
+  if (status.last?.ok === false) {
+    const reason = status.last.error?.trim().replace(/\s+/g, " ");
+    if (!reason) return { text: "auto-reconnect failed", tone: "danger" };
+    const short = reason.length > REASON_MAX ? `${reason.slice(0, REASON_MAX - 1).trimEnd()}\u2026` : reason;
+    return { text: `auto-reconnect failed: ${short}`, tone: "danger", title: `Auto-reconnect failed: ${reason}` };
+  }
   if (status.dead) return { text: "session expired", tone: "warn" };
   if (status.missing.length) return { text: "auto-reconnect needs credentials", tone: "warn" };
   if (status.last?.ok === true) {

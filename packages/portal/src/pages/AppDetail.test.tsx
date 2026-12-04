@@ -286,8 +286,33 @@ describe("AppDetail", () => {
     } as never);
     renderAt("acme");
     expect(await screen.findByText("auto-reconnect ready")).toBeInTheDocument();
-    // An SSO recipe has nothing to bind: no settings action.
-    expect(screen.queryByRole("button", { name: /Auto-reconnect settings/ })).toBeNull();
+    // An SSO recipe has nothing to bind, but still gets the action: its dialog says how it signs in again.
+    expect(screen.getByRole("button", { name: "Auto-reconnect settings for Work" })).toBeInTheDocument();
+  });
+
+  it("an SSO recipe that failed shows the reason on the row, and its action opens the dialog", async () => {
+    const error = "the identity provider asked for a second factor that no stored session can answer";
+    vi.mocked(fetchIntegration).mockResolvedValue({ ...DETAIL, authType: "cookie", autoReconnect: { credentials: [] } });
+    vi.mocked(fetchConnections).mockResolvedValue({ connections: [{ name: "acme", connected: false, accounts: 1 }] });
+    vi.mocked(listAccounts).mockResolvedValue({
+      accounts: [
+        account(9, {
+          label: "Work",
+          connected: false,
+          autoReconnect: { bindings: {}, missing: [], dead: true, last: { at: Date.now(), ok: false, error } },
+        }),
+      ],
+    } as never);
+    renderAt("acme");
+    const state = await screen.findByText(/^auto-reconnect failed: the identity provider/);
+    // Cut short on the row, whole in the tooltip.
+    expect(state.textContent!.length).toBeLessThan(`auto-reconnect failed: ${error}`.length);
+    expect(state.closest("[title]")).toHaveAttribute("title", `Auto-reconnect failed: ${error}`);
+    fireEvent.click(screen.getByRole("button", { name: "Auto-reconnect settings for Work" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(`Auto-reconnect failed (${error}), reconnect manually`)).toBeInTheDocument();
+    expect(within(dialog).getByText("Signs in again with your existing SSO session")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("combobox")).toBeNull();
   });
 
   it("an app without a recipe shows no auto-reconnect state", async () => {

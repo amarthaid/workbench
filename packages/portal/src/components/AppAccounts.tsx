@@ -145,9 +145,9 @@ export function AppAccounts({
           const facts = [
             a.instanceHost ? <span key="host">{a.instanceHost}</span> : null,
             summary ? (
-              <span key="reconnect" className={`wb-account-reconnect is-${summary.tone}`}>
+              <span key="reconnect" className={`wb-account-reconnect is-${summary.tone}`} title={summary.title}>
                 <span className="wb-account-dot" aria-hidden="true" />
-                {summary.text}
+                <span className="wb-account-reconnect-text">{summary.text}</span>
               </span>
             ) : null,
             a.remoteId && a.remoteId !== a.label && a.remoteId !== title ? (
@@ -155,7 +155,10 @@ export function AppAccounts({
             ) : null,
             !a.connected ? <span key="off">Not connected</span> : null,
           ].filter(Boolean);
-          const canConfigure = credentials !== undefined && credentials.length > 0 && status !== undefined;
+          // Every recipe gets the action: one with credentials to bind, and an
+          // SSO one (nothing to bind) whose dialog still says how it signs in
+          // again and why the last attempt failed.
+          const canConfigure = credentials !== undefined && status !== undefined;
           return (
             <ListRow
               key={a.id}

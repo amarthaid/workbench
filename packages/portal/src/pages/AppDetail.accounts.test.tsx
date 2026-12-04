@@ -336,7 +336,7 @@ describe("cookie app with an instance (one account)", () => {
     expect(within(prod).getByText("grafana.example.com")).toBeInTheDocument();
     expect(within(prod).getByText("auto-reconnect ready")).toBeInTheDocument();
     expect(within(uat).getByText("uat.example.org")).toBeInTheDocument();
-    expect(within(uat).getByText("auto-reconnect failed")).toBeInTheDocument();
+    expect(within(uat).getByText("auto-reconnect failed: x")).toBeInTheDocument();
     for (const row of [prod, uat]) {
       expect(within(row).getByRole("button", { name: "Edit label" })).toBeInTheDocument();
       expect(within(row).getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
