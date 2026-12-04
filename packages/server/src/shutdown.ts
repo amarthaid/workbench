@@ -31,6 +31,13 @@ const longLived = new Map<ServerResponse, () => void>();
 
 export function trackLongLived(res: ServerResponse, end?: () => void): void {
   const stop = end ?? (() => { try { res.end(); } catch { /* gone */ } });
+  // A stream that opens after shutdown started (it was already routed here)
+  // would never be ended by endLongLived: end it now so the client
+  // reconnects to a live server.
+  if (draining) {
+    try { stop(); } catch { /* noop */ }
+    return;
+  }
   longLived.set(res, stop);
   res.once("close", () => longLived.delete(res));
 }
@@ -132,35 +139,93 @@ export async function runShutdown(steps: ShutdownStep[], opts: ShutdownOpts): Pr
 export interface ShutdownDeps {
   /** Null when the signal came before the app was listening. */
   app: () => ClosableApp | null;
-  closeBrowsers: (graceMs: number) => Promise<unknown>;
+  closeBrowsers: (budgetMs: number) => Promise<unknown>;
+  /** Remove this process's host lease, after its browsers are closed. */
+  stopLease?: () => Promise<unknown>;
   stopPulse: () => Promise<unknown>;
-  flushAudit: (timeoutMs: number) => Promise<unknown>;
+  /** `final: false` for the early flush that keeps the copy running. */
+  flushAudit: (timeoutMs: number, opts: { final: boolean }) => Promise<unknown>;
   closeDb: () => Promise<unknown>;
 }
 
+/** Per-step caps for a budget. Every cap is also bounded by what is left of the deadline. */
+export function shutdownCaps(budgetMs: number) {
+  const part = (max: number, share: number) => Math.min(max, Math.floor(budgetMs * share));
+  return {
+    httpDrain: part(10_000, 0.36),
+    http: part(10_500, 0.4),
+    earlyAudit: part(2_000, 0.08),
+    browsersBudget: part(5_000, 0.2),
+    browsers: part(6_000, 0.24),
+    lease: part(1_000, 0.04),
+    pulse: part(2_000, 0.08),
+    auditFlush: part(3_000, 0.12),
+    audit: part(3_500, 0.14),
+    db: part(2_000, 0.08),
+  };
+}
+
 /**
- * The shutdown sequence, in order, sized from the overall budget:
+ * The shutdown sequence, in order, sized from the overall budget so that the
+ * step caps add up to no more than it (at the default 25 s: 10.5 + 6 + 1 + 2
+ * + 3.5 + 2): a step that hangs uses its own slice, never the next one's, so
+ * the DB is closed even when the browser close hangs.
  * (a) stop taking requests: long-lived streams end at once so their clients
- *     reconnect to another pod, other requests get up to 40% of the budget;
+ *     reconnect to another pod, other requests get a drain window; the audit
+ *     queue is flushed at the same time, because under Docker's default 10 s
+ *     stop timeout the process can be SIGKILLed before the end of the drain;
  * (b) close every chromium this process owns, so each removes its own
- *     SingletonLock from the shared profile volume (up to 20%, 5 s max);
- * (c) PulseAudio, the audit flush (before the pool closes: the Kafka copy is
- *     best-effort, so it gets a short deadline), the DB.
+ *     SingletonLock from the shared profile volume, then remove the host
+ *     lease (other hosts may now clear whatever lock is left at once);
+ * (c) PulseAudio, the audit flush again (what the drained requests wrote),
+ *     the DB.
  */
 export function buildShutdownSteps(deps: ShutdownDeps, budgetMs: number): ShutdownStep[] {
+  const caps = shutdownCaps(budgetMs);
   return [
     {
       name: "http",
-      run: () => {
+      timeoutMs: caps.http,
+      run: async () => {
         const app = deps.app();
-        return app ? closeHttp(app, Math.min(10_000, Math.floor(budgetMs * 0.4))) : Promise.resolve();
+        await Promise.all([
+          app ? closeHttp(app, caps.httpDrain) : Promise.resolve(),
+          deps.flushAudit(caps.earlyAudit, { final: false }).catch(() => undefined),
+        ]);
       },
     },
-    { name: "browsers", run: () => deps.closeBrowsers(Math.min(5_000, Math.floor(budgetMs * 0.2))) },
-    { name: "pulse", run: deps.stopPulse, timeoutMs: 3_000 },
-    { name: "audit", run: () => deps.flushAudit(5000), timeoutMs: 6_000 },
-    { name: "db", run: deps.closeDb },
+    { name: "browsers", timeoutMs: caps.browsers, run: () => deps.closeBrowsers(caps.browsersBudget) },
+    ...(deps.stopLease ? [{ name: "lease", timeoutMs: caps.lease, run: deps.stopLease }] : []),
+    { name: "pulse", run: deps.stopPulse, timeoutMs: caps.pulse },
+    { name: "audit", run: () => deps.flushAudit(caps.auditFlush, { final: true }), timeoutMs: caps.audit },
+    { name: "db", run: deps.closeDb, timeoutMs: caps.db },
   ];
+}
+
+/**
+ * Signal handling for one process. The first signal starts `onFirst`. A
+ * repeat within `graceMs` is ignored: a terminal Ctrl-C reaches the cluster
+ * primary and its workers, and the primary then forwards it, so one key
+ * press can arrive twice in a few milliseconds. A repeat after that is a
+ * person asking again, and gets `onForce` (exit now).
+ */
+export function createSignalHandler(opts: {
+  onFirst: (signal: NodeJS.Signals) => void;
+  onForce: (signal: NodeJS.Signals) => void;
+  graceMs?: number;
+  now?: () => number;
+}): (signal: NodeJS.Signals) => void {
+  const graceMs = opts.graceMs ?? 1000;
+  const now = opts.now ?? Date.now;
+  let firstAt: number | null = null;
+  return (signal) => {
+    if (firstAt === null) {
+      firstAt = now();
+      opts.onFirst(signal);
+      return;
+    }
+    if (now() - firstAt > graceMs) opts.onForce(signal);
+  };
 }
 
 /** The shape of a cluster worker that drainWorkers needs. */
@@ -172,9 +237,15 @@ export interface WorkerLike {
 /**
  * Cluster primary: pass the signal on, so each worker runs its own graceful
  * shutdown (a worker whose primary exits first is just disconnected and dies
- * on the spot, chromium and all), wait for them, SIGKILL stragglers.
+ * on the spot, chromium and all), wait for them, SIGKILL stragglers. `failed`
+ * counts workers that exited non-zero (their own shutdown was not clean), so
+ * the primary can exit 1 like a single process would.
  */
-export async function drainWorkers(workers: WorkerLike[], signal: NodeJS.Signals, timeoutMs: number): Promise<number> {
+export async function drainWorkers(
+  workers: WorkerLike[],
+  signal: NodeJS.Signals,
+  timeoutMs: number
+): Promise<{ killed: number; failed: number }> {
   const alive = workers.filter((w) => w.process.exitCode === null && w.process.signalCode === null);
   const exits = alive.map((w) => new Promise<void>((r) => { w.once("exit", () => r()); }));
   for (const w of alive) {
@@ -187,10 +258,18 @@ export async function drainWorkers(workers: WorkerLike[], signal: NodeJS.Signals
   ]);
   clearTimeout(timer);
   let killed = 0;
+  let failed = 0;
   for (const w of alive) {
     if (w.process.exitCode === null && w.process.signalCode === null) {
       try { w.process.kill("SIGKILL"); killed++; } catch { /* gone */ }
+    } else if (w.process.exitCode !== 0) {
+      failed++;
     }
   }
-  return killed;
+  return { killed, failed };
+}
+
+/** The primary's exit code after drainWorkers: 1 when any worker was killed or did not shut down cleanly. */
+export function primaryExitCode(r: { killed: number; failed: number }): number {
+  return r.killed > 0 || r.failed > 0 ? 1 : 0;
 }

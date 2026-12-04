@@ -237,6 +237,20 @@ describe("KafkaCopy", () => {
     expect(copy.pending).toBe(0);
   });
 
+  it("sendQueued sends what is queued and keeps the copy running (the early shutdown flush)", async () => {
+    const f = fakeSender();
+    const copy = new KafkaCopy({ topic: "t", queueMax: 10, sender: f.sender, sleep: noSleep });
+    copy.log(ev());
+    const sent = copy.sendQueued(1000);
+    await tick();
+    f.calls[0].resolve();
+    expect(await sent).toBe(0);
+    expect(f.isDisconnected()).toBe(false);
+    // Requests still draining keep writing audit events; they are queued and sent.
+    copy.log(ev());
+    expect(copy.pending).toBe(1);
+  });
+
   it("flush gives up at its deadline when the broker never answers", async () => {
     const f = fakeSender();
     const warnings: string[] = [];

@@ -166,6 +166,21 @@ export class KafkaCopy implements AuditDestination {
   }
 
   /**
+   * Send what is queued, giving up at the deadline, and keep running: later
+   * `log()` calls are still queued and sent. Shutdown calls this early, while
+   * HTTP drains, so a SIGKILL that lands before the final flush loses less.
+   * Returns the number of events still queued.
+   */
+  async sendQueued(timeoutMs: number): Promise<number> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<void>((r) => { timer = setTimeout(r, timeoutMs); timer.unref?.(); });
+    this.kick();
+    await Promise.race([this.waitEmpty(), deadline]);
+    clearTimeout(timer);
+    return this.queue.length;
+  }
+
+  /**
    * Send what is queued, giving up at the deadline, then disconnect. Later
    * `log()` calls are ignored. Returns the number of events left unsent.
    */

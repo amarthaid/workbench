@@ -40,7 +40,7 @@ import { registerMetricsRoute, startMetricsListener } from "./telemetry/metrics-
 import { flushAuditDestinations } from "./audit/destinations";
 import { installAuditContext } from "./audit/context";
 import { trustProxyOption } from "./trust-proxy";
-import { buildShutdownSteps, drainWorkers, isDraining, runShutdown } from "./shutdown";
+import { buildShutdownSteps, createSignalHandler, drainWorkers, isDraining, primaryExitCode, runShutdown } from "./shutdown";
 import type { FastifyInstance } from "fastify";
 
 // Set once the app exists, so a SIGTERM can drain it. A signal before then
@@ -169,19 +169,26 @@ if (config.CLUSTER_ENABLED) {
     // The pod's SIGTERM reaches the primary only. Pass it on and wait: a
     // worker whose primary exits first is disconnected and dies on the spot,
     // with no graceful shutdown and its chromium SIGKILLed.
-    const stopCluster = (signal: NodeJS.Signals) => {
-      if (stopping) return;
-      stopping = true;
-      console.log(`[cluster] ${signal} received, stopping workers`);
-      const workers = Object.values(cluster.workers ?? {}).filter((w) => w !== undefined);
-      // Workers bound themselves by SHUTDOWN_TIMEOUT_MS; a little slack for their exit.
-      void drainWorkers(workers, signal, config.SHUTDOWN_TIMEOUT_MS + 2000).then((killed) => {
-        if (killed) console.warn(`[cluster] ${killed} worker(s) killed after the shutdown deadline`);
-        process.exit(0);
-      });
-    };
-    process.on("SIGTERM", () => stopCluster("SIGTERM"));
-    process.on("SIGINT", () => stopCluster("SIGINT"));
+    const workersNow = () => Object.values(cluster.workers ?? {}).filter((w) => w !== undefined);
+    const onSignal = createSignalHandler({
+      onFirst: (signal) => {
+        stopping = true;
+        console.log(`[cluster] ${signal} received, stopping workers`);
+        // Workers bound themselves by SHUTDOWN_TIMEOUT_MS; a little slack for their exit.
+        void drainWorkers(workersNow(), signal, config.SHUTDOWN_TIMEOUT_MS + 2000).then((r) => {
+          if (r.killed) console.warn(`[cluster] ${r.killed} worker(s) killed after the shutdown deadline`);
+          if (r.failed) console.warn(`[cluster] ${r.failed} worker(s) did not shut down cleanly`);
+          process.exit(primaryExitCode(r));
+        });
+      },
+      onForce: (signal) => {
+        console.warn(`[cluster] second ${signal}, killing workers now`);
+        for (const w of workersNow()) { try { w.process.kill("SIGKILL"); } catch { /* gone */ } }
+        process.exit(1);
+      },
+    });
+    process.on("SIGTERM", () => onSignal("SIGTERM"));
+    process.on("SIGINT", () => onSignal("SIGINT"));
   } else {
     registerShutdown();
     main().catch(console.error);
@@ -192,31 +199,36 @@ if (config.CLUSTER_ENABLED) {
 }
 
 function registerShutdown() {
-  let started = false;
-  const shutdown = (signal: string) => {
-    // Idempotent, and `on` not `once`: a second signal (Ctrl-C twice, or the
-    // primary forwarding the one the terminal already sent) must not fall
-    // through to the default handler and kill the process mid-drain.
-    if (started) return;
-    started = true;
-    const budget = config.SHUTDOWN_TIMEOUT_MS;
-    console.log(`[shutdown] ${signal} received, draining (deadline ${budget}ms)`);
-    void runShutdown(
-      buildShutdownSteps(
-        {
-          app: () => liveApp,
-          closeBrowsers: closeAllBrowserSessions,
-          stopPulse: shutdownAllPulse,
-          flushAudit: flushAuditDestinations,
-          closeDb: () => db.close(),
-        },
-        budget
-      ),
-      { deadlineMs: budget, exit: (code) => process.exit(code) }
-    );
-  };
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-  process.on("SIGINT",  () => shutdown("SIGINT"));
+  // `on` not `once`, through a handler that ignores a repeat within a second:
+  // Ctrl-C reaches the cluster primary and its workers, and the primary then
+  // forwards it, so one key press can arrive twice and must not fall through
+  // to the default handler and kill the process mid-drain. A second signal
+  // after that is someone asking again (Ctrl-C twice in dev): exit now.
+  const onSignal = createSignalHandler({
+    onFirst: (signal) => {
+      const budget = config.SHUTDOWN_TIMEOUT_MS;
+      console.log(`[shutdown] ${signal} received, draining (deadline ${budget}ms)`);
+      void runShutdown(
+        buildShutdownSteps(
+          {
+            app: () => liveApp,
+            closeBrowsers: closeAllBrowserSessions,
+            stopPulse: shutdownAllPulse,
+            flushAudit: flushAuditDestinations,
+            closeDb: () => db.close(),
+          },
+          budget
+        ),
+        { deadlineMs: budget, exit: (code) => process.exit(code) }
+      );
+    },
+    onForce: (signal) => {
+      console.warn(`[shutdown] second ${signal}, exiting now`);
+      process.exit(1);
+    },
+  });
+  process.on("SIGTERM", () => onSignal("SIGTERM"));
+  process.on("SIGINT",  () => onSignal("SIGINT"));
   // A crash must not leave PulseAudio daemons behind. 'exit' handlers run
   // synchronously: shutdownAllPulse sends the kills before its first await.
   process.once("exit", () => { void shutdownAllPulse(); });
