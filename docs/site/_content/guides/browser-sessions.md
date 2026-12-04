@@ -192,6 +192,8 @@ every profile look freshly used forever.
 | `BROWSER_DISK_CACHE_MB` | `32` | no | Becomes Chromium's `--disk-cache-size` |
 | `BROWSER_TAB_LIMIT` | `8` | no | Maximum tabs one user's browser session may hold at once, including the default tab |
 | `BROWSER_DISABLE_PASSKEYS` | `true` | no | Suppresses Chromium's native passkey dialog so a site's passkey prompt fails fast and falls back to password. See [Passkey prompts](#passkey-prompts) |
+| `BROWSER_HIDE_AUTOMATION` | `true` | no | Adds `--disable-blink-features=AutomationControlled` so `navigator.webdriver` is `false`. See [Looking like an ordinary browser](#looking-like-an-ordinary-browser) |
+| `BROWSER_USER_AGENT` | unset (headed user agent) | no | Unset: the user agent Chromium reports when headed, built from the binary's version. `off`: Chromium's own headless one. Anything else is sent as given |
 | `CAPTURE_PROXY` | — | no | Upstream proxy for the capture browser, e.g. `http://host:3128` or `socks5://host:1080` |
 | `CAPTURE_PROXY_USERNAME` | — | no | Proxy username; needs `CAPTURE_PROXY` and the password too |
 | `CAPTURE_PROXY_PASSWORD` | — | no | Proxy password |
@@ -223,6 +225,30 @@ credential and always fails user verification. `get()` and `create()` then fail 
 `NotAllowedError` in a few milliseconds, no credential is ever registered, and the site
 offers "Try another way" or a password. A person who only signs in with a passkey cannot
 complete that login in the capture browser either way.
+
+### Looking like an ordinary browser
+
+Headless Chromium announces itself: its user agent says `HeadlessChrome/<version>`, and
+under automation `navigator.webdriver` is `true`. Google's sign-in refuses such a browser
+("This browser or app may not be secure"), so a Google login in the capture browser, or in
+any integration that signs in through Google, could not be completed.
+
+The server therefore launches Chromium with two extra flags by default:
+
+- `--disable-blink-features=AutomationControlled` (`BROWSER_HIDE_AUTOMATION`), which keeps
+  `navigator.webdriver` false;
+- `--user-agent=<headed user agent>` (`BROWSER_USER_AGENT`), the string Chromium itself
+  sends when headed on this OS, for example
+  `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36`
+  on Linux. The major version comes from running the installed binary with `--version`
+  once per process, so it follows Playwright upgrades by itself. If that fails, the flag
+  is left out and a warning is logged; set `BROWSER_USER_AGENT` to pin a value.
+
+Being launch flags, they apply to every tab of the session: the default tab, agent tabs,
+popups and the private tabs auto-reconnect opens. An image that wraps the Chromium binary
+in a script adding these flags (plus `--no-sandbox` and `--disable-dev-shm-usage`, which
+the server already passes) is no longer needed; remove the wrapper so the version in the
+user agent cannot drift from the binary.
 
 ### The CAPTURE_PROXY datacenter-IP trap
 

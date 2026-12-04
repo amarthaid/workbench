@@ -1,5 +1,5 @@
 import { chromium } from "playwright";
-import { spawn, execFileSync, ChildProcess } from "node:child_process";
+import { spawn, execFile, execFileSync, ChildProcess } from "node:child_process";
 import { mkdirSync, chmodSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { readlink } from "node:fs/promises";
 import { hostname } from "node:os";
@@ -9,6 +9,7 @@ import { createServer } from "node:net";
 import WebSocket from "ws";
 import { config } from "../config";
 import { CDP_ORIGIN } from "./cdp-origin";
+import { browserIdentityArgs, type ExecFileFn } from "./browser-identity";
 import { leaseName, leaseState, requestRelease, withdrawRelease, volumeNow, type LeaseState } from "./profile-lease";
 
 // Userdata dirs can't be shared by two Chromium processes — one active session
@@ -575,6 +576,15 @@ export async function spawnProfileChromium(
     // No OS keychain for cookie encryption (macOS "Chromium Safe Storage" prompt); no-op on Linux. Playwright passes the same.
     "--use-mock-keychain",
     "--password-store=basic",
+    // Present as an ordinary chromium: no automation flag, no "HeadlessChrome"
+    // user agent (src/auth/browser-identity.ts). Flags, not a CDP override, so
+    // every target chromium opens gets them.
+    ...(await browserIdentityArgs(execPath, {
+      hideAutomation: config.BROWSER_HIDE_AUTOMATION,
+      userAgent: config.BROWSER_USER_AGENT,
+      // This module's execFile, not one bound when config loaded browser-identity.
+      execFile: execFile as ExecFileFn,
+    })),
   ];
   if (opts.extraArgs) args.push(...opts.extraArgs);
   if (opts.startUrl) args.push(opts.startUrl);
