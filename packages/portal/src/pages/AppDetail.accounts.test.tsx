@@ -123,6 +123,18 @@ describe("flag off, or one account: one row, page-level actions", () => {
     expect(screen.getAllByRole("button", { name: "Disconnect" })).toHaveLength(1);
   });
 
+  it("flag off with two rows left over: the default row still carries the Default chip, and no row actions", async () => {
+    auth.multi = false;
+    setup(THREE.slice(0, 2));
+    renderAt();
+    const box = (await screen.findByRole("heading", { name: "Accounts (2)" })).closest("section")!;
+    const work = within(box).getByText("Work").closest(".ui-list-row") as HTMLElement;
+    const home = within(box).getByText("Home").closest(".ui-list-row") as HTMLElement;
+    expect(within(work).getByText("Default")).toBeInTheDocument();
+    expect(within(home).queryByText("Default")).toBeNull();
+    expect(within(box).queryByRole("button", { name: /Set default|Edit label|Disconnect/ })).toBeNull();
+  });
+
   it("flag on, one account: only a quiet Add account; Reconnect and Disconnect stay on the page", async () => {
     setup([acct(1, "default", "Work", { isDefault: true })]);
     renderAt();

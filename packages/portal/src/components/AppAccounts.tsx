@@ -102,7 +102,10 @@ export function AppAccounts({
     setSearch(next, { replace: true });
   }
 
-  const many = manage && accounts.length >= 2;
+  // Two or more rows: which one agents use when they do not say is worth a
+  // chip even with management off (the flag turned off after a second add).
+  const several = accounts.length >= 2;
+  const many = manage && several;
   const justAdded = added ? accounts.find((a) => a.account === added) : undefined;
   const currentDefault = accounts.find((a) => a.isDefault);
   const decide = many && justAdded && !justAdded.isDefault && !justAdded.labelCustom ? justAdded : undefined;
@@ -164,7 +167,7 @@ export function AppAccounts({
               key={a.id}
               icon={<span className="ui-list-row-initial">{title.charAt(0).toUpperCase()}</span>}
               title={title}
-              chips={many && a.isDefault ? <Badge variant="green">Default</Badge> : undefined}
+              chips={several && a.isDefault ? <Badge variant="green">Default</Badge> : undefined}
               subtitle={facts.length > 0 ? <span className="wb-account-facts">{facts}</span> : undefined}
               actions={
                 many || canConfigure ? (
