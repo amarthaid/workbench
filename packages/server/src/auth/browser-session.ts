@@ -5,6 +5,7 @@ import WebSocket from "ws";
 import { config } from "../config";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { readlink } from "node:fs/promises";
 import {
   activeProfiles,
   spawnProfileChromium,
@@ -275,6 +276,8 @@ export interface WarmSession {
    * dead daemon and must restart before audio works.
    */
   audio?: { key: string; pm: PulseManager; devices: PulseDevices; epoch: number };
+  /** Closed to answer another server's release request: that server is about to start on this profile. */
+  releasing?: boolean;
 }
 
 const warmSessions = new Map<string, WarmSession>();
@@ -434,16 +437,18 @@ async function startSession(userId: string): Promise<WarmSession> {
       // Releases the whole per-user daemon; its devices die with it. Guarded by
       // manager identity so a stale exit cannot shut down a newer daemon.
       if (session.audio) void releasePulse(session.audio.key, session.audio.pm).catch(() => undefined);
+      // closeBrowserSession already emitted for a session it closed itself.
+      if (own && !newer) emitSafe("session-exit", userId);
       if (newer) return;
       // The profile outlives the process on purpose — that's what keeps the user
       // logged in. Its caches don't: reclaim them here so disk cost tracks the
       // number of users, not the number of sessions they've ever run. Hooked on
       // exit rather than in closeBrowserSession so a crashed or reaped chromium
-      // is cleaned up the same way. Fire-and-forget; skipped above when a newer
-      // chromium may be using this profile right now.
-      void trimProfileCaches(userProfileDir(userId)).catch(() => undefined);
-      // closeBrowserSession already emitted for a session it closed itself.
-      if (own) emitSafe("session-exit", userId);
+      // is cleaned up the same way. Fire-and-forget; skipped when a newer
+      // chromium may be using this profile right now: one here (above), or one
+      // on another server (a release request we answered, or a lock that is
+      // not this chromium's own leftover).
+      void trimUnlessTaken(userId, session, spawned.proc.pid).catch(() => undefined);
     });
     return session;
   } catch (e) {
@@ -451,6 +456,27 @@ async function startSession(userId: string): Promise<WarmSession> {
     if (audio) void releasePulse(audio.key, audio.pm).catch(() => undefined);
     throw e;
   }
+}
+
+/**
+ * Trim a closed chromium's profile caches, unless another chromium may be on
+ * that profile already. A close that answered a release request means
+ * another server is spawning there; a SingletonLock that is back and does
+ * not name this chromium means someone started (it may be a host whose lease
+ * we cannot see yet). Deleting caches under a running chromium corrupts them.
+ */
+async function trimUnlessTaken(userId: string, session: WarmSession, pid: number | undefined): Promise<void> {
+  if (session.releasing) return;
+  const dir = userProfileDir(userId);
+  try {
+    const target = await readlink(join(dir, "SingletonLock"));
+    if (target !== `${hostname()}-${pid}`) return;
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    // No lock: free to trim. A lock we cannot read: leave the caches alone.
+    if (code !== "ENOENT") return;
+  }
+  await trimProfileCaches(dir);
 }
 
 /**
@@ -947,6 +973,8 @@ export async function handleReleaseRequests(opts: ReleaseWatchOpts = {}): Promis
   }
   await eachLimited(toClose, RELEASE_CLOSE_CONCURRENCY, async ({ req, userId }) => {
     log(`[browser] closing a browser another server (${req.host || "unknown"}) asked for`);
+    const s = warmSessions.get(userId);
+    if (s) s.releasing = true;
     await closeBrowserSession(userId).catch(() => undefined);
     await withdrawRelease(base, req.dirName);
     released.push(userId);

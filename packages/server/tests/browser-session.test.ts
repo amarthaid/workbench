@@ -22,6 +22,12 @@ vi.mock("../src/auth/profile-chromium", async () => {
   };
 });
 
+const { trimMock } = vi.hoisted(() => ({ trimMock: vi.fn(async () => undefined) }));
+vi.mock("../src/auth/profile-disk", async () => {
+  const real = await vi.importActual<typeof import("../src/auth/profile-disk")>("../src/auth/profile-disk");
+  return { ...real, trimProfileCaches: trimMock };
+});
+
 vi.mock("../src/auth/cookie", async () => {
   const real = await vi.importActual<typeof import("../src/auth/cookie")>("../src/auth/cookie");
   return { ...real, startProxyAuth: proxyAuthMock };
@@ -79,7 +85,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, lstatSync, utimesSync, exi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { WarmSession } from "../src/auth/browser-session";
-import { activeProfiles } from "../src/auth/profile-chromium";
+import { activeProfiles, userProfileDir } from "../src/auth/profile-chromium";
 
 function fakeProc() {
   const { EventEmitter } = require("node:events");
@@ -760,6 +766,49 @@ describe("sweepStaleLeases", () => {
       expect(existsSync(join(base, HOSTS_DIR, "pod-self"))).toBe(true);
     } finally {
       rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("profile cache trim on chromium exit", () => {
+  beforeEach(() => trimMock.mockClear());
+
+  it("trims after an ordinary close", async () => {
+    const p = exitingProc();
+    spawnProc(p);
+    await ensureSession("u-trim");
+    await closeBrowserSession("u-trim");
+    await vi.waitFor(() => expect(trimMock).toHaveBeenCalledWith(userProfileDir("u-trim")));
+  });
+
+  it("does not trim when the close answered another server's release request", async () => {
+    const base = mkdtempSync(join(tmpdir(), "rel-trim-"));
+    try {
+      const p = exitingProc();
+      spawnProc(p);
+      await ensureSession("u-trim-rel");
+      await requestRelease(base, "u-trim-rel", "pod-c");
+      await expect(handleReleaseRequests({ baseDir: base, hostname: "pod-b", log: () => undefined })).resolves.toEqual(["u-trim-rel"]);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(trimMock).not.toHaveBeenCalled();
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  it("does not trim when another host's lock is on the profile at exit", async () => {
+    const dir = userProfileDir("u-trim-lock");
+    mkdirSync(dir, { recursive: true });
+    try {
+      const p = exitingProc();
+      spawnProc(p);
+      await ensureSession("u-trim-lock");
+      symlinkSync("pod-z-4242", join(dir, "SingletonLock"));
+      await closeBrowserSession("u-trim-lock");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(trimMock).not.toHaveBeenCalled();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
