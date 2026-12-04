@@ -342,6 +342,26 @@ describe("bitbucket_create_pr", () => {
     consoleSpy.mockRestore();
   });
 
+  it("throws Bitbucket's error message instead of returning { reviewers: [] }", async () => {
+    const { ctx } = recordingCtx(() => ({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        type: "error",
+        error: { message: "There are no changes to be pulled", fields: { source: ["branch not found"] } },
+      }),
+    }));
+
+    await expect(
+      createPR.handler(ctx, {
+        workspace: "acme",
+        repoSlug: "api-server",
+        title: "Add rate limiter",
+        sourceBranch: "feat/missing",
+      })
+    ).rejects.toThrow(/400.*There are no changes to be pulled.*branch not found/);
+  });
+
   it("does not call /user when no reviewers provided", async () => {
     const { ctx, urls } = recordingCtx(() => jsonRes(rawPR));
     await createPR.handler(ctx, {
