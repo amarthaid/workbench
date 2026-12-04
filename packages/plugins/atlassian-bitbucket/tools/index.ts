@@ -178,6 +178,13 @@ export const createPR = {
       }
     );
     const data = await res.json();
+    // An error body slims to { reviewers: [] }, so surface it.
+    if (res.status >= 400) {
+      const fields = data?.error?.fields ? ` ${JSON.stringify(data.error.fields)}` : "";
+      throw new Error(
+        `bitbucket_create_pr: Bitbucket returned ${res.status}: ${data?.error?.message ?? "unknown error"}${fields}`
+      );
+    }
     return slimPRDetail(data);
   },
 };
