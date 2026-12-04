@@ -30,6 +30,7 @@ vi.mock("../src/auth/session", () => ({
   signSession: vi.fn(() => "signed"),
   verifySession: vi.fn(async (token: string) => {
     if (token === "valid-jwt") return { userId: "user-ci", email: "dev@example.com" };
+    if (token === "valid-jwt-b") return { userId: "user-ci-b", email: "other@example.com" };
     throw new Error("Invalid token");
   }),
 }));
@@ -80,6 +81,17 @@ const auth: CookieConfig = {
   reconnect: { steps: [{ goto: "loginUrl" }] },
   instance: { label: "Grafana URL", default: PROD },
 };
+// A second recipe app with no instance, for ids that belong to another integration.
+const I2 = "acme-sso";
+const auth2: CookieConfig = {
+  type: "cookie",
+  loginUrl: "https://acme.example.com/login",
+  targetDomain: "acme.example.com",
+  cookieDomains: ["acme.example.com"],
+  reconnect: { steps: [{ goto: "loginUrl" }] },
+};
+const USER_B = "user-ci-b";
+const portalB = { authorization: "Bearer valid-jwt-b" };
 const jar = (v: string, domain: string) => ({
   domain,
   cookies: [{ name: "sid", value: v, domain, path: "/", expires: 9999999999 }],
@@ -103,7 +115,8 @@ beforeAll(async () => {
   adapter = createDb(path.join(dir, "t.db"));
   target.current = adapter;
   await applySchema(adapter, { multiAccount: false });
-  vi.spyOn(registry, "getIntegration").mockImplementation(((n: string) => (n === I ? { name: I, version: "1", auth } : undefined)) as never);
+  vi.spyOn(registry, "getIntegration").mockImplementation(((n: string) =>
+    n === I ? { name: I, version: "1", auth } : n === I2 ? { name: I2, version: "1", auth: auth2 } : undefined) as never);
   app = Fastify();
   await registerApiRoutes(app);
   await app.ready();
@@ -287,5 +300,68 @@ describe("account list carries each account's own auto-reconnect state", () => {
       last: { at: 2000, ok: false, error: "login form changed" },
       dead: true,
     });
+  });
+});
+
+describe("one person never sees or changes another's accounts", () => {
+  it("the account list for user A leaves out user B's rows and B's reconnect state", async () => {
+    await fresh(true);
+    await addCookieAccount(USER, I, jar("tok-a", "grafana.example.com"), { instanceUrl: PROD, label: "Mine" });
+    const b = await addCookieAccount(USER_B, I, jar("tok-b", "uat.example.org"), { instanceUrl: "https://uat.example.org", label: "Theirs" });
+    await updateReconnectState(USER_B, I, { last: { at: 5000, ok: false, error: "b only" }, deadAt: 5000 }, { connectionId: b.id });
+
+    const r = await app.inject({ method: "GET", url: `/api/connections/${I}/accounts`, headers: portal });
+    expect(r.statusCode).toBe(200);
+    const accounts = r.json().accounts as { id: number; label: string; autoReconnect: { last?: unknown; dead: boolean } }[];
+    expect(accounts.map((a) => a.label)).toEqual(["Mine"]);
+    expect(accounts.some((a) => a.id === b.id)).toBe(false);
+    expect(accounts[0].autoReconnect).toEqual({ bindings: {}, missing: [], dead: false });
+    expect(JSON.stringify(r.json())).not.toContain("b only");
+
+    // And B sees only B's.
+    const rb = await app.inject({ method: "GET", url: `/api/connections/${I}/accounts`, headers: portalB });
+    expect(rb.json().accounts.map((a: { label: string }) => a.label)).toEqual(["Theirs"]);
+  });
+
+  it("PUT reconnect with another user's connectionId is a 404 and writes nothing", async () => {
+    await fresh(true);
+    await addCookieAccount(USER, I, jar("tok-a", "grafana.example.com"), { instanceUrl: PROD, label: "Mine" });
+    const b = await addCookieAccount(USER_B, I, jar("tok-b", "uat.example.org"), { instanceUrl: "https://uat.example.org", label: "Theirs" });
+    await updateReconnectState(USER_B, I, { last: { at: 5000, ok: false, error: "b only" }, deadAt: 5000 }, { connectionId: b.id });
+    const [mine] = await listAccounts(USER, I);
+    const beforeB = await getReconnectState(USER_B, I, { connectionId: b.id });
+    const beforeA = await getReconnectState(USER, I, { connectionId: mine.id });
+
+    const r = await app.inject({
+      method: "PUT",
+      url: `/api/connections/${I}/reconnect?connectionId=${b.id}`,
+      headers: { ...portal, "content-type": "application/json" },
+      payload: { bindings: {} },
+    });
+    expect(r.statusCode).toBe(404);
+    expect(await getReconnectState(USER_B, I, { connectionId: b.id })).toEqual(beforeB);
+    expect(await getReconnectState(USER, I, { connectionId: mine.id })).toEqual(beforeA);
+    expect(beforeB.deadAt).toBe(5000);
+  });
+
+  it("PUT reconnect with the person's own id from another integration is a 404 and writes nothing", async () => {
+    await fresh(true);
+    await addCookieAccount(USER, I, jar("tok-a", "grafana.example.com"), { instanceUrl: PROD, label: "Mine" });
+    await storeCookies(USER, I2, jar("tok-sso", "acme.example.com"));
+    const [other] = await listAccounts(USER, I2);
+    await updateReconnectState(USER, I2, { last: { at: 7000, ok: false, error: "sso" }, deadAt: 7000 }, { connectionId: other.id });
+    const before = await getReconnectState(USER, I2, { connectionId: other.id });
+    const [mine] = await listAccounts(USER, I);
+    const beforeMine = await getReconnectState(USER, I, { connectionId: mine.id });
+
+    const r = await app.inject({
+      method: "PUT",
+      url: `/api/connections/${I}/reconnect?connectionId=${other.id}`,
+      headers: { ...portal, "content-type": "application/json" },
+      payload: { bindings: {} },
+    });
+    expect(r.statusCode).toBe(404);
+    expect(await getReconnectState(USER, I2, { connectionId: other.id })).toEqual(before);
+    expect(await getReconnectState(USER, I, { connectionId: mine.id })).toEqual(beforeMine);
   });
 });
