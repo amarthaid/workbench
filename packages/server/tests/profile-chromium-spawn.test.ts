@@ -37,6 +37,14 @@ describe("spawnProfileChromium spawn options", () => {
     expect(options.env).toBe(env);
   });
 
+  it("does not exec chromium once the caller is shutting down", async () => {
+    // A spawn in flight when SIGTERM arrives must not start a browser on a
+    // draining process: it is checked after the lock wait, right before exec.
+    const stop = new Error("BROWSER_SHUTTING_DOWN: test");
+    await expect(spawnProfileChromium("spawn-abort-user", { aborted: () => stop })).rejects.toBe(stop);
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
   it("turns the password manager off in the profile before spawn, keeping other prefs", async () => {
     // A recipe fills a vault password into the page; chromium must not offer
     // to save it, or save it, into the profile's Login Data.

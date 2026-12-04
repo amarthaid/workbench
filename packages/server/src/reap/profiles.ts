@@ -106,7 +106,9 @@ export async function trimProfileCaches(profileDir: string): Promise<number> {
 export async function listProfileDirs(base: string): Promise<string[]> {
   try {
     const entries = await readdir(base, { withFileTypes: true });
-    return entries.filter((e) => e.isDirectory()).map((e) => join(base, e.name));
+    // Dot directories are not profiles (a profile name is [A-Za-z0-9_-] only):
+    // .hosts and .release hold the host leases and release requests.
+    return entries.filter((e) => e.isDirectory() && !e.name.startsWith(".")).map((e) => join(base, e.name));
   } catch {
     return [];
   }

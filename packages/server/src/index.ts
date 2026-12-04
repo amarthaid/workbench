@@ -29,8 +29,10 @@ import { loadPlugins } from "./plugins/loader";
 import { registry } from "./plugins/registry";
 import { isIntegrationDisabled, loadSettings, startSettingsPoll } from "./settings/instance-settings";
 import { migrateCustomAppsPolicy } from "./permissions/custom-apps-migration";
-import { startBrowserReaper, closeAllBrowserSessions } from "./auth/browser-session";
-import { registerCdpBridgeRoutes, startChannelReaper } from "./auth/cdp-bridge";
+import { startBrowserReaper, closeAllBrowserSessions, startReleaseWatcher, stopReleaseWatcher } from "./auth/browser-session";
+import { registerCdpBridgeRoutes, startChannelReaper, isLiveViewStreaming } from "./auth/cdp-bridge";
+import { profilesBaseDir, thisLeaseName, leaseIntervalMs } from "./auth/profile-chromium";
+import { startHostLease, type HostLease } from "./auth/profile-lease";
 import cluster from "node:cluster";
 import { availableParallelism } from "node:os";
 import { db } from "./db.js";
@@ -46,6 +48,10 @@ import type { FastifyInstance } from "fastify";
 // Set once the app exists, so a SIGTERM can drain it. A signal before then
 // has no HTTP to drain.
 let liveApp: FastifyInstance | null = null;
+// This process's liveness lease on the shared profiles volume. Other hosts
+// read it to tell a live chromium lock from a dead one; see
+// auth/profile-lease.ts.
+let hostLease: HostLease | null = null;
 
 async function main() {
   const app = Fastify({
@@ -91,6 +97,12 @@ async function main() {
   await registerOAuthRedirectRoute(app);
   startBrowserReaper();
   startChannelReaper();
+  // Before the first spawn can happen: a lock this process writes must never
+  // be read by another host as belonging to a dead one.
+  if (!isDraining()) {
+    hostLease = startHostLease({ baseDir: profilesBaseDir(), name: thisLeaseName(), intervalMs: leaseIntervalMs() });
+    startReleaseWatcher({ isBusy: (userId) => isLiveViewStreaming(userId) });
+  }
 
   // HTTP metrics — track every request except /metrics itself.
   app.addHook("onRequest", async (request) => {
@@ -208,11 +220,13 @@ function registerShutdown() {
     onFirst: (signal) => {
       const budget = config.SHUTDOWN_TIMEOUT_MS;
       console.log(`[shutdown] ${signal} received, draining (deadline ${budget}ms)`);
+      stopReleaseWatcher();
       void runShutdown(
         buildShutdownSteps(
           {
             app: () => liveApp,
             closeBrowsers: closeAllBrowserSessions,
+            stopLease: async () => { await hostLease?.stop(); },
             stopPulse: shutdownAllPulse,
             flushAudit: flushAuditDestinations,
             closeDb: () => db.close(),

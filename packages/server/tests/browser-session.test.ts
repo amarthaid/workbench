@@ -7,6 +7,8 @@ const { spawnMock, cdpCallMock } = vi.hoisted(() => ({
 const { proxyAuthMock } = vi.hoisted(() => ({ proxyAuthMock: vi.fn(() => ({ close: vi.fn() })) }));
 /** Every url a fake CdpClient socket was opened on, so tests can count sockets. */
 const { wsUrls } = vi.hoisted(() => ({ wsUrls: [] as string[] }));
+/** Called when a fake socket carries CDP Browser.close: real chromium then exits by itself. */
+const { cdpHooks } = vi.hoisted(() => ({ cdpHooks: { browserClose: null as null | (() => void) } }));
 
 vi.mock("../src/auth/profile-chromium", async () => {
   const real = await vi.importActual<typeof import("../src/auth/profile-chromium")>(
@@ -37,6 +39,7 @@ vi.mock("ws", async () => {
       // tabs) resolve; fire-and-forget enables just get an unread reply.
       try {
         const m = JSON.parse(raw);
+        if (m.method === "Browser.close") cdpHooks.browserClose?.();
         if (typeof m.id === "number") setImmediate(() => this.emit("message", JSON.stringify({ id: m.id, result: {} })));
       } catch { /* not JSON */ }
     });
@@ -65,7 +68,12 @@ import {
   browserClient,
   closeAllBrowserSessions,
   resetShutdownForTests,
+  handleReleaseRequests,
 } from "../src/auth/browser-session";
+import { requestRelease, listReleaseRequests } from "../src/auth/profile-lease";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, lstatSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { WarmSession } from "../src/auth/browser-session";
 import { activeProfiles } from "../src/auth/profile-chromium";
 
@@ -87,6 +95,7 @@ beforeEach(() => {
   });
   activeProfiles.clear();
   wsUrls.length = 0;
+  cdpHooks.browserClose = null;
 });
 
 describe("closeAllBrowserSessions (shutdown)", () => {
@@ -151,6 +160,44 @@ describe("closeAllBrowserSessions (shutdown)", () => {
     expect(activeProfiles.has("u-sd-stuck")).toBe(false);
   });
 
+  it("gives a spawn still in flight at most half the budget, then closes it the moment it lands", async () => {
+    const p = exitingProc();
+    let land!: () => void;
+    spawnMock.mockImplementationOnce(() => new Promise((resolve) => {
+      land = () => resolve({
+        proc: p, remotePort: 9999, cdpBrowserWsUrl: "ws://127.0.0.1:9999/browser",
+        cdpPageWsUrl: "ws://127.0.0.1:9999/page", cdpPageTargetId: "T0",
+      });
+    }));
+    const starting = ensureSession("u-sd-inflight");
+    await vi.waitFor(() => expect(typeof land).toBe("function"));
+    const t0 = Date.now();
+    await expect(closeAllBrowserSessions(100)).resolves.toEqual({ closed: 0, killed: 0 });
+    expect(Date.now() - t0).toBeLessThan(400);
+    // The spawn was told about the shutdown, for its lock wait and before exec.
+    const opts = spawnMock.mock.calls.at(-1)![1] as { aborted: () => Error | null };
+    expect(opts.aborted()?.message).toMatch(/BROWSER_SHUTTING_DOWN/);
+    // It lands after the close pass took its list: it closes itself.
+    land();
+    await expect(starting).rejects.toThrow(/BROWSER_SHUTTING_DOWN/);
+    expect(p.exitCode).toBe(0);
+    expect(p.kill).not.toHaveBeenCalledWith("SIGKILL");
+    expect(getWarmSession("u-sd-inflight")).toBeUndefined();
+    expect(activeProfiles.has("u-sd-inflight")).toBe(false);
+  });
+
+  it("never runs past its budget, whatever is hung", async () => {
+    const p = liveProc(null);
+    spawnWith(p);
+    await ensureSession("u-sd-hung");
+    spawnMock.mockImplementationOnce(() => new Promise(() => undefined));
+    void ensureSession("u-sd-never").catch(() => undefined);
+    const t0 = Date.now();
+    await closeAllBrowserSessions(200);
+    expect(Date.now() - t0).toBeLessThan(450);
+    expect(p.kill).toHaveBeenLastCalledWith("SIGKILL");
+  });
+
   it("starts no new chromium once shutdown has begun", async () => {
     await closeAllBrowserSessions(10);
     await expect(ensureSession("u-sd-late")).rejects.toThrow(/BROWSER_SHUTTING_DOWN/);
@@ -158,6 +205,25 @@ describe("closeAllBrowserSessions (shutdown)", () => {
     expect(activeProfiles.has("u-sd-late")).toBe(false);
   });
 });
+
+function exitingProc() {
+  // Exits by itself once asked: on CDP Browser.close (exit code 0) or SIGTERM.
+  const { EventEmitter } = require("node:events");
+  const p = new EventEmitter();
+  p.exitCode = null;
+  p.signalCode = null;
+  const exit = (code: number | null, sig: string | null) =>
+    setTimeout(() => { if (p.exitCode === null && p.signalCode === null) { p.exitCode = code; p.signalCode = sig; p.emit("exit", code, sig); } }, 5);
+  p.kill = vi.fn((sig: string) => { exit(null, sig); return true; });
+  cdpHooks.browserClose = () => exit(0, null);
+  return p;
+}
+function spawnProc(proc: unknown) {
+  spawnMock.mockResolvedValueOnce({
+    proc, remotePort: 9999, cdpBrowserWsUrl: "ws://127.0.0.1:9999/browser",
+    cdpPageWsUrl: "ws://127.0.0.1:9999/page", cdpPageTargetId: "T0",
+  });
+}
 
 describe("reapIdleSessions", () => {
   it("reapIdleSessions closes a session idle past the TTL", async () => {
@@ -167,6 +233,80 @@ describe("reapIdleSessions", () => {
     reapIdleSessions(Date.now() + 10_000_000);
     expect(getWarmSession("user-r")).toBeUndefined();
     expect(activeProfiles.has("user-r")).toBe(false);
+  });
+
+  it("stops the reaped chromium gracefully, so it removes its profile lock", async () => {
+    const p = exitingProc();
+    spawnProc(p);
+    const s = await ensureSession("user-r2");
+    const send = vi.spyOn(s.browserCdp!, "send");
+    reapIdleSessions(Date.now() + 10_000_000);
+    await vi.waitFor(() => expect(p.exitCode).toBe(0));
+    expect(send).toHaveBeenCalledWith("Browser.close");
+    expect(p.kill).not.toHaveBeenCalledWith("SIGKILL");
+  });
+});
+
+describe("closeBrowserSession", () => {
+  it("waits for the chromium to exit, and a new session for the user waits for the close", async () => {
+    const old = exitingProc();
+    spawnProc(old);
+    await ensureSession("u-cl");
+    const closing = closeBrowserSession("u-cl", 1000);
+    // A new start while the old browser is still exiting must not race its lock.
+    const next = ensureSession("u-cl");
+    await closing;
+    expect(old.exitCode).toBe(0);
+    await next;
+    expect(spawnMock).toHaveBeenCalledTimes(2);
+    expect(old.kill).not.toHaveBeenCalledWith("SIGKILL");
+    await closeBrowserSession("u-cl");
+  });
+});
+
+describe("handleReleaseRequests", () => {
+  let base: string;
+  beforeEach(() => { base = mkdtempSync(join(tmpdir(), "rel-")); });
+  afterEach(() => { rmSync(base, { recursive: true, force: true }); });
+
+  it("closes the chromium another server asked for and removes the marker", async () => {
+    const p = exitingProc();
+    spawnProc(p);
+    await ensureSession("u-rel");
+    await requestRelease(base, "u-rel", "pod-c");
+    await expect(handleReleaseRequests({ baseDir: base, hostname: "pod-b", log: () => undefined })).resolves.toEqual(["u-rel"]);
+    expect(p.exitCode).toBe(0);
+    expect(getWarmSession("u-rel")).toBeUndefined();
+    await expect(listReleaseRequests(base)).resolves.toEqual([]);
+  });
+
+  it("ignores the request while the live view is streaming that browser", async () => {
+    const p = exitingProc();
+    spawnProc(p);
+    await ensureSession("u-rel-view");
+    await requestRelease(base, "u-rel-view", "pod-c");
+    await expect(
+      handleReleaseRequests({ baseDir: base, hostname: "pod-b", isBusy: (u) => u === "u-rel-view", log: () => undefined })
+    ).resolves.toEqual([]);
+    expect(p.kill).not.toHaveBeenCalled();
+    expect(getWarmSession("u-rel-view")).toBeDefined();
+    // The marker stays: answered once the view goes away, if the requester still waits.
+    await expect(listReleaseRequests(base)).resolves.toHaveLength(1);
+    await closeBrowserSession("u-rel-view");
+  });
+
+  it("clears a lock a dead chromium on this host left, when asked, and touches nothing else", async () => {
+    mkdirSync(join(base, "u-dead"), { recursive: true });
+    symlinkSync("pod-b-999999", join(base, "u-dead", "SingletonLock"));
+    mkdirSync(join(base, "u-other"), { recursive: true });
+    symlinkSync("pod-x-31", join(base, "u-other", "SingletonLock"));
+    await requestRelease(base, "u-dead", "pod-c");
+    await requestRelease(base, "u-other", "pod-c");
+    await handleReleaseRequests({ baseDir: base, hostname: "pod-b", log: () => undefined });
+    expect(() => lstatSync(join(base, "u-dead", "SingletonLock"))).toThrow();
+    expect(lstatSync(join(base, "u-other", "SingletonLock")).isSymbolicLink()).toBe(true);
+    // Not ours to answer: left for its owner, or for the requester to withdraw.
+    await expect(listReleaseRequests(base)).resolves.toEqual([expect.objectContaining({ dirName: "u-other" })]);
   });
 });
 

@@ -50,6 +50,29 @@ import { trackLongLived } from "../shutdown";
 
 export const SESSION_HEADER = "x-browser-session";
 
+export interface BrowserRetry {
+  status: 409 | 503;
+  retryAfterSeconds: number;
+  body: { error: "BROWSER_BUSY_ELSEWHERE" | "BROWSER_SHUTTING_DOWN"; message: string; retryable: true };
+}
+
+/**
+ * The browser-start failures a client should retry, as an HTTP answer:
+ * BROWSER_BUSY_ELSEWHERE (409, the profile's browser is open on another
+ * server that was asked to close it) and BROWSER_SHUTTING_DOWN (503, this
+ * server is draining). Null for anything else.
+ */
+export function browserRetryable(err: unknown): BrowserRetry | null {
+  const message = err instanceof Error ? err.message : String(err);
+  if (message.startsWith("BROWSER_BUSY_ELSEWHERE")) {
+    return { status: 409, retryAfterSeconds: 2, body: { error: "BROWSER_BUSY_ELSEWHERE", message, retryable: true } };
+  }
+  if (message.startsWith("BROWSER_SHUTTING_DOWN")) {
+    return { status: 503, retryAfterSeconds: 1, body: { error: "BROWSER_SHUTTING_DOWN", message, retryable: true } };
+  }
+  return null;
+}
+
 export function mintSessionKey(userId: string): string {
   return createHmac("sha256", config.SESSION_SECRET)
     .update(`browser-session:${userId}`)
@@ -163,6 +186,17 @@ function getOrCreateChannel(userId: string): CdpChannel {
   };
   channels.set(userId, channel);
   return channel;
+}
+
+/**
+ * True while a live view is attached and something moved through it in the
+ * last few seconds. A release request from another server is ignored then:
+ * closing the browser under a person watching it is worse than making the
+ * other request retry.
+ */
+export function isLiveViewStreaming(userId: string, withinMs = 5_000, now = Date.now()): boolean {
+  const channel = channels.get(userId);
+  return !!channel && !channel.closed && channel.sink !== null && now - channel.lastActivity <= withinMs;
 }
 
 export function getChannel(userId: string): CdpChannel | undefined {
@@ -422,6 +456,10 @@ export function registerCdpBridgeRoutes(app: FastifyInstance): void {
         if (message.startsWith("BROWSER_SESSION_BUSY")) {
           return reply.status(409).send({ error: "BROWSER_SESSION_BUSY" });
         }
+        // Retryable too: the browser is open on another server that has been
+        // asked to let go, or this server is draining. The client re-attaches.
+        const retry = browserRetryable(err);
+        if (retry) return reply.status(retry.status).header("Retry-After", String(retry.retryAfterSeconds)).send(retry.body);
         return reply.status(503).send({ error: "BROWSER_START_FAILED", message });
       }
       const sent = sendCommands(channel, request.body);
