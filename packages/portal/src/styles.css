@@ -2055,16 +2055,31 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .ui-modal-hero-close:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 /* The app quick view: a plain band instead of cover art, so Close takes the normal text colors.
    The band (name, facts, description, actions) stays put and only the tools
-   list scrolls, inside the panel's 90vh cap. */
+   list scrolls, inside the panel's 90vh cap. The description is held to three
+   lines (the whole of it is on the app page) and the tools keep a floor of
+   height; on a very short screen the band itself scrolls past 55vh, with
+   Close and the actions pinned so they never leave the band. */
 .app-quick-modal { padding: 0; display: flex; flex-direction: column; overflow: hidden; }
-.app-quick-modal .ui-modal-hero { flex: none; }
-.app-quick-modal .ui-modal-body { flex: 1; min-height: 0; overflow-y: auto; padding: var(--s-16) var(--s-24) var(--s-24); }
-.app-quick-head { padding: var(--s-24) var(--s-24) var(--s-16); background: var(--bg-sunk); border-bottom: 1px solid var(--border); }
-.app-quick-hero { display: flex; align-items: center; gap: var(--s-12); padding-right: 64px; }
+.app-quick-modal .ui-modal-hero { flex: none; display: flex; flex-direction: column; }
+.app-quick-modal .ui-modal-body { flex: 1 1 auto; min-height: min(120px, 30vh); overflow-y: auto; padding: var(--s-16) var(--s-24) var(--s-24); }
+.app-quick-head { min-height: 0; max-height: 55vh; overflow-y: auto; overscroll-behavior: contain; padding: var(--s-24) var(--s-24) 0; background: var(--bg-sunk); border-bottom: 1px solid var(--border); }
+.app-quick-hero { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-8) var(--s-12); padding-right: 64px; }
 .app-quick-facts { margin: var(--s-12) 0 0; }
-.app-quick-desc { margin: var(--s-8) 0 0; color: var(--text-2); font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.app-quick-actions { display: flex; flex-wrap: wrap; gap: var(--s-8); margin-top: var(--s-16); }
-.app-quick-title { margin: 0; font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; color: var(--text); overflow-wrap: anywhere; }
+.app-quick-desc {
+  margin: var(--s-8) 0 0;
+  color: var(--text-2);
+  font-size: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+}
+@media (max-height: 480px) { .app-quick-desc { -webkit-line-clamp: 2; line-clamp: 2; } }
+.app-quick-actions { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; gap: var(--s-8); margin-top: var(--s-8); padding: var(--s-8) 0 var(--s-16); background: var(--bg-sunk); }
+.app-quick-title { margin: 0; min-width: 0; font-size: 22px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; color: var(--text); overflow-wrap: break-word; }
 .app-quick-modal .ui-modal-hero-close { background: transparent; color: var(--text-2); }
 .app-quick-modal .ui-modal-hero-close:hover { background: var(--bg-sunk); color: var(--text); }
 .app-quick-modal .ui-modal-hero-close:focus-visible { outline-color: var(--accent); }
