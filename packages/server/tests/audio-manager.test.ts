@@ -23,7 +23,7 @@ vi.mock("../src/auth/browser-session", async () => {
   };
 });
 
-import { startAudio, stopAudio, getAudio, initBrowserAudio, isPostCallPage, KEEPALIVE_MS, IDLE_MS, IDLE_CHECK_MS } from "../src/audio/manager";
+import { startAudio, stopAudio, getAudio, isAudioActive, initBrowserAudio, isPostCallPage, KEEPALIVE_MS, IDLE_MS, IDLE_CHECK_MS } from "../src/audio/manager";
 import { capabilityFor, sessionForCapability } from "../src/audio/capability";
 import * as bsModule from "../src/auth/browser-session";
 
@@ -88,6 +88,16 @@ afterEach(() => {
 });
 
 describe("startAudio", () => {
+  it("counts as active (for release requests) while starting and running, not after stop", async () => {
+    expect(isAudioActive("user-1")).toBe(false);
+    const starting = startAudio("user-1", "T1", 24000);
+    expect(isAudioActive("user-1")).toBe(true);
+    await starting;
+    expect(isAudioActive("user-1")).toBe(true);
+    stopAudio("user-1", "T1");
+    expect(isAudioActive("user-1")).toBe(false);
+  });
+
   it("binds the tab, starts the session, grants the mic to the tab's origin", async () => {
     const r = await startAudio("user-1", "T1", 24000);
     expect(r).toMatchObject({ ok: true, session_id: "T1", restarted: false });

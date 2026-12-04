@@ -189,14 +189,15 @@ function getOrCreateChannel(userId: string): CdpChannel {
 }
 
 /**
- * True while a live view is attached and something moved through it in the
- * last few seconds. A release request from another server is ignored then:
- * closing the browser under a person watching it is worse than making the
- * other request retry.
+ * True while a live view stream is attached to this user's channel, whether
+ * or not frames are moving (a person may be looking at a still page). A
+ * release request from another server is not answered then: closing the
+ * browser under a person watching it is worse than making the other request
+ * retry.
  */
-export function isLiveViewStreaming(userId: string, withinMs = 5_000, now = Date.now()): boolean {
+export function isLiveViewAttached(userId: string): boolean {
   const channel = channels.get(userId);
-  return !!channel && !channel.closed && channel.sink !== null && now - channel.lastActivity <= withinMs;
+  return !!channel && !channel.closed && channel.sink !== null;
 }
 
 export function getChannel(userId: string): CdpChannel | undefined {

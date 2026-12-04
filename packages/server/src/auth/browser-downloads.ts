@@ -188,4 +188,12 @@ export function cancelDownloads(userId: string): void {
   }
 }
 
+/** True while a download this user armed has begun and not yet landed, failed or been canceled. */
+export function hasActiveDownload(userId: string): boolean {
+  for (const state of pending.values()) {
+    if (state.userId === userId && !state.settled && state.begun.size > 0) return true;
+  }
+  return false;
+}
+
 export const _test = { pending, sanitizeSuggested, uniqueName };

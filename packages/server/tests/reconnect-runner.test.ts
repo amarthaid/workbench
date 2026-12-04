@@ -90,7 +90,7 @@ import { closePrivateTab, openPrivateTab } from "../src/auth/browser-session";
 import { touchUsed } from "../src/vault/store";
 import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/state";
 import { markConnectStarted, markConnectEnded } from "../src/auth/reconnect/connect-lock";
-import { reconnectSession, canAttemptReconnect, ensureCookieSession, __deps, __resetRunMemory, RECONNECT_COOLDOWN_MS } from "../src/auth/reconnect/runner";
+import { isReconnectRunning, reconnectSession, canAttemptReconnect, ensureCookieSession, __deps, __resetRunMemory, RECONNECT_COOLDOWN_MS } from "../src/auth/reconnect/runner";
 import { runWithBrowserAffinity, mayOwnBrowser } from "../src/auth/reconnect/affinity";
 
 const { pageState, sent, live, vault } = h;
@@ -176,7 +176,13 @@ describe("reconnectSession", () => {
   });
 
   it("single flight: concurrent calls share one run", async () => {
-    const [a, b, c] = await Promise.all([reconnectSession(U, I), reconnectSession(U, I), reconnectSession(U, I)]);
+    expect(isReconnectRunning(U)).toBe(false);
+    const runs = [reconnectSession(U, I), reconnectSession(U, I), reconnectSession(U, I)];
+    // Counted while it runs, for release requests from other servers.
+    expect(isReconnectRunning(U)).toBe(true);
+    expect(isReconnectRunning("someone-else")).toBe(false);
+    const [a, b, c] = await Promise.all(runs);
+    expect(isReconnectRunning(U)).toBe(false);
     expect([a, b, c]).toEqual([{ ok: true }, { ok: true }, { ok: true }]);
     expect(deliveries()).toHaveLength(1);
     expect(sent.filter(([m]) => m === "Page.navigate")).toHaveLength(1);

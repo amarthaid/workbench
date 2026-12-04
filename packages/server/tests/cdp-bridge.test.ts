@@ -35,6 +35,7 @@ import {
   SESSION_HEADER,
   reapIdleChannels,
   getChannel,
+  isLiveViewAttached,
   CHANNEL_IDLE_MS,
   MAX_BATCH,
   _resetChannels,
@@ -460,6 +461,19 @@ describe("event stream", () => {
     const payload = JSON.stringify({ method: "Page.screencastFrame", params: { data: "AAA" } });
     links[0].handlers.onMessage(payload);
     expect(await frames()).toEqual({ event: "cdp", data: payload });
+  });
+
+  it("counts as attached (busy for release requests) while a stream is open, frames or not", async () => {
+    const origin = await listen();
+    expect(isLiveViewAttached("user-1")).toBe(false);
+    const stream = await fetch(`${origin}${BASE}/events`, { headers: headers() });
+    const frames = readFrames(stream.body!);
+    expect((await frames()).event).toBe("ready");
+    // No traffic at all: a person may be looking at a still page.
+    expect(isLiveViewAttached("user-1")).toBe(true);
+    expect(isLiveViewAttached("user-2")).toBe(false);
+    _resetChannels();
+    expect(isLiveViewAttached("user-1")).toBe(false);
   });
 
   it("hands the channel to a reconnecting stream instead of refusing it", async () => {

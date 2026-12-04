@@ -54,6 +54,14 @@ export function canAttemptReconnect(state: ReconnectState, now = Date.now()): bo
 
 const locks = new Map<string, Promise<ReconnectOutcome>>();
 
+/** Recipe runs in flight per user, across integrations. */
+const runningByUser = new Map<string, number>();
+
+/** True while a reconnect recipe runs for this user (it drives a private tab in the user's browser). */
+export function isReconnectRunning(userId: string): boolean {
+  return (runningByUser.get(userId) ?? 0) > 0;
+}
+
 /**
  * The last recipe run per user+integration, kept in this process as well as
  * in connections.config. The DB copy dies with the row, and DELETE
@@ -99,6 +107,19 @@ export function __resetRunMemory(): void {
  * the cookies go back to the same row.
  */
 export async function reconnectSession(userId: string, integration: string, sel?: CookieSel): Promise<ReconnectOutcome> {
+  // Counted from the call, not from the first await, so a release request
+  // checked in between still sees the run.
+  runningByUser.set(userId, (runningByUser.get(userId) ?? 0) + 1);
+  try {
+    return await reconnectSessionOnce(userId, integration, sel);
+  } finally {
+    const n = (runningByUser.get(userId) ?? 1) - 1;
+    if (n > 0) runningByUser.set(userId, n);
+    else runningByUser.delete(userId);
+  }
+}
+
+async function reconnectSessionOnce(userId: string, integration: string, sel?: CookieSel): Promise<ReconnectOutcome> {
   const manifestAuth = registry.getIntegration(integration)?.auth;
   if (!manifestAuth || manifestAuth.type !== "cookie" || !manifestAuth.reconnect || !manifestAuth.session) {
     return { ok: false, reason: "NO_RECIPE" };

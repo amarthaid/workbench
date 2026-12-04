@@ -27,6 +27,7 @@ const { openTabMock, getTabMock, defaultTabMock, closeTabMock, listTabsMock, tou
     ensureRoutingMock: vi.fn(),
   }));
 
+
 vi.mock("../src/auth/browser-session", () => ({
   ensureSession: ensureMock,
   touch: touchMock,
@@ -67,6 +68,7 @@ vi.mock("../src/auth/cdp-bridge", () => ({
 
 import { browserPlugin } from "../src/plugins/internal/browser";
 import { expectDownload } from "../src/auth/browser-downloads";
+import { browserToolCallsInFlight } from "../src/auth/browser-activity";
 
 function tool(name: string) {
   const t = browserPlugin.tools.find((m) => m.name === name);
@@ -109,6 +111,20 @@ describe("browser plugin tools", () => {
     // Any other failure still throws.
     openTabMock.mockRejectedValue(new Error("chromium exited (code 21)"));
     await expect((tool("browser_start").handler as any)({ userId: "u1" }, {})).rejects.toThrow(/code 21/);
+  });
+
+  it("counts every browser_* call as in flight for its user while it runs", async () => {
+    let finish!: (v: unknown) => void;
+    openTabMock.mockReturnValue(new Promise((r) => { finish = r; }));
+    const call = (tool("browser_start").handler as any)({ userId: "u-track" }, {});
+    expect(browserToolCallsInFlight("u-track")).toBe(1);
+    finish({ ok: false, error: "BROWSER_TAB_LIMIT", limit: 8 });
+    await call;
+    expect(browserToolCallsInFlight("u-track")).toBe(0);
+    // A thrown call is counted out too.
+    openTabMock.mockRejectedValue(new Error("chromium exited (code 21)"));
+    await expect((tool("browser_start").handler as any)({ userId: "u-track" }, {})).rejects.toThrow();
+    expect(browserToolCallsInFlight("u-track")).toBe(0);
   });
 
   it("browser_start surfaces the tab cap", async () => {

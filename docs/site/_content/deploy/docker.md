@@ -392,7 +392,8 @@ lock is cleared at once. If it is live, the lock is never deleted: the spawn
 leaves a release request under `<profiles>/.release/`, the owner closes that
 Chromium (usually within a second or two) and the spawn proceeds. If the owner
 does not let go within `BROWSER_LOCK_WAIT_MS` (default 10 s; it keeps a browser
-someone is watching in the live view), the request fails with the retryable
+that is in use: a live view attached, a tool call, download, audio session or
+reconnect running), the request fails with the retryable
 `BROWSER_BUSY_ELSEWHERE`: the portal retries on its own, and `browser_*` tools
 return `{ error, retryable: true }` for the agent to call again.
 
@@ -429,6 +430,19 @@ With Docker Compose, give the service `stop_grace_period: 30s` (`docker run
 --stop-timeout 30`): Docker's default of 10 s SIGKILLs the server before it has
 closed its browsers, and the previous container's lease then looks alive for up
 to `BROWSER_HOST_LEASE_TTL_MS` after a recreate.
+
+Route every request for a user through one consistent-hash ring: the portal
+host and the internal forward URL the pods use between themselves must go
+through the same balancer. Two rings (say an ingress controller for one and a
+service mesh for the other) map the same user to different pods, and the
+browser is handed back and forth between them.
+
+The first rollout onto a version with leases is not covered: the old pods write
+none, so their locks look abandoned to the new pods. Keep that one rollout short
+or quiet; every later one is covered.
+
+A lease that fails to refresh three times in a row is logged at error level and
+shows as `workbench_browser_host_lease_refresh_failures` in `/metrics`.
 
 Full reasoning:
 [graceful shutdown on rolling deploys](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md).

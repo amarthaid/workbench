@@ -68,6 +68,32 @@ an mtime inside `BROWSER_HOST_LEASE_TTL_MS` (default 20 s). A missing leases
 directory or lease is dead; a `stat` that fails for another reason (`ESTALE`,
 `EIO`, `EACCES`) is unknown and counts as alive. `auth/profile-lease.ts` holds
 all of it, and the disk reaper skips dot directories so it never sweeps these.
+Where the host name is known, `.hosts/<host>` is stat'ed directly; the directory
+is listed only when that lease is not fresh, to find `<host>@<pid>` worker leases.
+
+**One clock.** On NFS the file server stamps the mtime of a file a client writes,
+so a lease's age is a difference between the server's clock (its mtime) and
+whatever "now" the reader uses. Comparing it with the reader's `Date.now()`
+mixes two clocks, and node skew larger than the TTL would make a live host look
+dead (or a dead one look alive for as long as the skew). The reader instead
+rewrites its own probe file, `.hosts/.now-<lease name>`, and takes that file's
+mtime as "now" (`volumeNow`): both sides of the comparison are then stamped by
+the same server. The rewrite is a close-to-open round trip, so the attribute
+read after it is fresh even under attribute caching. If the probe cannot be
+written, the reader falls back to `Date.now()`, the old behaviour. Release
+markers are aged the same way (below).
+
+**A lease that fails to refresh.** One failed refresh is a warning. Three in a
+row log once at error level (naming the lease path) and the streak shows as
+`workbench_browser_host_lease_refresh_failures` in `/metrics`; a success resets
+both and logs that the lease recovered. The browsers are not closed: a lapsed
+lease only means other hosts may clear this host's locks, and stopping service
+for a volume hiccup would be worse. Alert on the gauge staying at 3 or more.
+
+**Dead hosts' files.** About once a minute the release watcher removes lease and
+probe files whose mtime is more than ten TTLs old on the volume's clock (at most
+50 per pass): every pod of a Deployment gets a new name, so without this the
+directory only grows. Its own lease and probe are never removed.
 
 ## Lock decisions
 
@@ -86,11 +112,14 @@ re-evaluates the owner on every poll (the owner can change while we wait):
 | this host, the same, parent gone or reparented to PID 1 | an orphan nobody will close: stop it (SIGTERM, then SIGKILL), clear |
 | this host, the process cannot be inspected | keep (and let Chromium's own check decide), the old behaviour |
 | a regular file (`readlink` `EINVAL`) or a target with no pid | clear |
-| `readlink` fails otherwise (`ESTALE`, `EIO`, `EACCES`) | treat as held: keep polling, then fail retryable, never delete |
+| `readlink` fails otherwise (`ESTALE`, `EIO`, `EACCES`) | treat as held: keep polling, then fail retryable, never delete. A lock that stays unreadable for a whole wait is logged once at error level with its path, since it will not heal by itself |
 
 The lock wait also checks whether this process started shutting down, and the
 spawn checks it once more right before `exec`, so a request in flight at
-`SIGTERM` does not start a Chromium on a draining pod.
+`SIGTERM` does not start a Chromium on a draining pod. A shutdown that begins
+after `exec` but before DevTools answers also ends that wait at once: the
+Chromium just started is closed gracefully (so its lock goes with it) and the
+spawn fails with `BROWSER_SHUTTING_DOWN`.
 
 ## Release requests
 
@@ -99,20 +128,38 @@ A requester that finds a live owner writes `<profiles>/.release/<profileDirName>
 whose Chromium it owns, it closes that Chromium gracefully (CDP `Browser.close`,
 which removes the lock), releases its maps and deletes the marker; the
 requester's next poll finds the lock gone and spawns. Measured against real
-Chromium, the whole handover takes about a second.
+Chromium, the whole handover takes about a second. Several markers in one pass
+are closed concurrently (8 at a time), so one slow browser does not hold up the
+rest.
 
 Two exceptions:
 
-- If the live view is streaming that browser (attached, with traffic in the last
-  5 s), the request is ignored and the marker stays: closing a browser under a
-  person watching it is worse than making the other request retry. Once the view
-  goes away (and the portal re-attaches through the new pod, which it does after
-  its first refused command) the marker is answered.
+- If the browser is in use, the request is not answered and the marker stays:
+  the requester times out with the retryable error. In use means any of: a live
+  view attached (whether or not frames are moving, since a person may be looking
+  at a still page), a `browser_*` tool call in flight for that user, a download
+  in progress, a browser audio session, or a reconnect recipe (private tab)
+  running. Once it is free, the marker is answered if the requester still waits;
+  the portal re-attaches through the new pod after its first refused command.
 - If no session owns the profile but its lock names this host with a dead pid
   (a Chromium that crashed or was killed here), the watcher clears that lock: the
   other host sees our live lease and will not.
 
 The requester withdraws its marker when it stops waiting, either way.
+
+**Abandoned markers.** A requester writes its marker once and withdraws it when
+it stops waiting, at most `BROWSER_LOCK_WAIT_MS` later, so a marker older than
+that plus 5 s belongs to a requester that died. It is deleted unanswered,
+whatever the profile's state (owned here, busy, or nobody's): answering it would
+close a browser nobody is waiting for. Its age is the marker's mtime against
+`volumeNow()`, both on the volume's clock; the `at` in the file is the
+requester's own clock and is only informational.
+
+**The cache trim.** A Chromium's exit normally trims its profile caches. That is
+skipped when the close answered a release request (the requester is about to
+start on that profile) and when a `SingletonLock` that does not name the exiting
+Chromium is on the profile at exit (someone else started there): deleting caches
+under a running Chromium corrupts them.
 
 ## The retryable error
 
@@ -189,7 +236,10 @@ it with exit 143 and the script's own handler never ran; under
 The image now runs `CMD ["node", "--import", "tsx", "server/index.js"]`: Node is
 PID 1 and receives the signal itself, and tsx is only the loader (plugins are
 still `import()`ed as `.ts`). It resolves from `/app/node_modules/tsx`, the root
-dependency tree the runtime stage copies from the builder. The global `tsx` stays
+dependency tree the runtime stage copies from the builder. Since tsx is now
+needed at runtime it is a `dependencies` entry of `packages/server` rather than
+a devDependency that merely happened to be hoisted, so an install with
+`--omit=dev` keeps it. The global `tsx` stays
 installed for one-off scripts run in the container. An image that builds on this
 one and does not override `CMD` gets the change for free.
 
@@ -223,8 +273,25 @@ template:
   departed host is detected by its lease, and a live one is asked to let go. Keep
   it short (default 10 s).
 - `BROWSER_HOST_LEASE_TTL_MS` (default 20 s) must stay well above the volume's
-  attribute cache time and any clock skew between nodes.
+  attribute cache time. Node clock skew no longer matters: ages are judged on the
+  file server's clock.
 - 2+ replicas so `maxUnavailable: 0` has someone to serve while one drains.
+- **Every route to a pod must hash on one ring.** Browser traffic reaches the
+  owning pod by a consistent hash on the user's key. If two balancers each hash
+  with their own ring (for example an nginx ingress ring for the portal host and
+  an Istio ring for the internal forward URL the server uses between pods), the
+  same user maps to different pods depending on the path a request took, and
+  the browser ping-pongs: each pod asks the other to release it, closes and
+  respawns, over and over. Send the portal host and the internal forward URL
+  through the same balancer (one ring, the same pod endpoints) so both agree.
+
+**The first rollout onto this version is unprotected.** Old pods write no lease,
+so to a new pod every lock an old pod holds looks like one from a host with no
+lease, which is "dead": it is cleared at once and a second Chromium can start on
+a profile an old pod still uses, exactly the old behaviour. Old pods also do
+not answer release requests. This happens once, for the rollout that introduces
+leases; keep it short (or scale to one replica, or roll during a quiet hour),
+and every later rollout is covered.
 
 Docker Compose: set `stop_grace_period: 30s` on the service. Docker's default is
 10 s, after which it SIGKILLs; the audit copy is flushed early for that case, but
@@ -259,8 +326,10 @@ the browsers may not have been closed yet.
   one (tabs, scroll position and in-memory page state are lost; the profile, and
   so the logins, are kept). A user watching the live view on the old pod is not
   moved until the view re-attaches.
-- **Clock skew** between nodes larger than the TTL would make a live host look
-  dead. Keep nodes on NTP.
+- **Clock skew** between nodes is out of the comparison (ages use the file
+  server's clock). If the probe file cannot be written, the reader falls back to
+  its own clock, and skew larger than the TTL could then make a live host look
+  dead; keep nodes on NTP anyway.
 - **A consumed connect link.** A cookie connect link whose redeem hits a busy
   browser is already spent; the person starts the connect again from the app
   page.
