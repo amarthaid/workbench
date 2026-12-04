@@ -1,6 +1,8 @@
 import { chromium } from "playwright";
 import { spawn, ChildProcess } from "node:child_process";
 import { mkdirSync, chmodSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readlink } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join, dirname } from "node:path";
 import { createServer } from "node:net";
 import WebSocket from "ws";
@@ -30,19 +32,95 @@ export function userProfileDir(userId: string): string {
 // Chromium writes SingletonLock/Socket/Cookie into the profile to stop two
 // processes sharing one user-data-dir. The lock is a symlink encoding
 // "<hostname>-<pid>". On a persistent/shared volume (e.g. a k8s PVC) a pod that
-// dies uncleanly — OOM, SIGKILL, a rolling deploy — leaves these behind. The
-// next pod sees a lock naming a host that no longer exists and refuses to start
-// ("profile appears to be in use by another Chromium process … on another
-// computer"), exiting code 21 before DevTools ever comes up.
+// dies uncleanly (OOM, SIGKILL) leaves these behind. The next pod sees a lock
+// naming a host that no longer exists and refuses to start ("profile appears
+// to be in use by another Chromium process ... on another computer"), exiting
+// code 21 before DevTools ever comes up.
 //
-// We already serialize same-process sessions via activeProfiles, so any lock we
-// find here is stale by definition: no live session we know of owns it. Clear
-// it so chromium can recreate its own. rmSync swallows ENOENT, so a clean
-// profile is a no-op.
-export function clearStaleSingletonLocks(userDataDir: string): void {
-  for (const name of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) {
-    rmSync(join(userDataDir, name), { force: true });
+// A lock is not always stale, though. During a rolling deploy the old pod is
+// still running (and still owns its chromium) while the new pod already takes
+// requests, and under CLUSTER_ENABLED another worker in this same pod may own
+// one. Deleting a live lock starts a second chromium on the same profile. So:
+//   - no lock: nothing to do, return at once;
+//   - this host, pid alive: a live chromium here owns it, keep it;
+//   - this host, pid gone: stale, clear it;
+//   - another host: possibly a pod that is shutting down (it now closes its
+//     chromium on SIGTERM, which removes the lock). Poll for the lock to go,
+//     up to BROWSER_LOCK_WAIT_MS; if it is still there, clear it as stale so a
+//     crashed pod's lock never blocks the profile forever.
+// See docs/findings/2026-06-09-chromium-singleton-lock-stale.md and
+// docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
+const SINGLETON_FILES = ["SingletonLock", "SingletonSocket", "SingletonCookie"] as const;
+
+export type LockOutcome = "none" | "kept-live-local" | "cleared" | "released";
+
+export interface ClearLockOpts {
+  /** Defaults to os.hostname(). */
+  hostname?: string;
+  /** Defaults to a signal-0 probe. */
+  isAlive?: (pid: number) => boolean;
+  /** How long to wait for another host's lock to be released. Defaults to config.BROWSER_LOCK_WAIT_MS. */
+  waitMs?: number;
+  pollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    // EPERM: it exists, it just is not ours to signal.
+    return (e as NodeJS.ErrnoException).code === "EPERM";
   }
+}
+
+/** The lock's "<hostname>-<pid>" target, or null when there is no lock. A lock that is not a symlink, or names no pid, reads as an unknown owner. */
+async function readLockOwner(userDataDir: string): Promise<{ host: string; pid: number } | "unknown" | null> {
+  let target: string;
+  try {
+    target = await readlink(join(userDataDir, "SingletonLock"));
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return null;
+    return "unknown";
+  }
+  const cut = target.lastIndexOf("-");
+  const pid = cut > 0 ? Number(target.slice(cut + 1)) : NaN;
+  if (!Number.isInteger(pid) || pid <= 0) return "unknown";
+  return { host: target.slice(0, cut), pid };
+}
+
+function removeSingletonFiles(userDataDir: string): void {
+  for (const name of SINGLETON_FILES) rmSync(join(userDataDir, name), { force: true });
+}
+
+export async function clearStaleSingletonLocks(userDataDir: string, opts: ClearLockOpts = {}): Promise<LockOutcome> {
+  const owner = await readLockOwner(userDataDir);
+  if (owner === null) return "none";
+  const host = opts.hostname ?? hostname();
+  const isAlive = opts.isAlive ?? pidAlive;
+  if (owner !== "unknown" && owner.host === host) {
+    if (isAlive(owner.pid)) return "kept-live-local";
+    removeSingletonFiles(userDataDir);
+    return "cleared";
+  }
+  if (owner !== "unknown") {
+    const waitMs = opts.waitMs ?? config.BROWSER_LOCK_WAIT_MS;
+    const pollMs = opts.pollMs ?? 250;
+    const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    if (waitMs > 0) {
+      console.warn(`[chromium-lock] profile locked by another host; waiting up to ${waitMs}ms for it to be released`);
+      const deadline = Date.now() + waitMs;
+      while (Date.now() < deadline) {
+        await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+        if ((await readLockOwner(userDataDir)) === null) return "released";
+      }
+    }
+    console.warn(`[chromium-lock] lock from another host still held after ${waitMs}ms; clearing it as stale`);
+  }
+  removeSingletonFiles(userDataDir);
+  return "cleared";
 }
 
 async function getFreePort(): Promise<number> {
@@ -150,7 +228,7 @@ export async function cdpCall(
 }
 
 export interface SpawnStageTimings {
-  /** free-port lookup + mkdir + stale-lock clear, before exec */
+  /** free-port lookup + mkdir + stale-lock clear (including any wait for another host's lock), before exec */
   prepareMs: number;
   /** exec → DevTools /json/version answers. Dominated by chromium's own startup. */
   devtoolsMs: number;
@@ -213,7 +291,7 @@ export async function spawnProfileChromium(
   const userDataDir = userProfileDir(userId);
   mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
   chmodSync(userDataDir, 0o700);
-  clearStaleSingletonLocks(userDataDir);
+  await clearStaleSingletonLocks(userDataDir);
   disablePasswordManager(userDataDir);
   const execPath = chromium.executablePath();
   const args = [

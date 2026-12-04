@@ -104,6 +104,10 @@ export const configSchema = z.object({
   // a container measured 5.3s; the old fixed 40×100ms budget failed the first
   // call of every fresh container and passed the second.
   BROWSER_LAUNCH_TIMEOUT_MS: z.coerce.number().int().positive().default(15_000),
+  // How long a spawn waits for a chromium SingletonLock held by another host
+  // (a pod still shutting down during a rolling deploy) to be released before
+  // it clears the lock as stale. 0 = clear at once (the old behaviour).
+  BROWSER_LOCK_WAIT_MS: z.coerce.number().int().nonnegative().default(15_000),
   // Whole-profile deletion after this many days unused. Deleting a profile logs
   // that user out of every cookie-auth integration, so it is deliberately far
   // more conservative than the cache trim, which costs nothing. 0 = never.

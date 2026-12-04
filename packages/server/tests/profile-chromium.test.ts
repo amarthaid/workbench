@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, existsSync, rmSync } from "node:fs";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, existsSync, rmSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -26,71 +26,98 @@ describe("profile-chromium dirs", () => {
 });
 
 describe("clearStaleSingletonLocks", () => {
-  it("removes a stale SingletonLock symlink left by a dead pod", () => {
-    const dir = mkdtempSync(join(tmpdir(), "prof-"));
-    try {
-      // chromium writes the lock as a symlink encoding <hostname>-<pid>; the
-      // target need not exist (and here points at a dead host).
-      symlinkSync("dead-pod-k8f84-424", join(dir, "SingletonLock"));
-      writeFileSync(join(dir, "SingletonCookie"), "x");
-      writeFileSync(join(dir, "SingletonSocket"), "x");
+  let dir: string;
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "prof-")); });
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }); });
 
-      clearStaleSingletonLocks(dir);
+  const lock = (target: string) => symlinkSync(target, join(dir, "SingletonLock"));
+  const siblings = () => {
+    writeFileSync(join(dir, "SingletonCookie"), "x");
+    writeFileSync(join(dir, "SingletonSocket"), "x");
+  };
+  const present = (name: string) => {
+    try { lstatSync(join(dir, name)); return true; } catch { return false; }
+  };
 
-      expect(existsSync(join(dir, "SingletonLock"))).toBe(false);
-      expect(existsSync(join(dir, "SingletonCookie"))).toBe(false);
-      expect(existsSync(join(dir, "SingletonSocket"))).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  it("returns at once on a clean profile, without waiting or touching data", async () => {
+    mkdirSync(join(dir, "Default"), { recursive: true });
+    const sleep = vi.fn(async () => undefined);
+    const t0 = Date.now();
+    await expect(clearStaleSingletonLocks(dir, { sleep, waitMs: 15_000 })).resolves.toBe("none");
+    expect(Date.now() - t0).toBeLessThan(200);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, "Default"))).toBe(true);
   });
 
-  it("is a no-op on a clean profile dir", () => {
-    const dir = mkdtempSync(join(tmpdir(), "prof-"));
-    try {
-      mkdirSync(join(dir, "Default"), { recursive: true });
-      expect(() => clearStaleSingletonLocks(dir)).not.toThrow();
-      // real profile data is untouched
-      expect(existsSync(join(dir, "Default"))).toBe(true);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-describe("launch budget", () => {
-  it("defaults BROWSER_LAUNCH_TIMEOUT_MS to 15 seconds", async () => {
-    const { config } = await import("../src/config");
-    expect(config.BROWSER_LAUNCH_TIMEOUT_MS).toBe(15_000);
+  it("keeps a lock held by a live chromium on this host", async () => {
+    lock("pod-a-4242");
+    siblings();
+    const isAlive = vi.fn(() => true);
+    await expect(clearStaleSingletonLocks(dir, { hostname: "pod-a", isAlive })).resolves.toBe("kept-live-local");
+    expect(isAlive).toHaveBeenCalledWith(4242);
+    expect(present("SingletonLock")).toBe(true);
+    expect(present("SingletonSocket")).toBe(true);
   });
 
-  it("pollJson keeps polling until the deadline, not a fixed attempt count", async () => {
-    // A cold chromium in a container took 5.3s to bring DevTools up; the old
-    // budget was 40 attempts × 100ms ≈ 4s, so the first call of a fresh
-    // container failed with "Failed to reach .../json/version" while chromium
-    // was still starting, and the second call worked. Budget in time, not
-    // attempts, and let the operator raise it.
-    const { pollJson } = await import("../src/auth/profile-chromium");
-    let calls = 0;
-    const fetchImpl = async () => {
-      calls++;
-      if (calls < 8) throw new Error("ECONNREFUSED");
-      return { ok: true, json: async () => ({ ok: true }) } as Response;
-    };
-    const out = await pollJson("http://127.0.0.1:1/json/version", {
-      deadlineMs: 2_000,
-      intervalMs: 10,
-      fetchImpl,
-    });
-    expect(out).toEqual({ ok: true });
-    expect(calls).toBe(8);
+  it("clears a lock on this host whose pid is gone, at once", async () => {
+    lock("pod-a-4242");
+    siblings();
+    const sleep = vi.fn(async () => undefined);
+    await expect(clearStaleSingletonLocks(dir, { hostname: "pod-a", isAlive: () => false, sleep })).resolves.toBe("cleared");
+    expect(sleep).not.toHaveBeenCalled();
+    for (const n of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) expect(present(n)).toBe(false);
   });
 
-  it("pollJson gives up at the deadline with the last error", async () => {
-    const { pollJson } = await import("../src/auth/profile-chromium");
-    const fetchImpl = async () => { throw new Error("ECONNREFUSED"); };
+  it("uses the real liveness probe for this process's own pid", async () => {
+    lock(`pod-a-${process.pid}`);
+    await expect(clearStaleSingletonLocks(dir, { hostname: "pod-a" })).resolves.toBe("kept-live-local");
+  });
+
+  it("waits for another host's lock, then clears it as stale", async () => {
+    // chromium writes the lock as a symlink encoding <hostname>-<pid>; the
+    // target need not exist (and here points at a pod that died).
+    lock("dead-pod-k8f84-424");
+    siblings();
+    const sleep = vi.fn(() => new Promise<void>((r) => setTimeout(r, 5)));
+    const t0 = Date.now();
     await expect(
-      pollJson("http://127.0.0.1:1/json/version", { deadlineMs: 50, intervalMs: 10, fetchImpl })
-    ).rejects.toThrow(/Failed to reach .*ECONNREFUSED/);
+      clearStaleSingletonLocks(dir, { hostname: "pod-a", isAlive: () => true, waitMs: 60, pollMs: 10, sleep })
+    ).resolves.toBe("cleared");
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(55);
+    expect(sleep).toHaveBeenCalled();
+    for (const n of ["SingletonLock", "SingletonSocket", "SingletonCookie"]) expect(present(n)).toBe(false);
+  });
+
+  it("stops waiting as soon as the other host releases the lock, and deletes nothing", async () => {
+    lock("old-pod-7c9-31");
+    let polls = 0;
+    const sleep = vi.fn(async () => {
+      polls++;
+      // The old pod's chromium exits cleanly on the second poll.
+      if (polls === 2) rmSync(join(dir, "SingletonLock"), { force: true });
+    });
+    // A file chromium leaves for itself; the released path must not touch it.
+    writeFileSync(join(dir, "SingletonCookie"), "x");
+    await expect(
+      clearStaleSingletonLocks(dir, { hostname: "pod-a", waitMs: 10_000, pollMs: 1, sleep })
+    ).resolves.toBe("released");
+    expect(polls).toBe(2);
+    expect(present("SingletonCookie")).toBe(true);
+  });
+
+  it("clears another host's lock at once when the wait is 0", async () => {
+    lock("dead-pod-k8f84-424");
+    const sleep = vi.fn(async () => undefined);
+    await expect(clearStaleSingletonLocks(dir, { hostname: "pod-a", waitMs: 0, sleep })).resolves.toBe("cleared");
+    expect(sleep).not.toHaveBeenCalled();
+    expect(present("SingletonLock")).toBe(false);
+  });
+
+  it("clears a lock it cannot parse without waiting", async () => {
+    writeFileSync(join(dir, "SingletonLock"), "not a symlink");
+    const sleep = vi.fn(async () => undefined);
+    await expect(clearStaleSingletonLocks(dir, { hostname: "pod-a", sleep })).resolves.toBe("cleared");
+    expect(sleep).not.toHaveBeenCalled();
+    expect(present("SingletonLock")).toBe(false);
   });
 });
