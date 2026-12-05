@@ -5,6 +5,7 @@ import { clearApiKey } from "../auth/users";
 import { effectiveStatus, setUserStatus, type UserStatus } from "../auth/user-status";
 import { ACCOUNT_ACTIVATE } from "../approvals/kinds";
 import { closeOpenForSubject } from "../approvals/store";
+import { countDelegatedSpaces } from "../spaces/store";
 import type { AdminActor } from "../api/admin-scope";
 
 export interface AdminUserRow {
@@ -25,8 +26,30 @@ export type UserActionResult =
   | { ok: false; status: 400 | 404; error: "user_not_found" | "cannot_disable_self" | "cannot_disable_admin" };
 
 // Explicit columns, never SELECT *: api_key_hash, api_key_sha and api_key_enc
-// live on this table and must not reach a response.
-//
+// live on this table and must not reach a response. One select and one mapper
+// serve both the list and the per-user page, so the two cannot drift.
+const USER_ROW_SELECT = `SELECT u.id, u.email, u.created_at, u.disabled_at, u.status,
+            CASE WHEN u.api_key_hash IS NOT NULL THEN 1 ELSE 0 END AS has_api_key,
+            (SELECT COUNT(DISTINCT c.integration) FROM connections c WHERE c.user_id = u.id) AS connection_count,
+            (SELECT COUNT(*) FROM custom_apps a WHERE a.user_id = u.id) AS custom_app_count,
+            (SELECT MAX(l.created_at) FROM audit_log l WHERE l.user_id = u.id) AS last_activity
+       FROM users u`;
+
+function mapUserRow(r: Record<string, unknown>): AdminUserRow {
+  const orNull = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+  return {
+    id: String(r.id),
+    email: (r.email as string | null) ?? null,
+    created_at: Number(r.created_at),
+    status: effectiveStatus({ status: (r.status as string | null) ?? null, disabled_at: orNull(r.disabled_at) }),
+    disabled_at: orNull(r.disabled_at),
+    has_api_key: Number(r.has_api_key) === 1,
+    connection_count: Number(r.connection_count),
+    custom_app_count: Number(r.custom_app_count),
+    last_activity: orNull(r.last_activity),
+  };
+}
+
 // Pending users sort after everyone else, so a burst of sign-ups cannot push
 // the established users off the list (the approvals queue is where they are
 // worked). `status` narrows the list: "pending", "active" or "disabled".
@@ -43,33 +66,50 @@ export async function listUsers(
           ? "WHERE u.status = 'active' AND u.disabled_at IS NULL"
           : "";
   const rows = await db.all<Record<string, unknown>>(
-    `SELECT u.id, u.email, u.created_at, u.disabled_at, u.status,
-            CASE WHEN u.api_key_hash IS NOT NULL THEN 1 ELSE 0 END AS has_api_key,
-            (SELECT COUNT(DISTINCT c.integration) FROM connections c WHERE c.user_id = u.id) AS connection_count,
-            (SELECT COUNT(*) FROM custom_apps a WHERE a.user_id = u.id) AS custom_app_count,
-            (SELECT MAX(l.created_at) FROM audit_log l WHERE l.user_id = u.id) AS last_activity
-       FROM users u
+    `${USER_ROW_SELECT}
       ${filter}
       ORDER BY CASE WHEN u.status = 'pending' THEN 1 ELSE 0 END, u.created_at DESC, u.id DESC
       LIMIT ?`,
     [limit]
   );
   const count = await db.get<{ n: number | string }>("SELECT COUNT(*) AS n FROM users");
-  const orNull = (v: unknown) => (v === null || v === undefined ? null : Number(v));
+  return { users: rows.map(mapUserRow), total: Number(count?.n ?? 0) };
+}
+
+export interface AdminUserDetail extends AdminUserRow {
+  spaces_owned: number;
+  /** Spaces whose stored access_mode is 'owner' (suspended ones included). */
+  delegated_spaces: number;
+  /** Which sign-in the account is linked to. The subject id itself is never returned. */
+  provider: "google" | "keycloak" | null;
+  /** Epoch ms of the last identity sync, as stored. */
+  identity_synced_at: number | null;
+}
+
+/** One user: the same fields as a list row plus the page header facts. Null when there is no such user. */
+export async function getUserDetail(id: string): Promise<AdminUserDetail | null> {
+  const row = await db.get<Record<string, unknown>>(`${USER_ROW_SELECT} WHERE u.id = ?`, [id]);
+  if (!row) return null;
+  const extra = await db.get<Record<string, unknown>>(
+    `SELECT CASE WHEN keycloak_sub IS NOT NULL THEN 1 ELSE 0 END AS has_keycloak,
+            CASE WHEN google_sub IS NOT NULL THEN 1 ELSE 0 END AS has_google,
+            identity_synced_at
+       FROM users WHERE id = ?`,
+    [id]
+  );
+  const owned = await db.get<{ n: number | string }>("SELECT COUNT(*) AS n FROM spaces WHERE owner_id = ?", [id]);
+  const synced = extra?.identity_synced_at;
   return {
-    users: rows.map((r) => ({
-      id: String(r.id),
-      email: (r.email as string | null) ?? null,
-      created_at: Number(r.created_at),
-      status: effectiveStatus({ status: (r.status as string | null) ?? null, disabled_at: orNull(r.disabled_at) }),
-      disabled_at: orNull(r.disabled_at),
-      has_api_key: Number(r.has_api_key) === 1,
-      connection_count: Number(r.connection_count),
-      custom_app_count: Number(r.custom_app_count),
-      last_activity: orNull(r.last_activity),
-    })),
-    total: Number(count?.n ?? 0),
+    ...mapUserRow(row),
+    spaces_owned: Number(owned?.n ?? 0),
+    delegated_spaces: await countDelegatedSpaces(id),
+    provider: Number(extra?.has_keycloak) === 1 ? "keycloak" : Number(extra?.has_google) === 1 ? "google" : null,
+    identity_synced_at: synced === null || synced === undefined ? null : Number(synced),
   };
+}
+
+export async function userExists(id: string): Promise<boolean> {
+  return (await db.get<{ id: string }>("SELECT id FROM users WHERE id = ?", [id])) !== undefined;
 }
 
 type Target = { id: string; email: string | null };

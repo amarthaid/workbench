@@ -49,6 +49,7 @@ export function registerAdminApprovalRoutes(scope: FastifyInstance): void {
       items: rows.map(({ request: r, requesterEmail }) => ({
         id: r.id,
         kind: r.kind,
+        requester_id: r.requesterId,
         requester_email: requesterEmail,
         message: r.message,
         created_at: r.createdAt,

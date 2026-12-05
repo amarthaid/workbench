@@ -11,6 +11,7 @@ import IdentityTab from "../components/admin/IdentityTab";
 import OverviewTab from "../components/admin/OverviewTab";
 import SpacesTab from "../components/admin/SpacesTab";
 import ProfilesCard from "../components/admin/ProfilesCard";
+import UserPage, { isUserTab } from "../components/admin/UserPage";
 import UsersTab from "../components/admin/UsersTab";
 import VaultTab from "../components/admin/VaultTab";
 
@@ -37,9 +38,15 @@ export default function Admin() {
   const section = useParams()["*"] || "overview";
   const navigate = useNavigate();
   const waiting = usePendingAccountRequests();
-  const current = TABS.find((t) => t.id === section);
+  // /admin/users/:id[/tab] is one user's page: the Users tab stays selected and
+  // its body is the page. It is not a tab of its own.
+  const userRoute = /^users\/([^/]+)(?:\/([^/]+))?$/.exec(section);
+  const current = TABS.find((t) => t.id === (userRoute ? "users" : section));
   // An unknown section is a mistyped URL, not a page.
   if (!current) return <Navigate to="/admin" replace />;
+  if (userRoute?.[2] && !isUserTab(userRoute[2])) {
+    return <Navigate to={`/admin/users/${userRoute[1]}`} replace />;
+  }
   const { Body } = current;
   return (
     <>
@@ -55,7 +62,15 @@ export default function Admin() {
         }
       />
       <div className="wb-section-gap" role="tabpanel" aria-label={current.label}>
-        <Body />
+        {userRoute ? (
+          <UserPage
+            key={userRoute[1]}
+            id={decodeURIComponent(userRoute[1])}
+            tab={userRoute[2] && isUserTab(userRoute[2]) ? userRoute[2] : "overview"}
+          />
+        ) : (
+          <Body />
+        )}
       </div>
     </>
   );

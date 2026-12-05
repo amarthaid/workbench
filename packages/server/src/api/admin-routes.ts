@@ -4,8 +4,8 @@ import { db } from "../db";
 import { activeProfiles, profileDirName, profilesBaseDir } from "../auth/profile-chromium";
 import { adminScope, adminActor } from "./admin-scope";
 import { registerAdminApprovalRoutes } from "../approvals/routes";
-import { listUsers, disableUser, enableUser, revokeUserKey } from "../admin/users";
-import { searchAdminSpaces, listAdminSpaces } from "../admin/spaces";
+import { listUsers, getUserDetail, userExists, disableUser, enableUser, revokeUserKey } from "../admin/users";
+import { searchAdminSpaces, listAdminSpaces, listUserSpaces } from "../admin/spaces";
 import { getUserPermissions, grantPermission, resetPermission } from "../admin/permissions";
 import {
   getUserIdentity,
@@ -23,7 +23,7 @@ import {
 } from "../admin/config";
 import { getInstanceInfo } from "../admin/instance";
 import { adminActivity, adminActivityPayload } from "../admin/activity";
-import { getConnectionStats } from "../admin/connections";
+import { getConnectionStats, getUserConnections } from "../admin/connections";
 import { listAllCustomApps } from "../admin/custom-apps";
 import { listBrowserProfiles } from "../admin/profiles";
 import { getUsageStats, getTopTools } from "../admin/stats";
@@ -61,6 +61,19 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
     scope.get("/users", async (request) => {
       const { status } = request.query as { status?: string };
       return listUsers(500, status === "pending" || status === "active" || status === "disabled" ? status : undefined);
+    });
+    scope.get<{ Params: { id: string } }>("/users/:id", async (request, reply) => {
+      const user = await getUserDetail(request.params.id);
+      if (!user) return reply.status(404).send({ error: "user_not_found" });
+      return user;
+    });
+    scope.get<{ Params: { id: string } }>("/users/:id/connections", async (request, reply) => {
+      if (!(await userExists(request.params.id))) return reply.status(404).send({ error: "user_not_found" });
+      return { connections: await getUserConnections(request.params.id) };
+    });
+    scope.get<{ Params: { id: string } }>("/users/:id/spaces", async (request, reply) => {
+      if (!(await userExists(request.params.id))) return reply.status(404).send({ error: "user_not_found" });
+      return listUserSpaces(request.params.id);
     });
     for (const [path, act] of [
       ["disable", disableUser],

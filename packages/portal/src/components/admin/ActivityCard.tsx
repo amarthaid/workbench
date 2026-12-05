@@ -33,11 +33,19 @@ function isDelegated(e: AdminActivityEvent): boolean {
   return !!e.actor_user_id && e.actor_user_id !== e.user_id;
 }
 
-export default function ActivityCard() {
+/**
+ * The admin activity table. With `userEmail` it is that one person's calls: the
+ * email is sent with every query, the User filter and column are hidden, and
+ * the rest of the filters stay.
+ */
+export default function ActivityCard({ userEmail }: { userEmail?: string } = {}) {
   const [filters, setFilters] = useState<AppliedFilters>(() => defaultFilters());
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
-  const opts = useMemo(() => ({ limit: PAGE_SIZE, ...filtersToOpts(filters, "admin") }), [filters]);
+  const opts = useMemo(
+    () => ({ limit: PAGE_SIZE, ...filtersToOpts(filters, "admin"), ...(userEmail ? { email: userEmail } : {}) }),
+    [filters, userEmail]
+  );
 
   const query = useInfiniteQuery({
     queryKey: ["admin", "activity", opts],
@@ -90,25 +98,29 @@ export default function ActivityCard() {
         spaceField={(slot) => (
           <SpaceCombobox source={{ kind: "remote" }} id={slot.id} value={slot.value} onChange={slot.onChange} />
         )}
-        partyField={{
-          kind: "user",
-          render: (slot) => <UserEmailCombobox id={slot.id} value={slot.value} onChange={slot.onChange} />,
-        }}
+        partyField={
+          userEmail
+            ? undefined
+            : {
+                kind: "user",
+                render: (slot) => <UserEmailCombobox id={slot.id} value={slot.value} onChange={slot.onChange} />,
+              }
+        }
       />
 
       <Box title="Activity">
-        <CardBody isLoading={query.isLoading} isError={query.isError} label="activity">
+        <CardBody isLoading={query.isLoading} isError={query.isError} label="activity" skeleton={!!userEmail}>
           {!stored ? (
             <EmptyState message={UNSTORED_MESSAGE} />
           ) : events.length === 0 ? (
-            <EmptyState message="No tool calls recorded yet." />
+            <EmptyState message={userEmail ? "No tool calls in this period." : "No tool calls recorded yet."} />
           ) : (
             <DataTable
-              caption="Tool calls across all users"
+              caption={userEmail ? `Tool calls by ${userEmail}` : "Tool calls across all users"}
               head={
                 <tr>
                   <th scope="col">Time</th>
-                  <th scope="col">User</th>
+                  <th scope="col">{userEmail ? "Origin" : "User"}</th>
                   <th scope="col">App</th>
                   <th scope="col">Tool</th>
                   <th scope="col">Duration</th>
@@ -122,10 +134,14 @@ export default function ActivityCard() {
                 return (
                   <tr key={e.id} {...activityRowProps(e.id, selectedId, setSelectedId)}>
                     <td className="wb-cell-time">{dayLabel(e.created_at)} {timeLabel(e.created_at)}</td>
-                    <td>
-                      {e.user_email ?? "—"}
-                      <RequestOrigin event={e} />
-                    </td>
+                    {userEmail ? (
+                      <td><RequestOrigin event={e} /></td>
+                    ) : (
+                      <td>
+                        {e.user_email ?? "—"}
+                        <RequestOrigin event={e} />
+                      </td>
+                    )}
                     <td>{app}</td>
                     <td>
                       <code className="wb-mono">{e.tool ?? "—"}</code>

@@ -322,8 +322,8 @@ describe("/api/admin/approvals (account.activate, behind the admin gate)", () =>
     const first = (await app.inject({ method: "GET", url: "/api/admin/approvals?limit=2", headers: admin() })).json();
     expect(first.pending_total).toBe(3);
     expect(first.items).toEqual([
-      { id: "req-u-n3", kind: "account.activate", requester_email: "n3@example.com", message: "let me in", created_at: 300 },
-      { id: "req-u-n2", kind: "account.activate", requester_email: "n2@example.com", message: "let me in", created_at: 200 },
+      { id: "req-u-n3", kind: "account.activate", requester_id: "u-n3", requester_email: "n3@example.com", message: "let me in", created_at: 300 },
+      { id: "req-u-n2", kind: "account.activate", requester_id: "u-n2", requester_email: "n2@example.com", message: "let me in", created_at: 200 },
     ]);
     expect(typeof first.next_cursor).toBe("string");
     const second = (await app.inject({ method: "GET", url: `/api/admin/approvals?limit=2&cursor=${first.next_cursor}`, headers: admin() })).json();
