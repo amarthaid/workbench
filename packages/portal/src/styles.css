@@ -2381,6 +2381,7 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .space-review { display: grid; gap: var(--s-8); }
 .space-review-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--s-8);
   min-width: 0;
   padding: var(--s-12);
@@ -2411,8 +2412,11 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .space-review-flags { margin: 0; padding: var(--s-8) var(--s-12); list-style: none; display: grid; gap: var(--s-2); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn); font-size: 12px; }
 .space-review-json {
   margin: 0;
-  max-height: 240px;
-  padding: var(--s-8) var(--s-12);
+  /* Bounded, and scrolling inside itself (.wb-scroll); the bottom padding keeps the last line clear of the edge. */
+  max-height: min(320px, 50vh);
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--s-8) var(--s-12) var(--s-16);
   border-radius: var(--radius);
   background: var(--bg-sunk);
   font-family: var(--mono);
@@ -2480,6 +2484,20 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .wb-identity-row { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: var(--s-8); align-items: start; padding: var(--s-8) var(--s-16); }
 .wb-identity-row .ui-field-label { padding-top: var(--s-8); }
 .wb-identity-cell { display: grid; gap: var(--s-4); min-width: 0; }
+/* The single-select for an attribute with allowed values: the field's own border, radius and padding, with a chevron
+   drawn from the text token instead of the native arrow. */
+.wb-identity-cell select.ui-input {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: var(--s-32);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-3) 50%),
+    linear-gradient(135deg, var(--text-3) 50%, transparent 50%);
+  background-position: calc(100% - 17px) 50%, calc(100% - 12px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  cursor: pointer;
+}
 .wb-identity-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--s-8); padding: var(--s-8) var(--s-16); }
 .wb-attr-form { display: grid; gap: var(--s-12); }
 .wb-attr-spaces { margin: var(--s-4) 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: var(--s-4); }

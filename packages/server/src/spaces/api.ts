@@ -30,7 +30,7 @@ import { buildViewerIdentity, identityStale } from "../identity/viewer";
 import { precheckAction, runAction } from "./actions/run";
 import { runCanary, type CanaryReport } from "./actions/canary";
 import { normaliseEmail } from "../identity/viewer";
-import { referencesIdentityAttributes } from "./actions/refs";
+import { referencedViewerPaths, referencesIdentityAttributes } from "./actions/refs";
 import { validateSpaceActions } from "./actions/wiring";
 import type { ActionDef, Executor } from "./actions/types";
 import { can } from "../permissions/store";
@@ -114,7 +114,18 @@ interface ErrorBody {
   action?: string;
   param?: string;
   // CANARY_FAILED: the actions that returned rows for a viewer who does not exist.
-  actions?: Array<{ action: string; rows: number }>;
+  // CANARY_UNCHECKED: the actions the canary could not check, with the reason.
+  actions?: Array<{ action: string; rows: number } | { action: string; reason: string }>;
+}
+
+/** The viewer values the preview shows: only what the action references. */
+function previewViewer(def: ActionDef, identity: { email: string | null; groups: string[]; attrs: Record<string, string | string[]> }) {
+  const paths = referencedViewerPaths(def);
+  const attrs: Record<string, string | string[]> = {};
+  for (const p of paths) {
+    if (p.startsWith("attrs.") && Object.hasOwn(identity.attrs, p.slice(6))) attrs[p.slice(6)] = identity.attrs[p.slice(6)];
+  }
+  return { email: identity.email, ...(paths.includes("groups") ? { groups: identity.groups } : {}), attrs };
 }
 
 function fail(reply: FastifyReply, status: number, body: ErrorBody) {
@@ -709,7 +720,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
 
       scope.patch<{
         Params: { name: string };
-        Body: { visibility?: unknown; add_users?: unknown; remove_users?: unknown; delegate_access?: unknown; tools_hash?: unknown };
+        Body: { visibility?: unknown; add_users?: unknown; remove_users?: unknown; delegate_access?: unknown; tools_hash?: unknown; canary_ack?: unknown };
       }>("/:name/sharing", async (request, reply) => {
         const viewer = viewerOf(request);
         const space = await openable(request.params.name, viewer);
@@ -723,6 +734,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           remove_users?: unknown;
           delegate_access?: unknown;
           tools_hash?: unknown;
+          canary_ack?: unknown;
         };
 
         let visibility: Visibility = space.visibility;
@@ -751,6 +763,11 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         if (body.tools_hash !== undefined && typeof body.tools_hash !== "string") {
           return fail(reply, 400, { code: "INVALID_ARGS", message: "tools_hash must be a string" });
         }
+        // The owner's acknowledgement of actions the canary could not check.
+        if (body.canary_ack !== undefined && (!Array.isArray(body.canary_ack) || !body.canary_ack.every((x) => typeof x === "string"))) {
+          return fail(reply, 400, { code: "INVALID_ARGS", message: "canary_ack must be a list of action names." });
+        }
+        const canaryAck = (body.canary_ack as string[] | undefined) ?? [];
         const delegate = body.delegate_access as boolean | undefined;
         const reviewedHash = body.tools_hash as string | undefined;
         if (delegate === true && reviewedHash === undefined) {
@@ -819,6 +836,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         // does not exist, on the owner's own access. Rows mean the query does not
         // restrict to the viewer. Runs after every other check and before the write.
         let canary: Pick<CanaryReport, "checked" | "unchecked"> | undefined;
+        let acked: string[] = [];
         if (reconfirm) {
           const report = await runCanary(space, viewer.userId);
           if (report.failed.length > 0) {
@@ -828,7 +846,18 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
               actions: report.failed,
             });
           }
+          // An action that could not be checked is not a pass: the owner must
+          // acknowledge each one by name. A failure is never overridable.
+          const ackSet = new Set(canaryAck);
+          if (report.unchecked.some((u) => !ackSet.has(u.action))) {
+            return fail(reply, 409, {
+              code: "CANARY_UNCHECKED",
+              message: `These actions could not be checked: ${report.unchecked.map((u) => u.action).join(", ")}. Review them and confirm to enable anyway.`,
+              actions: report.unchecked,
+            });
+          }
           canary = { checked: report.checked, unchecked: report.unchecked };
+          acked = report.unchecked.map((u) => u.action);
         }
         if (visibility !== space.visibility || reconfirm || modeOff || forcedOff) {
           const updated = await updateSpaceMeta(space.name, viewer.userId, {
@@ -848,7 +877,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           if (!updated) return fail(reply, 403, { code: "FORBIDDEN", message: "Only the owner can change who can open this Space." });
           current = updated.space;
           if (reconfirm) {
-            await recordDelegationChange(current, viewer.userId, "on");
+            await recordDelegationChange(current, viewer.userId, "on", undefined, acked);
           } else if (updated.modeReset) {
             if (forcedOff) {
               await recordDelegationChange(current, viewer.userId, "off", "audience widened without permission");
@@ -1137,6 +1166,13 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         }
         const actionName = body.action;
 
+        // 3a. The viewer's rate limit, before the action is looked up: an
+        // unknown name costs a token like any other call.
+        const bucket = takeToken(viewer.userId, space.name);
+        if (!bucket.ok) {
+          return fail(reply, 429, { code: "RATE_LIMITED", message: "Too many calls. Try again shortly.", retryAfterMs: bucket.retryAfterMs, action: actionName });
+        }
+
         // 3. The action exists (the same answer for an unknown name and for a
         // Space without actions), and so does its tool.
         const def: ActionDef | undefined =
@@ -1150,10 +1186,6 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           return fail(reply, 404, { code: "TOOL_UNAVAILABLE", message: `${toolName} is not available.`, tool: toolName, action: actionName });
         }
         const ctxExtra = { action: actionName };
-
-        // 4. The viewer's rate limit.
-        const limited = viewerRateRefusal(reply, viewer.userId, space, tool.integration, toolName, ctxExtra);
-        if (limited) return limited;
 
         // 5. Delegation (non-owner viewers only).
         const { delegation, actor } = await delegationOf(space, viewer.userId);
@@ -1171,7 +1203,8 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         // 6. The viewer's identity. Provider-sourced groups and attributes can
         // be stale; only an action that reads them cares.
         const identity = await buildViewerIdentity(viewer.userId);
-        const denied = { code: "ACTION_DENIED", message: "This action is not available.", integration: tool.integration, tool: toolName, ...ctxExtra };
+        // One body for every ACTION_DENIED (unknown action, `when`, no identity): no integration or tool.
+        const denied = { code: "ACTION_DENIED", message: "This action is not available.", ...ctxExtra };
         if (!identity) return refuse(403, denied);
         if (referencesIdentityAttributes(def) && identityStale(identity)) {
           return refuse(401, {
@@ -1187,6 +1220,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         // asked of the viewer: a viewer who fails `when` never sees a prompt.
         const pre = precheckAction(def, { viewer: identity, params: body.params === undefined ? {} : body.params, tool });
         if (!pre.ok) {
+          if (pre.code === "ACTION_DENIED") return refuse(pre.status, denied);
           return refuse(pre.status, {
             code: pre.code,
             message: pre.message,
@@ -1273,8 +1307,10 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         }
         const actionName = body.action;
         const email = normaliseEmail(body.as);
-        const target = email ? await db.get<{ id: string }>("SELECT id FROM users WHERE lower(trim(email)) = ?", [email]) : undefined;
-        if (!target) return fail(reply, 404, { code: "USER_NOT_FOUND", message: "No user has that email." });
+        const target = email ? await db.get<{ id: string; email: string | null }>("SELECT id, email FROM users WHERE lower(trim(email)) = ?", [email]) : undefined;
+        // The same answer for an unknown email and for someone who cannot open the Space.
+        const noOne = () => fail(reply, 404, { code: "USER_NOT_FOUND", message: "No one with that email can open this Space." });
+        if (!target || !(await canView(space, { userId: target.id, email: target.email }))) return noOne();
         const def: ActionDef | undefined =
           space.actions && Object.prototype.hasOwnProperty.call(space.actions, actionName) ? space.actions[actionName] : undefined;
         if (!def) return fail(reply, 404, { code: "ACTION_NOT_FOUND", message: "This Space has no action with that name.", action: actionName });
@@ -1289,7 +1325,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const limited = viewerRateRefusal(reply, viewer.userId, space, tool.integration, toolName, { action: actionName });
         if (limited) return limited;
         const identity = await buildViewerIdentity(target.id);
-        if (!identity) return fail(reply, 404, { code: "USER_NOT_FOUND", message: "No user has that email." });
+        if (!identity) return noOne();
 
         const ownerAccount = await viewerAccountOrRefusal(reply, viewer.userId, tool.integration, toolName, { action: actionName });
         if ("reply" in ownerAccount) return ownerAccount.reply;
@@ -1324,7 +1360,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
             : { ok: false, code: outcome.code, message: outcome.message, ...(outcome.param !== undefined ? { param: outcome.param } : {}) },
           ...(outcome.ok && outcome.stats ? { stats: outcome.stats } : {}),
           ...(outcome.ok && outcome.compared ? { compared: outcome.compared } : {}),
-          viewer: { email: identity.email, groups: identity.groups, attrs: identity.attrs },
+          viewer: previewViewer(def, identity),
         };
       });
 

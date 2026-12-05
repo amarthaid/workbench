@@ -327,6 +327,32 @@ describe("POST /:name/action", () => {
     expect((await action("u2", { action: "my_rows" }, "s2")).json().code).toBe("ACTION_DENIED");
   });
 
+  it("an unknown action and a `when` denial have byte-identical bodies, with no integration or tool", async () => {
+    await consent("u2");
+    const unknown = await action("u2", { action: "wipe_nope" });
+    const gated = await action("u2", { action: "wipe", params: { id: "x1" } });
+    expect(unknown.statusCode).toBe(403);
+    expect(gated.statusCode).toBe(403);
+    const a = unknown.json();
+    const b = gated.json();
+    expect(Object.keys(a).sort()).toEqual(["action", "code", "message"]);
+    expect(Object.keys(b).sort()).toEqual(["action", "code", "message"]);
+    expect({ ...b, action: "x" }).toEqual({ ...a, action: "x" });
+    // Same shape with the same action name too.
+    expect(a).toEqual({ code: "ACTION_DENIED", message: "This action is not available.", action: "wipe_nope" });
+    expect(b).toEqual({ code: "ACTION_DENIED", message: "This action is not available.", action: "wipe" });
+  });
+
+  it("takes the rate limit token before the action lookup: an unknown action is limited too", async () => {
+    await consent("u2");
+    let last = await action("u2", { action: "nope" });
+    for (let i = 0; i < 70; i++) last = await action("u2", { action: "nope" });
+    expect(last.statusCode).toBe(429);
+    expect(last.json()).toMatchObject({ code: "RATE_LIMITED", action: "nope" });
+    expect(last.json().integration).toBeUndefined();
+    expect(last.json().tool).toBeUndefined();
+  });
+
   it("checks `when` before asking for confirmation: a viewer who fails it never sees a prompt", async () => {
     await consent("u2");
     await consent("u3");

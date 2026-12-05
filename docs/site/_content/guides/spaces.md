@@ -123,6 +123,13 @@ What each one does:
 - **`add_order`** appends one row. The page supplies only `total`, a number from 0 to 1,000,000. The id and the timestamp are generated, the email and the region come from the viewer, and the status is fixed to `open`. A viewer cannot write a row in someone else's name.
 - **`my_issues`** searches Jira with a query the owner wrote. The only variable part is the viewer's own `jira_account_id`, placed in the query as a quoted slot. `scope: "query"` says the restriction is in the query itself, which the server cannot prove, so enabling delegation runs a [canary](#turn-delegation-on).
 
+Rules the validator enforces that are easy to trip over:
+
+- An action whose result has `rows` must state a `scope`, whatever the tool does (a tool with no effect label counts as a write). A `pick` result needs one when the tool only reads.
+- `fail_if` fails closed. A condition on a field the tool did not return counts as a match and the call fails with `UPSTREAM_ERROR`, so test a field the tool always returns, or use `exists` for an error field that is normally absent.
+- A template slot with `quote: "none"` may not sit directly after a `-` or another `{{marker}}`, or directly before another `{{marker}}`. `1 -{{n}}` with `-1` would read `1 --1`.
+- With `limit_arg` on a header (matrix) result, the header row counts towards the limit, because the tool counted it.
+
 The page:
 
 ```html
@@ -167,9 +174,13 @@ Only you can do this, and only in the portal (an agent cannot).
 
 1. Open the Space, **Menu > Sharing > Access**, and turn on **Delegate my access**.
 2. Read the review dialog. It lists every action: its name and description, the tool and its effect, the params, who may call it (`when`, in words), its scope, the full arguments with viewer values and template slots highlighted, and the columns it returns. It flags an action with no `when` (any viewer can call it), an `all_viewers` scope (everyone gets the same data), and a write with no `fail_if` check. It names the account each integration runs as. It also says that anyone who can edit the underlying data, here the spreadsheet, can re-assign a row to themselves.
-3. Confirm. For each `scope: "query"` read action, the server first runs it once as a viewer who does not exist, with random attribute values. If any row comes back, the query does not restrict rows to the viewer, and delegation stays off with `CANARY_FAILED` and the action's name. An action that errors during the check is reported as "could not be checked" and does not block.
+3. Confirm. For each `scope: "query"` read action, the server first runs it as a viewer who does not exist, with random attribute values: once for every combination of its enum and boolean values (at most 16 runs), and once with every optional param left out. If any row comes back, the query does not restrict rows to the viewer, and delegation stays off with `CANARY_FAILED` and the action's name. That cannot be overridden: fix the query.
 
-Before you confirm, use **Preview as** on a read action: pick a person (an email of an existing user) and run it with your own access and their identity. It shows what they would get, how many rows were scanned and kept, and, for a `result` scope, the first rows' compared values (the row's field next to the viewer's value). That makes a display name compared with an email obvious. Previews are audited.
+   An action the check could not complete (the integration returned an error, it timed out, it returns a single result, it has more than 16 combinations, or you need to choose a default account) is not a pass. Delegation stays off with `CANARY_UNCHECKED`, each such card says "Could not be checked" and why, and the confirm button becomes **Enable anyway**. Pressing it sends your acknowledgement of exactly those actions, and the audit log records it. The check as a whole stops after 60 seconds; actions it did not reach count as timed out.
+
+   A `query` action that also lets the page set a param inside the query carries the note "Viewers also control part of this query. Check that no value widens it."
+
+Before you confirm, use **Preview as** on a read action: pick a person who can open the Space (you, or someone it is shared with) and run it with your own access and their identity. An email nobody has, and the email of someone who cannot open the Space, get the same answer. It shows what they would get, how many rows were scanned and kept, and, for a `result` scope, the first rows' compared values (the row's field next to the viewer's value, with a "Differs" badge where the filter's own comparison did not match). That makes a display name compared with an email obvious. It shows only the identity values the action actually reads. Previews are audited.
 
 If you change the actions later, delegation pauses (viewers see **Shared access is off**) until you review and confirm again. A redeploy that restores the confirmed actions resumes it.
 
@@ -178,7 +189,7 @@ If you change the actions later, delegation pauses (viewers see **Shared access 
 A viewer approves the Space once, as for any Space, and the consent screen says the tools run with your access. After that:
 
 - Their calls to `workbench.action` run as you, but with their identity: only their rows, only the columns you chose.
-- An action they are not allowed to run, and an action that does not exist, give the same answer, `ACTION_DENIED`. A page cannot tell whether a group exists.
+- An action they are not allowed to run, and an action that does not exist, give the same answer, `ACTION_DENIED`, with a byte-identical body (no integration or tool name). A page cannot tell whether a group exists.
 - A viewer whose provider groups or attributes are older than `IDENTITY_MAX_AGE_HOURS` gets `REAUTH_REQUIRED` and must sign in again.
 - An action whose tool is set to Ask first asks them before it runs, naming the action.
 - A result that cannot be trusted is an error, never a partial answer: `RESULT_SHAPE`, `RESULT_TRUNCATED`, `RESULT_TOO_LARGE`, `UPSTREAM_ERROR`. Show them in the page.
@@ -218,7 +229,7 @@ workbench.route.syncHash(): () => void
 
 `openLink` asks the portal to open another workbench page (same tab by default) or an outside https link (new tab, only for hosts an admin allowed for links, `LINK_NOT_ALLOWED` for any other). Allowed links open at once. Call it from a click handler: without a recent click the portal shows an **Open link** button instead, and the call resolves `{ opened: false }` if the viewer cancels it. See [Opening links](../integrations/spaces.md#opening-links).
 
-Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `LINK_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Actions add `ACTIONS_ONLY`, `ACTION_DENIED`, `INVALID_PARAMS` (the message names the param), `REAUTH_REQUIRED`, `RESULT_SHAPE`, `RESULT_TRUNCATED` and `RESULT_TOO_LARGE`. Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
+Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`, plus `param` and `action` when the error names one. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `LINK_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Actions add `ACTIONS_ONLY`, `ACTION_DENIED`, `INVALID_PARAMS` (the message names the param), `REAUTH_REQUIRED`, `RESULT_SHAPE`, `RESULT_TRUNCATED` and `RESULT_TOO_LARGE`. Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
 
 ## Example: a PR timeline
 

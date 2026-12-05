@@ -3,7 +3,7 @@ import { MemoryRouter } from "react-router-dom";
 import { screen, within, fireEvent, waitFor } from "@testing-library/react";
 import { renderWithClient } from "../test-utils";
 import { SpaceDetailModal } from "./SpaceDetailModal";
-import { SpaceApiError, updateSpaceDetails, type SpaceSummary } from "../spaces-api";
+import { SpaceApiError, fetchSpace, updateSpaceDetails, type SpaceSummary } from "../spaces-api";
 
 vi.mock("../spaces-api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../spaces-api")>()),
@@ -258,5 +258,35 @@ describe("audience and delegation indicators", () => {
     open(space({ delegate_access: true, delegation_suspended: true }));
     const d = screen.getByRole("img", { name: "Delegated, paused" });
     expect(d).toHaveAttribute("title", "Delegation is paused until the owner confirms");
+  });
+});
+
+describe("SpaceDetailModal actions", () => {
+  const acts = [
+    { name: "my_orders", description: "Your orders", tool: "sheets_read", integration: "sheets", integrationName: "Sheets", effect: "read", flags: [] },
+    { name: "add_order", description: "Add an order", tool: "sheets_append", integration: "sheets", integrationName: "Sheets", effect: "write", flags: [] },
+  ];
+  const tools = [
+    { name: "sheets_read", integration: "sheets", integrationName: "Sheets", effect: "read", description: "Read" },
+    { name: "sheets_append", integration: "sheets", integrationName: "Sheets", effect: "write", description: "Append" },
+  ];
+
+  it("lists the actions, read only, instead of the raw tools, when the Space has actions", async () => {
+    vi.mocked(fetchSpace).mockResolvedValueOnce({ tools, users: [], has_actions: true, actions: acts } as never);
+    open(space({ mine: true }));
+    const section = await screen.findByRole("region", { name: "Actions" });
+    expect(within(section).getByText("my_orders")).toBeInTheDocument();
+    expect(within(section).getByText("add_order")).toBeInTheDocument();
+    expect(within(section).getByText("Your orders")).toBeInTheDocument();
+    // Read only: no approval control.
+    expect(within(section).queryByRole("radiogroup")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Tools" })).toBeNull();
+  });
+
+  it("keeps the tools accordion for a Space without actions", async () => {
+    vi.mocked(fetchSpace).mockResolvedValueOnce({ tools, users: [] } as never);
+    open(space({ mine: true }));
+    expect(await screen.findByRole("region", { name: "Tools" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Actions" })).toBeNull();
   });
 });

@@ -100,12 +100,35 @@ describe("ActionPreview", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("INVALID_PARAMS limit is too large (parameter limit)");
   });
 
+  it("the Differs badge follows the server's `matches`, not a string comparison", async () => {
+    await runWith({
+      outcome: { ok: true, body: { rows: [] } },
+      compared: [
+        // Different text, but the typed email comparison matched: no badge.
+        { field: "email", row_value: "Dev@Example.com ", viewer_value: "dev@example.com", matches: true },
+        // Same text, but the server says it did not match: badge.
+        { field: "region", row_value: "eu", viewer_value: "eu", matches: false },
+      ],
+      viewer,
+    });
+    const rows = within(screen.getByRole("table", { name: "Compared values" })).getAllByRole("row");
+    expect(rows[1]).not.toHaveTextContent("Differs");
+    expect(rows[2]).toHaveTextContent("Differs");
+  });
+
+  it("shows identity fields only as returned: no Groups line when the server sent none", async () => {
+    await runWith({ outcome: { ok: true, body: { rows: [] } }, viewer: { email: "qa@example.com", attrs: {} } });
+    expect(screen.getByText("Email")).toBeInTheDocument();
+    expect(screen.queryByText("Groups")).toBeNull();
+    expect(screen.queryByText("Attributes")).toBeNull();
+  });
+
   it("lists compared values and marks a mismatch", async () => {
     await runWith({
       outcome: { ok: true, body: { rows: [] } },
       compared: [
-        { field: "owner_email", row_value: "Dev Person", viewer_value: "qa@example.com" },
-        { field: "region", row_value: "eu", viewer_value: "eu" },
+        { field: "owner_email", row_value: "Dev Person", viewer_value: "qa@example.com", matches: false },
+        { field: "region", row_value: "eu", viewer_value: "eu", matches: true },
       ],
       viewer,
     });
@@ -124,6 +147,6 @@ describe("ActionPreview", () => {
     render(<ActionPreview spaceName="acme" action={action} />);
     fireEvent.change(screen.getByPlaceholderText("dev@example.com"), { target: { value: "nobody@example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "Run" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("No user has that email address.");
+    expect(await screen.findByRole("alert")).toHaveTextContent("No one with that email can open this Space.");
   });
 });

@@ -137,13 +137,19 @@ export function encodeActions(actions: Actions | null | undefined): string | nul
   return actions ? canonicalJson(actions) : null;
 }
 
+/**
+ * NULL is a Space without actions. A stored value that does not parse, or is
+ * not a plain object, decodes to {} (an actions Space with no actions), never
+ * null: the Space must not fall back to raw calls, and its contract hash
+ * changes so delegation stays suspended.
+ */
 function decodeActions(raw: string | null | undefined): Actions | null {
-  if (!raw) return null;
+  if (raw === null || raw === undefined) return null;
   try {
     const v: unknown = JSON.parse(raw);
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Actions) : null;
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Actions) : {};
   } catch {
-    return null;
+    return {};
   }
 }
 

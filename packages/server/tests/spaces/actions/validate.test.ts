@@ -141,6 +141,16 @@ describe("limits", () => {
     big.x.steps[0].args.range = "x".repeat(70_000);
     expect(errorsOf(big)[0].message).toMatch(/64 KiB/);
   });
+  it("64 KiB is measured again on the canonical output, after defaults are pinned", () => {
+    // Exactly at the limit as written; the pinned schema default (maxResults 10) pushes the canonical form over.
+    const mk = (n: number) => ({ x: { steps: [{ tool: "jira_search_issues", args: { jql: "x".repeat(n) } }], scope: "all_viewers", result: { pick: { k: "k" } } } });
+    const written = Buffer.byteLength(JSON.stringify(mk(0)), "utf8");
+    const a = mk(65_536 - written);
+    expect(Buffer.byteLength(JSON.stringify(a), "utf8")).toBe(65_536);
+    const r = validate(a);
+    expect(r.ok).toBe(false);
+    if (!r.ok) expect(r.errors[0].message).toMatch(/64 KiB/);
+  });
   it("names match [a-z][a-z0-9_]{0,39}", () => {
     expect(validate({ ok_name1: addOrder() }).ok).toBe(true);
     for (const n of ["Bad", "1a", "a-b", "a".repeat(41), "__proto__"]) {
@@ -359,6 +369,25 @@ describe("templates", () => {
     }
     expect(paths(tpl((t) => (t.slots.who.quote = "none")))).toContain("x.steps[0].args.jql.slots.who.quote");
   });
+  it("a quote none slot may not follow a '-' or another marker, nor be followed by another marker", () => {
+    const t = (text: string, slotsExtra: Record<string, unknown> = {}) => ({
+      x: {
+        params: { n: { type: "integer" }, m: { type: "integer" } },
+        steps: [{ tool: "jira_search_issues", args: { jql: { $template: text, slots: { n: { from: { $param: "n" }, quote: "none" }, ...slotsExtra } } } }],
+      },
+    });
+    const m = { m: { from: { $param: "m" }, quote: "none" } };
+    expect(validate(t("a = {{n}}")).ok).toBe(true);
+    expect(validate(t("a - {{n}} - b")).ok).toBe(true);
+    const dash = errorsOf(t("1 -{{n}}"));
+    expect(dash.map((e) => e.path)).toContain("x.steps[0].args.jql.slots.n.quote");
+    expect(dash[0].message).toMatch(/'-'|minus/i);
+    expect(paths(t("{{m}}{{n}}", m))).toContain("x.steps[0].args.jql.slots.n.quote");
+    expect(paths(t("{{n}}{{m}}", m))).toContain("x.steps[0].args.jql.slots.n.quote");
+    // A quoted slot next to a marker is fine.
+    const q = { m: { from: { $param: "m" }, quote: "double" } };
+    expect(validate(t("a {{n}} {{m}}", q)).ok).toBe(true);
+  });
   it("enum values that could never render are refused for slots", () => {
     const a = { x: { params: { p: { type: "enum", values: ["a'b"] } }, steps: [{ tool: "jira_search_issues", args: { jql: { $template: "n = {{s}}", slots: { s: { from: { $param: "p" }, quote: "double" } } } } }] } };
     expect(paths(a)).toContain("x.steps[0].args.jql.slots.s.from.$param");
@@ -372,6 +401,13 @@ describe("scope", () => {
   it("is required on a read action that returns data", () => {
     expect(paths(one((a) => delete a.scope, myOrders))).toContain("x.scope");
     expect(paths(one((a) => delete a.scope, myIssues))).toContain("x.scope");
+  });
+  it("is required for rows whatever the tool's effect, and for pick only on read tools", () => {
+    const rows = { rows: "r", fields: { a: "a" }, select: ["a"] };
+    const act = (tool: string, args: unknown, result: unknown) => ({ x: { steps: [{ tool, args }], result } });
+    expect(paths(act("unlabelled", { q: "a" }, rows))).toContain("x.scope");
+    expect(paths(act("jira_add_comment", { issueKey: "A-1", body: "b" }, rows))).toContain("x.scope");
+    expect(validate(act("unlabelled", { q: "a" }, { pick: { k: "k" } })).ok).toBe(true);
   });
   it("is not required without result, or on a write tool", () => {
     expect(validate({ x: { steps: [{ tool: "google_sheets_read", args: { spreadsheetId: "a", range: "b" } }] } }).ok).toBe(true);
@@ -430,6 +466,36 @@ describe("flags", () => {
   it("no_when when there is no when", () => {
     expect(flagsOf({ x: myOrders() }).x).not.toContain("no_when");
     expect(flagsOf({ x: myIssues() }).x).toContain("no_when");
+  });
+  it("param_in_query for a query action with a $param in its arguments or slots, in a stable order", () => {
+    expect(flagsOf({ x: myIssues() }).x).not.toContain("param_in_query");
+    const slot = one((a) => {
+      a.params = { p: { type: "integer" } };
+      a.steps[0].args.maxResults = { $param: "p" };
+      delete a.result.limit_arg;
+    }, myIssues);
+    expect(flagsOf(slot).x).toEqual(["no_when", "param_in_query"]);
+    const inSlot = one((a) => {
+      a.params = { p: { type: "enum", values: ["a", "b"] }, t: { type: "string", maxLength: 5 } };
+      a.steps[0].args.jql.$template += " AND x = {{p}}";
+      a.steps[0].args.jql.slots.p = { from: { $param: "p" }, quote: "double" };
+    }, myIssues);
+    expect(flagsOf(inSlot).x).toContain("param_in_query");
+    expect(flagsOf(inSlot).x).toEqual(["no_when", "param_in_query", "free_text"]);
+    const allv = one((a) => {
+      a.scope = "all_viewers";
+      a.params = { p: { type: "integer" } };
+      a.steps[0].args.maxResults = { $param: "p" };
+      delete a.result.limit_arg;
+    }, myIssues);
+    expect(flagsOf(allv).x).not.toContain("param_in_query");
+    const all = one((a) => {
+      a.params = { p: { type: "integer" }, s: { type: "string", maxLength: 5 } };
+      a.steps[0].args.maxResults = { $param: "p" };
+      delete a.result.limit_arg;
+    }, myIssues);
+    const f = flagsOf(all).x;
+    expect(f).toEqual(["no_when", "param_in_query", "free_text"]);
   });
   it("write_without_fail_if for write and destructive tools without fail_if, including unlabelled", () => {
     expect(flagsOf({ x: addOrder() }).x).toContain("write_without_fail_if");

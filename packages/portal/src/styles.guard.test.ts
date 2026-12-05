@@ -81,3 +81,30 @@ describe("shared list pieces", () => {
     expect(height(/\.ui-list-row\s*\{/)).toBe(height(/\.ui-list-skeleton-row\s*\{/) ?? height(/\.ui-list-row\s*\{/));
   });
 });
+
+describe("Space actions review and identity panel", () => {
+  const rule = (selector: string) =>
+    css
+      .split("}")
+      .filter((block) => block.split("{")[0].trim().split("\n").pop()!.trim() === selector)
+      .map((block) => block.split("{")[1] ?? "")
+      .join(";");
+
+  it("the expanded definition scrolls inside a bounded block with room under the last line", () => {
+    const json = rule(".space-review-json");
+    expect(json).toMatch(/max-height:\s*min\(/);
+    expect(json).toMatch(/padding:\s*var\(--s-8\) var\(--s-12\) var\(--s-16\)/);
+    expect(json).toMatch(/min-width:\s*0/);
+    expect(json).toMatch(/max-width:\s*100%/);
+    // The card is a one-column grid that may shrink, so a long line never pushes the card sideways.
+    expect(rule(".space-review-card")).toMatch(/grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  });
+
+  it("the identity panel's select has its own chevron instead of the native arrow", () => {
+    const sel = rule(".wb-identity-cell select.ui-input");
+    expect(sel).toMatch(/appearance:\s*none/);
+    expect(sel).toMatch(/linear-gradient/);
+    expect(sel).toMatch(/padding-right:/);
+    expect(sel).not.toMatch(/#[0-9a-f]{3,6}\b/i);
+  });
+});

@@ -8,6 +8,7 @@ import {
   SpaceApiError,
   fetchSpace,
   updateSpaceSharing,
+  type SpaceCanaryAction,
   type SpaceCanaryResult,
   type SpaceDetail,
   type SpaceSharing,
@@ -19,6 +20,7 @@ import { OpenRequests } from "./SpaceRequestList";
 import { RunsAsLines } from "./RunsAs";
 import { ActionList } from "./ActionList";
 import { ACTIONS_NEEDED, ActionReview } from "./ActionReview";
+import { describeUnchecked } from "./action-words";
 
 /** Tools a viewer's call would run without asking: delegable, not a read, set to Always allow. */
 function runsWithoutAsking(tools: SpaceDetail["tools"]): number {
@@ -180,7 +182,9 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
   const [latest, setLatest] = useState<SpaceDetail>(space);
   const [step, setStep] = useState<"edit" | "confirm" | "done">("edit");
   // CANARY_FAILED: actions whose query does not restrict rows to the viewer.
-  const [canaryFailures, setCanaryFailures] = useState<Array<{ action: string; rows: number }> | null>(null);
+  const [canaryFailures, setCanaryFailures] = useState<SpaceCanaryAction[] | null>(null);
+  // CANARY_UNCHECKED: actions the canary could not check. The owner may enable anyway.
+  const [canaryUnchecked, setCanaryUnchecked] = useState<SpaceCanaryAction[] | null>(null);
   // What the canary checked, shown once delegation is on.
   const [canaryResult, setCanaryResult] = useState<SpaceCanaryResult | null>(null);
   const [serverNeedsActions, setServerNeedsActions] = useState(false);
@@ -254,7 +258,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
     if (v === "private") setDelegate(false);
   };
 
-  const submit = async (confirmDelegation: boolean) => {
+  const submit = async (confirmDelegation: boolean, canaryAck?: string[]) => {
     if (confirmDelegation && !latest.tools_hash) {
       // Never confirm a list without its hash: the server would refuse it, and
       // an empty hash must not be what is sent.
@@ -270,7 +274,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
       ...(add_users.length ? { add_users } : {}),
       ...(remove_users.length ? { remove_users } : {}),
       ...(confirmDelegation
-        ? { delegate_access: true, tools_hash: latest.tools_hash }
+        ? { delegate_access: true, tools_hash: latest.tools_hash, ...(canaryAck ? { canary_ack: canaryAck } : {}) }
         : wasOn && !delegate
           ? { delegate_access: false }
           : {}),
@@ -279,6 +283,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
     setSaveError(null);
     setSaveFix(null);
     setCanaryFailures(null);
+    setCanaryUnchecked(null);
     try {
       const saved = await updateSpaceSharing(space.name, change);
       onSaved(saved);
@@ -295,6 +300,11 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
         // Delegation stays off: show which actions leak rows, on their cards.
         setCanaryFailures(e.actions ?? []);
         setSaveError("Delegation was not turned on. Some actions return rows to people they should not.");
+        setStep("confirm");
+      } else if (e instanceof SpaceApiError && e.code === "CANARY_UNCHECKED") {
+        // Delegation stays off until the owner acknowledges each action that could not be checked.
+        setCanaryUnchecked(e.actions ?? []);
+        setSaveError("Delegation was not turned on. Some actions could not be checked.");
         setStep("confirm");
       } else if (e instanceof SpaceApiError && e.code === "ACTIONS_REQUIRED") {
         setServerNeedsActions(true);
@@ -360,7 +370,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
           {canaryResult.unchecked.length > 0 && (
             <ul className="space-review-flags" aria-label="Not checked">
               {canaryResult.unchecked.map((u) => (
-                <li key={u.action}>Could not check: {u.action} ({u.reason})</li>
+                <li key={u.action}>Could not check: {u.action} ({describeUnchecked(u.reason)})</li>
               ))}
             </ul>
           )}
@@ -389,8 +399,12 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
         footer={
           <>
             <Button variant="outline" onClick={() => setStep("edit")} disabled={busy}>Back</Button>
-            <Button variant="danger" onClick={() => void submit(true)} disabled={busy}>
-              {busy ? "Saving..." : "Delegate access"}
+            <Button
+              variant="danger"
+              onClick={() => void submit(true, canaryUnchecked ? canaryUnchecked.map((u) => u.action) : undefined)}
+              disabled={busy}
+            >
+              {busy ? "Saving..." : canaryUnchecked ? "Enable anyway" : "Delegate access"}
             </Button>
           </>
         }
@@ -399,7 +413,12 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
           <p>{audience}</p>
           <p className="space-warn-title">{hasActions ? LENT_ACTIONS : LENT}</p>
           {hasActions ? (
-            <ActionReview spaceName={space.name} actions={latest.actions ?? []} failures={canaryFailures ?? undefined} />
+            <ActionReview
+              spaceName={space.name}
+              actions={latest.actions ?? []}
+              failures={canaryFailures ?? undefined}
+              unchecked={canaryUnchecked ?? undefined}
+            />
           ) : (
             <SpaceToolList tools={latest.tools} delegation />
           )}

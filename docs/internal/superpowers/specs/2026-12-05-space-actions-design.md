@@ -79,7 +79,8 @@ Stated, not held:
   dialog are the checks.
 - **`fail_if` and `limit_arg` are author-declared.** A tool that reports an
   error inside a 200 body, or truncates without a limit argument, needs them.
-  A forgotten one gives a partial answer, never an unfiltered one.
+  A forgotten one gives a partial answer, never an unfiltered one. `fail_if`
+  fails closed: an operand it cannot read counts as a match.
 - **Identity can be stale** up to `IDENTITY_MAX_AGE_HOURS` for
   provider-sourced groups and attributes.
 
@@ -301,8 +302,11 @@ every slot a marker.
   a quote, backslash, brace, percent sign, parenthesis or whitespace it did not
   get from the owner.
 - `quote` is `single`, `double` or `none`. `none` is allowed only for
-  `integer`, `number`, `boolean`, and enum values without a space. Wrapping in
-  quotes is all the encoding there is, which is why it is dialect-independent.
+  `integer`, `number`, `boolean`, and enum values without a space. A `none`
+  slot may not directly follow a `-` or another `{{marker}}`, nor be directly
+  followed by another `{{marker}}` (`1 -{{n}}` with -1 would read `1 --1`).
+  Wrapping in quotes is all the encoding there is, which is why it is
+  dialect-independent.
 - One pass: a rendered value is never scanned for markers again.
 
 ### Text sinks
@@ -366,8 +370,8 @@ Rows:
 | `fields` | object mode: output name to dot path inside each row, or `{ path, type }`. A missing path is a missing value. |
 | `where` | condition; rows that fail are dropped silently. |
 | `select` | required. The only columns returned. |
-| `limit_arg` | names a top-level argument that holds a literal positive integer. If the row count reaches it, the call fails with `RESULT_TRUNCATED`. |
-| `fail_if` | list of conditions over `$result`; any true one fails the call with `UPSTREAM_ERROR`. |
+| `limit_arg` | names a top-level argument that holds a literal positive integer. If the raw array length reaches it, the call fails with `RESULT_TRUNCATED`. In matrix (header) mode the header row counts, because the tool counted it. |
+| `fail_if` | list of conditions over `$result`; any true one fails the call with `UPSTREAM_ERROR`. It fails closed: a missing, null or unparseable operand counts as a match (the call fails), except `exists`, which stays a definite true or false. |
 | `max_rows` | at most 1000, default 500. More rows after filtering: `RESULT_TOO_LARGE`, never a cut. |
 
 Exactly one of `header` and `fields`. Types are `string` (default), `number`,
@@ -390,11 +394,15 @@ the viewer:
   checks this.
 - `"scope": "query"`: at least one argument is, or has a template slot from,
   a `$viewer` reference. The validator checks that the reference exists; the
-  canary checks that it restricts.
+  canary checks that it restricts. An action that also puts a `$param` in its
+  arguments (whole value or slot) is flagged `param_in_query`: viewers control
+  part of the request besides the viewer-bound part.
 - `"scope": "all_viewers"`: every viewer who passes `when` gets the same
   answer. Highlighted in the owner's dialog.
 
-`scope` is required on such actions; there is no default.
+`scope` is required whenever the result has `rows`, whatever the tool's
+effect (an unlabelled tool counts as destructive); for `pick` it is required
+for read tools. There is no default.
 
 ### Deploy-time validation
 
@@ -410,7 +418,11 @@ authoring agent. It checks everything above, and against the tool:
   written into the stored arguments as a literal, so a plugin upgrade cannot
   move a default silently;
 - a write or destructive tool with free-text params and no `fail_if` is
-  accepted, and flagged for the owner's dialog.
+  accepted, and flagged for the owner's dialog. Flags, in this order:
+  `no_when`, `all_viewers`, `param_in_query`, `write_without_fail_if`,
+  `free_text`;
+- the 64 KiB limit is measured on the input and again on the canonical output
+  after defaults are pinned.
 
 The Space's `tools` list is derived: the sorted, unique tools of its actions.
 A deploy that sends both `actions` and a `tools` list that differs is
@@ -428,13 +440,16 @@ for them.
 
 1. Access (audience), as today.
 2. Consent to the current contract hash, access mode and owner.
-3. The action exists, else `ACTION_DENIED`. Its tool exists and is enabled.
-4. Viewer rate limit.
+3. Viewer rate limit, taken before the action is looked up, so an unknown name
+   costs a token like any call (429 `RATE_LIMITED`, with `action` but no
+   integration or tool).
+4. The action exists, else `ACTION_DENIED`. Its tool exists and is enabled.
 5. Delegation (when the viewer is not the owner): `delegationFor`, the
    owner's connections, `delegable`. A delegated Space without actions is off
    with reason `actions_required`.
 6. Viewer identity. Stale: `REAUTH_REQUIRED`.
-7. `when`. False: `ACTION_DENIED`, the same code as an unknown action, so the
+7. `when`. False: `ACTION_DENIED`. The body is identical to that of an unknown
+   action, `{ code, message, action }`, with no integration or tool, so the
    answer does not reveal group membership.
 8. Params: `INVALID_PARAMS` with the param name.
 9. Confirmation: the tool's approval mode decides, as on the call route.
@@ -498,12 +513,24 @@ additionally requires:
 - the **canary** passes.
 
 Canary: for each action with `scope: "query"` on a `read` tool, the server
-runs it once as a synthetic viewer (`canary-<random>@canary.invalid`, a random
+runs it as a synthetic viewer (`canary-<random>@canary.invalid`, a random
 id, no groups, a random `id`-safe string for every referenced attribute) and
-skips `when`. Params take a sample value of their type (first enum value,
-`min` or 0, today's date). Any returned row fails the enable with
-`CANARY_FAILED` and the action names. An action that errors is reported as
-"could not be checked" and does not block.
+skips `when`. Params take a sample value of their type (`min` or 0, today's
+date), except that it runs once for every combination of enum and boolean
+values (declaration order, at most 16 runs per action), plus one run with every
+optional param omitted. Any run that returns a row fails the enable with
+`CANARY_FAILED` and the action names; that is never overridable.
+
+An action the canary could not check (an error, `TIMEOUT`, an account to
+choose, a single result instead of rows, or more than 16 combinations:
+`TOO_MANY_VARIANTS`) is not a pass. Enabling is refused with 409
+`CANARY_UNCHECKED` and `actions: [{ action, reason }]`, nothing written, unless
+the PATCH carries `canary_ack`, a list naming every unchecked action (extra
+names are ignored, a non-list is a 400). With a complete acknowledgement the
+enable goes ahead, the answer's `canary.unchecked` still lists them, and the
+`SPACE_DELEGATION_ON` audit row's `tool` text gets ` canary_ack=<names>`. The
+whole canary has a 60 second deadline; actions not reached are unchecked with
+`TIMEOUT`.
 
 `SPACES_DELEGATED_RAW_CALLS=true` restores the old behaviour for delegated
 Spaces without actions (raw calls with the owner's access), for deployments
@@ -526,7 +553,13 @@ portal session, `read` tools only): runs the action with the owner's access
 and the identity of user `as` (an email of an existing user), and returns the
 shaped output, the row counts before and after filtering, and for
 `scope: "result"` the compared values of the first rows (field value next to
-viewer value) so a display name compared with an email is visible. Audited as
+viewer value) so a display name compared with an email is visible. Each entry
+carries `matches`, the result of the filter's own typed comparison, so the
+portal does not compare strings itself. `as` must be the owner or someone who
+passes the same access check a viewer would; anyone else, and an unknown
+email, get the same 404 `USER_NOT_FOUND`. The `viewer` in the answer holds
+only what the action references: always `email`, `groups` only if the action
+reads them, `attrs` only the referenced keys. Audited as
 `SPACE_ACTION_PREVIEW`.
 
 ### Agent tools
@@ -561,7 +594,9 @@ error codes.
   identity; consent re-asked when actions change; delegation suspended when
   actions change and resumed on re-confirm.
 - **Enable:** needs actions; canary blocks a template that ignores its slot
-  and passes one that uses it; legacy flag.
+  and passes one that uses it, for every enum and boolean value and with
+  optional params omitted; unchecked actions need an acknowledgement; legacy
+  flag.
 - **Both databases** for schema and store tests, as the suite already does.
 - **Portal:** consent and confirm dialogs with actions; review dialog states;
   identity panel.

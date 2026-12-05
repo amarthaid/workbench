@@ -242,6 +242,16 @@ export function evalCond(cond: Cond, env: CondEnv): boolean {
   return evalTri(cond, env, true) === true;
 }
 
+/**
+ * fail_if: true unless the condition is definitely false. A missing, null or
+ * unparseable operand is unknown and counts as a match, so a result that does
+ * not look the way the definition expects fails the call instead of passing.
+ * `exists` keeps its definite true/false.
+ */
+export function evalCondFailClosed(cond: Cond, env: CondEnv): boolean {
+  return evalTri(cond, env, true) !== false;
+}
+
 // ---------------------------------------------------------------------------
 // Validation (deploy time)
 // ---------------------------------------------------------------------------

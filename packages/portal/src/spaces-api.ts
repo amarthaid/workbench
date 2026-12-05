@@ -79,6 +79,9 @@ export interface RunsAsEntry {
   label: string | null;
 }
 
+/** What the server's validator flags on an action, in this order. */
+export type SpaceActionFlag = "no_when" | "all_viewers" | "param_in_query" | "write_without_fail_if" | "free_text";
+
 export interface SpaceActionParam {
   type: string;
   optional?: boolean;
@@ -100,7 +103,7 @@ export interface SpaceAction {
   effect: ToolEffect;
   scope?: "result" | "query" | "all_viewers";
   approval?: "auto" | "ask" | null;
-  flags: string[];
+  flags: SpaceActionFlag[];
   /** Owner only. */
   definition?: unknown;
 }
@@ -179,9 +182,12 @@ export interface SpaceErrorBody {
   param?: string;
   /** Action errors: the action that was asked for. */
   action?: string;
-  /** CANARY_FAILED: the actions that returned rows the viewer should not see. */
-  actions?: Array<{ action: string; rows: number }>;
+  /** CANARY_FAILED: the actions that returned rows the viewer should not see (`rows`). CANARY_UNCHECKED: the actions that could not be checked (`reason`). */
+  actions?: SpaceCanaryAction[];
 }
+
+/** One action named in a CANARY_FAILED (`rows`) or CANARY_UNCHECKED (`reason`) refusal. */
+export type SpaceCanaryAction = { action: string; rows?: number; reason?: string };
 
 /** A non-200 from /api/spaces, or a network failure (UPSTREAM_ERROR, status 0). */
 export class SpaceApiError extends Error {
@@ -194,7 +200,7 @@ export class SpaceApiError extends Error {
   readonly delegated?: boolean;
   readonly param?: string;
   readonly action?: string;
-  readonly actions?: Array<{ action: string; rows: number }>;
+  readonly actions?: SpaceCanaryAction[];
 
   constructor(status: number, body: Partial<SpaceErrorBody> & { retryAfterMs?: number }) {
     super(body.message || body.code || "Request failed");
@@ -300,6 +306,8 @@ export interface SpaceSharingChange {
   /** true needs tools_hash: the hash of the tool list the owner reviewed. */
   delegate_access?: boolean;
   tools_hash?: string;
+  /** Every action the canary could not check, acknowledged by the owner after a CANARY_UNCHECKED. */
+  canary_ack?: string[];
 }
 
 /** Owner only. add_users / remove_users leave everyone else on the list. */
@@ -402,8 +410,10 @@ export function callSpaceAction(name: string, body: SpaceActionCall): Promise<Sp
 export interface SpaceActionPreview {
   outcome: { ok: true; body: unknown } | { ok: false; code: string; message: string; param?: string };
   stats?: { scanned: number; returned: number };
-  compared?: Array<{ field: string; row_value: unknown; viewer_value: unknown }>;
-  viewer: { email: string; groups: string[]; attrs: Record<string, string | string[]> };
+  /** `matches`: whether the filter's own typed comparison matched (decided by the server). */
+  compared?: Array<{ field: string; row_value: unknown; viewer_value: unknown; matches: boolean }>;
+  /** Only what the action references: `groups` only when it reads them, `attrs` only the referenced keys. */
+  viewer: { email: string; groups?: string[]; attrs: Record<string, string | string[]> };
 }
 
 /** Owner: run an action as another person, without a side effect, to see what they would get. */

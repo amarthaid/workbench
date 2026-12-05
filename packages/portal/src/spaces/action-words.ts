@@ -202,9 +202,30 @@ export function describeReturns(result: Record<string, Json> | undefined): strin
 }
 
 export const FLAG_NOTES: Record<string, string> = {
+  param_in_query: "Viewers also control part of this query. Check that no value widens it.",
   write_without_fail_if: "No error check declared. A failed write could look like success.",
   free_text: "Accepts free text from the viewer.",
 };
+
+const UNCHECKED_REASONS: Record<string, string> = {
+  UPSTREAM_ERROR: "the integration returned an error",
+  TIMEOUT: "it timed out",
+  TOO_MANY_VARIANTS: "too many parameter combinations",
+  ACCOUNT_REQUIRED: "choose a default account",
+  TOOL_UNAVAILABLE: "the tool is not available",
+  NOT_CONNECTED: "the app is not connected",
+  INVALID_PARAMS: "a sample value was refused",
+  RESULT_SHAPE: "the result did not have the expected shape",
+  RESULT_TRUNCATED: "the result may be incomplete",
+  RESULT_TOO_LARGE: "the result was too large",
+  "returns a single result, not rows": "it returns a single result",
+  "returns no rows": "it returns no rows",
+};
+
+/** Why the canary could not check an action, in words. Unknown reasons are shown as the server sent them. */
+export function describeUnchecked(reason: string): string {
+  return Object.prototype.hasOwnProperty.call(UNCHECKED_REASONS, reason) ? UNCHECKED_REASONS[reason] : reason;
+}
 
 /** The tool the action runs. */
 export function toolOf(def: ActionDefView | null, fallback: string): string {

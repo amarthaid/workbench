@@ -1,4 +1,4 @@
-import { evalCond, getPath, parseDotPath, viewerValue, type CondEnv } from "./conditions";
+import { evalCond, evalCondFailClosed, getPath, parseDotPath, viewerValue, type CondEnv } from "./conditions";
 import { LIMITS, type Cond, type ColType, type PickResult, type ResultDef, type RowsResult, type CheckResult } from "./types";
 
 export type ShapeOutcome =
@@ -10,6 +10,8 @@ export interface Compared {
   field: string;
   row_value: string;
   viewer_value: string;
+  /** Whether the filter's own typed comparison of the two values matched. */
+  matches: boolean;
 }
 const COMPARED_ROWS = 5;
 const COMPARED_CUT = 200;
@@ -20,15 +22,15 @@ function cut(v: unknown): string {
 }
 
 /** The leaves of a top-level where that compare a $field with a $viewer reference. */
-function viewerComparisons(where: Cond): { field: string; viewer: string }[] {
+function viewerComparisons(where: Cond): { field: string; viewer: string; leaf: Cond }[] {
   const leaves: Cond[] = "all" in where ? where.all : "any" in where ? where.any : [where];
-  const out: { field: string; viewer: string }[] = [];
+  const out: { field: string; viewer: string; leaf: Cond }[] = [];
   for (const l of leaves) {
     if (!("left" in l)) continue;
     const sides = [l.left, l.right];
     const f = sides.find((x) => x !== null && typeof x === "object" && !Array.isArray(x) && "$field" in x) as { $field: string } | undefined;
     const v = sides.find((x) => x !== null && typeof x === "object" && !Array.isArray(x) && "$viewer" in x) as { $viewer: string } | undefined;
-    if (f && v) out.push({ field: f.$field, viewer: v.$viewer });
+    if (f && v) out.push({ field: f.$field, viewer: v.$viewer, leaf: l });
   }
   return out;
 }
@@ -68,7 +70,7 @@ export function columnsOf(def: RowsResult): { name: string; type: ColType; path?
 /** True when any `fail_if` condition matches the raw result. */
 export function failIfMatches(def: ResultDef, raw: unknown, env: ShapeEnv): boolean {
   for (const c of def.fail_if ?? []) {
-    if (evalCond(c, { ...env, result: raw })) return true;
+    if (evalCondFailClosed(c, { ...env, result: raw })) return true;
   }
   return false;
 }
@@ -112,6 +114,8 @@ export function shapeResult(
   const cols = columnsOf(def);
   const colType = new Map(cols.map((c) => [c.name, c.type] as const));
   let data: unknown[];
+  // The tool's own page size counts every element it returned, header included.
+  let rawCount = arr.length;
   let toRecord: (row: unknown) => Record<string, unknown> | null;
 
   if (def.header) {
@@ -123,6 +127,7 @@ export function shapeResult(
       return SHAPE("The result columns did not match the action definition.");
     }
     data = arr.slice(1);
+    rawCount = arr.length;
     toRecord = (row) => {
       if (!Array.isArray(row)) return null;
       const rec: Record<string, unknown> = {};
@@ -150,7 +155,7 @@ export function shapeResult(
     if (typeof lim !== "number" || !Number.isSafeInteger(lim) || lim < 1) {
       return SHAPE("The result did not have the expected shape.");
     }
-    if (data.length >= lim) return fail("RESULT_TRUNCATED", "The result may be incomplete.");
+    if (rawCount >= lim) return fail("RESULT_TRUNCATED", "The result may be incomplete.");
   }
 
   const maxRows = def.max_rows ?? LIMITS.maxRowsDefault;
@@ -163,7 +168,16 @@ export function shapeResult(
     if (!rec) return SHAPE("The result did not have the expected shape.");
     if (compares.length > 0 && seen < COMPARED_ROWS) {
       for (const c of compares) {
-        compared.push({ field: c.field, row_value: cut(Object.hasOwn(rec, c.field) ? rec[c.field] : undefined), viewer_value: cut(viewerValue(env as CondEnv, c.viewer)) });
+        const matches = evalCond(c.leaf, {
+          ...env,
+          field: { get: (n) => (Object.hasOwn(rec, n) ? rec[n] : undefined), type: (n) => colType.get(n) ?? "string" },
+        });
+        compared.push({
+          field: c.field,
+          row_value: cut(Object.hasOwn(rec, c.field) ? rec[c.field] : undefined),
+          viewer_value: cut(viewerValue(env as CondEnv, c.viewer)),
+          matches,
+        });
       }
     }
     seen++;

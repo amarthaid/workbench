@@ -529,6 +529,20 @@ describe("spaces/store: actions and the contract hash", () => {
     expect(raw!.actions).toBeNull();
   });
 
+  it("a stored actions column that does not parse, or is not an object, decodes to {} so the Space stays an actions Space", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    const good = spaceContractHash((await getSpace("s1"))!);
+    for (const junk of ["{not json", "[1,2]", "42", "\"text\"", "null", ""]) {
+      await db.run("UPDATE spaces SET actions = ? WHERE name = 's1'", [junk]);
+      const s = (await getSpace("s1"))!;
+      expect(s.actions).toEqual({});
+      expect(spaceContractHash(s)).not.toBe(good);
+      expect(spaceContractHash(s)).not.toBe(toolsHash(s.tools));
+    }
+    await db.run("UPDATE spaces SET actions = NULL WHERE name = 's1'");
+    expect((await getSpace("s1"))!.actions).toBeNull();
+  });
+
   it("a redeploy without actions removes them and suspends delegation; the same contract does not", async () => {
     await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
     const cur = (await getSpace("s1"))!;

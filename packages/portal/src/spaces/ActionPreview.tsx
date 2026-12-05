@@ -170,7 +170,7 @@ export function ActionPreview({ spaceName, action }: { spaceName: string; action
       setError(
         e instanceof SpaceApiError
           ? e.code === "USER_NOT_FOUND"
-            ? "No user has that email address."
+            ? "No one with that email can open this Space."
             : `${e.code}: ${e.message}`
           : "Could not run the preview. Try again."
       );
@@ -212,26 +212,30 @@ export function ActionPreview({ spaceName, action }: { spaceName: string; action
           <dl className="space-preview-identity">
             <dt>Email</dt>
             <dd>{data.viewer.email}</dd>
-            <dt>Groups</dt>
-            <dd>
-              {data.viewer.groups.length === 0 ? (
-                <span className="space-muted">None</span>
-              ) : (
-                <span className="wb-chip-row">{data.viewer.groups.map((g) => <Badge key={g}>{g}</Badge>)}</span>
-              )}
-            </dd>
-            <dt>Attributes</dt>
-            <dd>
-              {Object.keys(data.viewer.attrs).length === 0 ? (
-                <span className="space-muted">None</span>
-              ) : (
-                <span className="wb-chip-row">
-                  {Object.entries(data.viewer.attrs).map(([k, v]) => (
-                    <Badge key={k}>{`${k}: ${Array.isArray(v) ? v.join(", ") : v}`}</Badge>
-                  ))}
-                </span>
-              )}
-            </dd>
+            {data.viewer.groups !== undefined && (
+              <>
+                <dt>Groups</dt>
+                <dd>
+                  {data.viewer.groups.length === 0 ? (
+                    <span className="space-muted">None</span>
+                  ) : (
+                    <span className="wb-chip-row">{data.viewer.groups.map((g) => <Badge key={g}>{g}</Badge>)}</span>
+                  )}
+                </dd>
+              </>
+            )}
+            {Object.keys(data.viewer.attrs).length > 0 && (
+              <>
+                <dt>Attributes</dt>
+                <dd>
+                  <span className="wb-chip-row">
+                    {Object.entries(data.viewer.attrs).map(([k, v]) => (
+                      <Badge key={k}>{`${k}: ${Array.isArray(v) ? v.join(", ") : v}`}</Badge>
+                    ))}
+                  </span>
+                </dd>
+              </>
+            )}
           </dl>
           {data.stats && <p className="space-muted">{data.stats.returned} of {data.stats.scanned} rows</p>}
           <Outcome data={data} />
@@ -251,7 +255,7 @@ export function ActionPreview({ spaceName, action }: { spaceName: string; action
                     <td>{c.field}</td>
                     <td className="wb-mono">{show(c.row_value)}</td>
                     <td className="wb-mono">{show(c.viewer_value)}</td>
-                    <td>{show(c.row_value) === show(c.viewer_value) ? null : <Badge variant="orange">Differs</Badge>}</td>
+                    <td>{c.matches === false ? <Badge variant="orange">Differs</Badge> : null}</td>
                   </tr>
                 ))}
               </tbody>

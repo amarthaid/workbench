@@ -405,3 +405,43 @@ describe("confluence_delete_page (v2)", () => {
     expect(out).toEqual({ success: true });
   });
 });
+
+describe("strict upstream errors are not swallowed by best-effort helpers", () => {
+  // A strict ctx.http throws UpstreamStatusError on any non-2xx (Space actions). The
+  // plugin cannot import the class, so the test mimics it by name.
+  class UpstreamStatusError extends Error {
+    constructor(public readonly status: number) {
+      super(`Upstream answered ${status}.`);
+      this.name = "UpstreamStatusError";
+    }
+  }
+  const strictCtx = (denyFragment: string) => {
+    const http = vi.fn(async (url: string) => {
+      if (url.includes(denyFragment)) throw new UpstreamStatusError(403);
+      const body = url.includes("/attachments")
+        ? { results: [] }
+        : url.includes("/spaces/")
+          ? { id: "9", key: "ENG" }
+          : { id: "123", title: "T", spaceId: "9", version: { number: 1 }, body: { storage: { value: "<p>x</p>" } }, _links: { webui: "/x" } };
+      return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    });
+    return { http, userId: `u-strict-${Math.random()}` } as any;
+  };
+  it("a 403 on the attachment lookup surfaces as an error instead of a page without attachments", async () => {
+    await expect(getPage.handler(strictCtx("/attachments"), { pageId: "123" })).rejects.toMatchObject({ name: "UpstreamStatusError", status: 403 });
+  });
+  it("a 403 on the space-key lookup surfaces as an error", async () => {
+    await expect(getPage.handler(strictCtx("/api/v2/spaces/"), { pageId: "123" })).rejects.toMatchObject({ name: "UpstreamStatusError" });
+  });
+  it("other failures in a best-effort helper are still swallowed", async () => {
+    const http = vi.fn(async (url: string) => {
+      if (url.includes("/attachments")) throw new Error("socket hang up");
+      const body = { id: "123", title: "T", spaceId: "9", version: { number: 1 }, body: { storage: { value: "x" } }, _links: { webui: "/x" } };
+      if (url.includes("/spaces/")) return { ok: true, status: 200, json: async () => ({ id: "9", key: "ENG" }) };
+      return { ok: true, status: 200, json: async () => body };
+    });
+    const out: any = await getPage.handler({ http, userId: `u-${Math.random()}` } as any, { pageId: "123" });
+    expect(out.attachments).toBeUndefined();
+    expect(out.id).toBe("123");
+  });
+});

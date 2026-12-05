@@ -54,6 +54,14 @@ async function readJson(res: any, label: string): Promise<any> {
   return res.json();
 }
 
+// Best-effort helpers swallow failures on purpose, but never an upstream status
+// refusal: a strict ctx.http (Space actions) throws UpstreamStatusError for any
+// non-2xx, and hiding a 403 would answer with a partial result as if complete.
+// Plugins cannot import server code, so the class is recognised by its name.
+function rethrowUpstream(e: unknown): void {
+  if (e && typeof e === "object" && (e as { name?: unknown }).name === "UpstreamStatusError") throw e;
+}
+
 // --- spaceKey <-> spaceId resolution -------------------------------------
 //
 // v2 page ops key off the numeric `spaceId`, but the external create_page tool
@@ -94,7 +102,8 @@ async function resolveSpaceKeyById(ctx: any, spaceId: string | undefined): Promi
     if (!res.ok) return undefined;
     const sp = await res.json();
     if (sp?.key) return cacheSpace(ctx.userId, sp).key;
-  } catch {
+  } catch (e) {
+    rethrowUpstream(e);
     /* best effort */
   }
   return undefined;
@@ -233,7 +242,8 @@ async function fetchAttachments(ctx: any, pageId: string): Promise<any[] | undef
       downloadUrl: a.downloadLink,
       url: a.webuiLink,
     }));
-  } catch {
+  } catch (e) {
+    rethrowUpstream(e);
     return undefined;
   }
 }
@@ -253,7 +263,7 @@ export const getPage = {
   }),
   handler: async (ctx: any, args: any) => {
     // Fire both together — the attachment list is independent of the body, and
-    // fetchAttachments never throws, so a 404 page just discards it.
+    // fetchAttachments swallows its own failures (not a strict upstream refusal), so a 404 page just discards it.
     const [res, attachments] = await Promise.all([
       ctx.http(`${V2}/pages/${args.pageId}?body-format=storage`),
       fetchAttachments(ctx, args.pageId),

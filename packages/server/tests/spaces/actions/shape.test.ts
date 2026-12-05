@@ -102,10 +102,10 @@ describe("limit_arg", () => {
   it("passes below the limit", () => {
     expect(shapeResult(def, rows(2), env(), { maxResults: 3 })).toMatchObject({ ok: true });
   });
-  it("matrix mode counts data rows, not the header", () => {
+  it("matrix mode counts the header row too: raw length reaching the limit is RESULT_TRUNCATED", () => {
     const m: RowsResult = { rows: "values", header: ["a"], select: ["a"], limit_arg: "n" };
-    expect(shapeResult(m, { values: [["a"], ["1"], ["2"]] }, env(), { n: 3 })).toMatchObject({ ok: true });
-    expect(shapeResult(m, { values: [["a"], ["1"], ["2"]] }, env(), { n: 2 })).toMatchObject({ code: "RESULT_TRUNCATED" });
+    expect(shapeResult(m, { values: [["a"], ["1"], ["2"]] }, env(), { n: 3 })).toMatchObject({ code: "RESULT_TRUNCATED" });
+    expect(shapeResult(m, { values: [["a"], ["1"], ["2"]] }, env(), { n: 4 })).toMatchObject({ ok: true });
   });
   it("a bad limit argument fails closed", () => {
     expect(shapeResult(def, rows(1), env(), {})).toMatchObject({ code: "RESULT_SHAPE" });
@@ -143,8 +143,16 @@ describe("fail_if", () => {
     const def: RowsResult = { rows: "rows", fields: { a: "a" }, select: ["a"], fail_if: [{ left: { $result: "error" }, op: "exists" }] as any };
     expect(shapeResult(def, { error: "boom" }, env(), {})).toMatchObject({ code: "UPSTREAM_ERROR" });
   });
-  it("a missing $result operand does not match", () => {
-    expect(shapeResult({ fail_if: failIf }, {}, env(), {})).toEqual({ ok: true, body: { ok: true } });
+  it("fails closed: a missing, null or unparseable $result operand counts as a match", () => {
+    expect(shapeResult({ fail_if: failIf }, {}, env(), {})).toMatchObject({ ok: false, status: 502, code: "UPSTREAM_ERROR" });
+    expect(shapeResult({ fail_if: failIf }, { ok: null }, env(), {})).toMatchObject({ ok: false, code: "UPSTREAM_ERROR" });
+    const num = [{ left: { $result: "n" }, op: "eq", right: { $param: "n" } }] as any;
+    expect(shapeResult({ fail_if: num }, { n: "abc" }, { viewer, params: { n: 1 }, paramDefs: { n: { type: "integer" } } }, {})).toMatchObject({ code: "UPSTREAM_ERROR" });
+    expect(shapeResult({ fail_if: failIf }, { ok: true }, env(), {})).toEqual({ ok: true, body: { ok: true } });
+  });
+  it("exists keeps its definite answer when the operand is missing", () => {
+    const ex = [{ left: { $result: "error" }, op: "exists" }] as any;
+    expect(shapeResult({ fail_if: ex }, {}, env(), {})).toEqual({ ok: true, body: { ok: true } });
   });
   it("fail_if only returns { ok: true } when nothing matches", () => {
     expect(shapeResult({ fail_if: [{ left: { $result: "error" }, op: "exists" }] as any }, { done: 1 }, env(), {})).toEqual({ ok: true, body: { ok: true } });

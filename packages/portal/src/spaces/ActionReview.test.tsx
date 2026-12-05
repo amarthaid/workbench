@@ -84,6 +84,31 @@ describe("ActionReview", () => {
     expect(card("add_order")).toHaveTextContent("Accepts free text from the viewer.");
   });
 
+  it("notes that viewers control part of a query (param_in_query)", () => {
+    const withFlag = actions.map((a) => (a.name === "my_issues" ? { ...a, flags: [...a.flags, "param_in_query" as const] } : a));
+    render(<ActionReview spaceName="acme" actions={withFlag} />);
+    expect(card("my_issues")).toHaveTextContent("Viewers also control part of this query. Check that no value widens it.");
+    expect(card("add_order")).not.toHaveTextContent("Viewers also control part of this query.");
+  });
+
+  it("says why an action could not be checked, in words", () => {
+    render(
+      <ActionReview
+        spaceName="acme"
+        actions={actions}
+        unchecked={[
+          { action: "my_issues", reason: "UPSTREAM_ERROR" },
+          { action: "my_orders", reason: "returns a single result, not rows" },
+          { action: "everyone", reason: "ACCOUNT_REQUIRED" },
+        ]}
+      />
+    );
+    expect(card("my_issues")).toHaveTextContent("Could not be checked (the integration returned an error)");
+    expect(card("my_orders")).toHaveTextContent("Could not be checked (it returns a single result)");
+    expect(card("everyone")).toHaveTextContent("Could not be checked (choose a default account)");
+    expect(card("add_order")).not.toHaveTextContent("Could not be checked");
+  });
+
   it("opens the full definition below the card, as a scroll block", () => {
     render(<ActionReview spaceName="acme" actions={actions} />);
     const c = within(card("my_orders"));

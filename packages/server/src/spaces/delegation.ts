@@ -102,13 +102,16 @@ export async function recordDelegationChange(
   space: Pick<Space, "name">,
   ownerId: string,
   change: "on" | "off",
-  reason?: string
+  reason?: string,
+  canaryAck?: string[]
 ): Promise<void> {
   try {
     await auditLogger.log({
       user_id: ownerId,
       integration: "spaces",
-      tool: reason ? `space:${space.name} (reason: ${reason})` : `space:${space.name}`,
+      tool:
+        (reason ? `space:${space.name} (reason: ${reason})` : `space:${space.name}`) +
+        (canaryAck && canaryAck.length > 0 ? ` canary_ack=${canaryAck.join(",")}` : ""),
       action: change === "on" ? "SPACE_DELEGATION_ON" : "SPACE_DELEGATION_OFF",
       success: true,
     });

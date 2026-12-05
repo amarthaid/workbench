@@ -145,6 +145,26 @@ describe("Space SDK", () => {
     expect(err).toMatchObject({ name: "WorkbenchError", code: "NOT_CONNECTED", message: "connect github", integration: "github", tool: "list_prs" });
   });
 
+  it("a WorkbenchError carries param and action when the error body has them as strings", async () => {
+    const { win, parent, dispatch } = load();
+    let n = 0;
+    const bodies = [
+      { code: "INVALID_PARAMS", message: "bad", param: "status", action: "list_orders", integration: "acme", tool: "t" },
+      { code: "INVALID_PARAMS", message: "bad", param: 5, action: { a: 1 } },
+      { code: "UPSTREAM_ERROR", message: "x" },
+    ];
+    const s = shell(() => ({ ok: false, error: bodies[n++] }));
+    dispatch(handshake(parent, s.port2));
+    const e1 = await win.workbench.action("list_orders", {}).catch((e: unknown) => e);
+    expect(e1).toMatchObject({ name: "WorkbenchError", code: "INVALID_PARAMS", param: "status", action: "list_orders" });
+    const e2: any = await win.workbench.action("list_orders", {}).catch((e: unknown) => e);
+    expect(e2.param).toBeUndefined();
+    expect(e2.action).toBeUndefined();
+    const e3: any = await win.workbench.call("acme", "t").catch((e: unknown) => e);
+    expect(e3.param).toBeUndefined();
+    expect("param" in e3).toBe(false);
+  });
+
   it("maps store calls onto kv.* requests", async () => {
     const { win, parent, dispatch } = load();
     const s = shell((m) => ({ ok: true, result: m.type === "kv.get" ? 42 : m.type === "kv.keys" ? ["a"] : null }));

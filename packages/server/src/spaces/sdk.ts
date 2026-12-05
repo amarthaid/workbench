@@ -31,12 +31,15 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
   var TIMEOUT_MS = 120000;
 
   class WorkbenchError extends Error {
-    constructor(code, message, integration, tool) {
+    constructor(code, message, integration, tool, extra) {
       super(message || code);
       this.name = "WorkbenchError";
       this.code = code;
       this.integration = integration;
       this.tool = tool;
+      // INVALID_PARAMS names the parameter at fault; action errors name the action.
+      if (extra && typeof extra.param === "string") this.param = extra.param;
+      if (extra && typeof extra.action === "string") this.action = extra.action;
     }
   }
 
@@ -62,7 +65,8 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
         typeof e.code === "string" ? e.code : "UPSTREAM_ERROR",
         typeof e.message === "string" ? e.message : "",
         typeof e.integration === "string" ? e.integration : entry.integration,
-        typeof e.tool === "string" ? e.tool : entry.tool
+        typeof e.tool === "string" ? e.tool : entry.tool,
+        e
       )
     );
   }

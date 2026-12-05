@@ -13,10 +13,12 @@ import { db } from "../../src/db";
 import { installAuditContext } from "../../src/audit/context";
 import { signSession } from "../../src/auth/session";
 import { registerSpaceApiRoutes } from "../../src/spaces/api";
-import { setShares, upsertSpace } from "../../src/spaces/store";
+import { getSpace, setShares, upsertSpace } from "../../src/spaces/store";
 import { registry, type Plugin } from "../../src/plugins/registry";
 import { validateSpaceActions } from "../../src/spaces/actions/wiring";
 import { RATE_CAPACITY, _resetRateLimitForTest, takeToken } from "../../src/spaces/rate-limit";
+import { replaceAdminIdentity } from "../../src/identity/store";
+import { upsertAttributeDef } from "../../src/identity/attributes";
 import { registerFixtures } from "./fixtures";
 import { resetSpacesDb, seedUser, writeSpaceFiles } from "./helpers";
 
@@ -104,6 +106,17 @@ const ACTIONS = {
     scope: "all_viewers",
     result: { rows: "items", fields: { id: "id" }, select: ["id"] },
   },
+  by_region: {
+    description: "Rows for the viewer's region",
+    steps: [{ tool: "pv_people", args: {} }],
+    scope: "result",
+    result: {
+      rows: "items",
+      fields: { id: "id", owner: "owner" },
+      where: { left: { $field: "owner" }, op: "eq", right: { $viewer: "attrs.region" } },
+      select: ["id"],
+    },
+  },
   add: {
     description: "Write",
     steps: [{ tool: "pv_add", args: { owner: { $viewer: "email" } } }],
@@ -135,6 +148,8 @@ beforeEach(async () => {
     tokens[id] = await signSession({ userId: id, email });
   }
   writeSpaceFiles(tmp, "s1", { "index.html": "<p>s1</p>" });
+  await upsertAttributeDef("region", { label: "Region", type: "string", allowedValues: null, idpClaim: null }, "admin");
+  await upsertAttributeDef("secret", { label: "Secret", type: "string", allowedValues: null, idpClaim: null }, "admin");
   const v = await validateSpaceActions(ACTIONS);
   if (!v.ok) throw new Error(JSON.stringify(v.errors));
   await upsertSpace({ name: "s1", ownerId: "u1", title: "People", tools: v.tools, actions: v.actions, visibility: "users" });
@@ -163,9 +178,22 @@ describe("POST /:name/actions/preview", () => {
   it("404 USER_NOT_FOUND for an email nobody has, and matches case-insensitively otherwise", async () => {
     const none = await preview("u1", { action: "by_email", as: "nobody@example.com" });
     expect(none.statusCode).toBe(404);
-    expect(none.json().code).toBe("USER_NOT_FOUND");
+    expect(none.json()).toEqual({ code: "USER_NOT_FOUND", message: "No one with that email can open this Space." });
     const upper = await preview("u1", { action: "by_email", as: "  QA@Example.com " });
     expect(upper.statusCode).toBe(200);
+  });
+
+  it("`as` must be someone who can open the Space: the owner or a listed person, else the same 404 as an unknown email", async () => {
+    const outsider = await preview("u1", { action: "by_email", as: "ops@example.com" });
+    const unknown = await preview("u1", { action: "by_email", as: "nobody@example.com" });
+    expect(outsider.statusCode).toBe(404);
+    expect(outsider.json()).toEqual(unknown.json());
+    expect(calls).toHaveLength(0);
+    expect((await preview("u1", { action: "by_email", as: "dev@example.com" })).statusCode).toBe(200);
+    expect((await preview("u1", { action: "by_email", as: "qa@example.com" })).statusCode).toBe(200);
+    // An org-wide Space is open to anyone signed in.
+    await upsertSpace({ name: "s1", ownerId: "u1", title: "People", tools: ["pv_people"], actions: (await getSpace("s1"))!.actions, visibility: "org" });
+    expect((await preview("u1", { action: "by_email", as: "ops@example.com" })).statusCode).toBe(200);
   });
 
   it("404 ACTION_NOT_FOUND for an unknown action", async () => {
@@ -192,8 +220,7 @@ describe("POST /:name/actions/preview", () => {
     const body = res.json();
     expect(body.outcome).toEqual({ ok: true, body: { rows: [{ id: "2" }, { id: "3" }] } });
     expect(body.stats).toEqual({ scanned: 6, returned: 2 });
-    expect(body.viewer).toMatchObject({ email: "qa@example.com", attrs: {} });
-    expect(Array.isArray(body.viewer.groups)).toBe(true);
+    expect(body.viewer).toEqual({ email: "qa@example.com", attrs: {} });
     expect(calls).toEqual([{ tool: "pv_people", userId: "u1", args: {} }]);
   });
 
@@ -203,8 +230,28 @@ describe("POST /:name/actions/preview", () => {
     expect(body.outcome).toEqual({ ok: true, body: { rows: [] } });
     expect(body.stats).toEqual({ scanned: 6, returned: 0 });
     expect(body.compared).toHaveLength(5);
-    expect(body.compared[0]).toEqual({ field: "owner", row_value: "Dev Person", viewer_value: "qa@example.com" });
+    expect(body.compared[0]).toEqual({ field: "owner", row_value: "Dev Person", viewer_value: "qa@example.com", matches: false });
     expect(body.compared[2].row_value).toHaveLength(200);
+  });
+
+  it("each compared entry says whether the filter matched, by the same typed comparison", async () => {
+    const res = await preview("u1", { action: "by_email", as: "qa@example.com" });
+    expect(res.json().compared.map((c: any) => c.matches)).toEqual([false, true, true, false, false]);
+    const byName = await preview("u1", { action: "by_name", as: "qa@example.com" });
+    expect(byName.json().compared.every((c: any) => c.matches === false)).toBe(true);
+  });
+
+  it("returns only the viewer values the action references", async () => {
+    await replaceAdminIdentity("u2", ["ops"], { region: "emea", secret: "hide" } as any);
+    const noGroups = await preview("u1", { action: "by_email", as: "qa@example.com" });
+    expect(noGroups.json().viewer).toEqual({ email: "qa@example.com", attrs: {} });
+    const withGroups = await preview("u1", { action: "ops_only", as: "qa@example.com" });
+    const v = withGroups.json().viewer;
+    expect(v.email).toBe("qa@example.com");
+    expect(v.groups).toContain("wb:ops");
+    expect(v.attrs).toEqual({});
+    const withAttr = await preview("u1", { action: "by_region", as: "qa@example.com" });
+    expect(withAttr.json().viewer).toEqual({ email: "qa@example.com", attrs: { region: "emea" } });
   });
 
   it("does not compare for a query-scoped action, and runs the query with the viewer", async () => {

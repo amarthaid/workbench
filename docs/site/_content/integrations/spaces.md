@@ -265,7 +265,7 @@ For a string argument that holds a query language, such as a JQL or SQL string. 
 
 - `from` is a `$viewer` or a `$param` reference. A `string` param is refused at deploy, and so is a list (`groups`, a `string[]` attribute).
 - At call time the value is rendered to text and must match `^[A-Za-z0-9_.@+:-]{1,128}$`. Enum values, which the owner pins, may also contain spaces. A value that does not match fails: `ACTION_DENIED` for a viewer value, `INVALID_PARAMS` for a param. A rendered value therefore never contains a quote, backslash, brace, percent sign, parenthesis or whitespace that the owner did not write.
-- `quote` is `single`, `double` or `none`. Wrapping in quotes is the whole encoding: there is no escaping, because quote doubling depends on the dialect. `none` is allowed only for `integer`, `number` and `boolean` params and for enums with no value containing a space; it is refused for a viewer value.
+- `quote` is `single`, `double` or `none`. Wrapping in quotes is the whole encoding: there is no escaping, because quote doubling depends on the dialect. `none` is allowed only for `integer`, `number` and `boolean` params and for enums with no value containing a space; it is refused for a viewer value. A `none` slot may not directly follow a `-` or another `{{marker}}`, and may not be directly followed by another `{{marker}}`: `1 -{{n}}` with `-1` would render as `1 --1`. Put text or a space between them, or quote the slot.
 - Numbers render as plain decimals. A template is resolved in one pass: a rendered value is never scanned for markers again.
 
 ### Text sinks
@@ -330,8 +330,8 @@ For rows:
 | `fields` | Object mode: output name to a dot path inside each row, or `{ "path", "type" }`. A missing path is a missing value |
 | `where` | A condition; rows that fail are dropped silently |
 | `select` | Required. The only columns returned. A selected value must be a string, number, boolean or null |
-| `limit_arg` | Names a top-level argument holding a literal positive integer. If the number of rows reaches it, the call fails with `RESULT_TRUNCATED` |
-| `fail_if` | A list of conditions over `$result`; if any is true the call fails with `UPSTREAM_ERROR` |
+| `limit_arg` | Names a top-level argument holding a literal positive integer. If the raw number of array elements reaches it, the call fails with `RESULT_TRUNCATED`. In matrix (`header`) mode the header row is counted, because the tool counted it |
+| `fail_if` | A list of conditions over `$result`; if any is true the call fails with `UPSTREAM_ERROR`. It fails closed: a missing, null or unparseable operand counts as a match, so the call fails. `exists` stays a definite true or false |
 | `max_rows` | At most 1000, default 500. More rows after filtering is `RESULT_TOO_LARGE`, never a cut |
 
 Give exactly one of `header` and `fields`. Column types are `string` (the default), `number`, `boolean` and `email`. Row paths and field paths have at most 10 segments and may not contain an empty segment, `__proto__`, `constructor` or `prototype`. The response is `{ "rows": [ { ... } ] }`.
@@ -344,16 +344,16 @@ For one object instead of rows, use this as the `result`:
 
 It returns `{ "result": { "ts": ... } }`. `pick` maps an output name to a dot path whose value must be a scalar or null. A `result` with only `fail_if` returns `{ "ok": true }` unless a condition matches.
 
-Add `fail_if` when a tool reports an error inside a 200 body, and `limit_arg` when a tool truncates silently. Error messages never contain row contents.
+Add `fail_if` when a tool reports an error inside a 200 body, and `limit_arg` when a tool truncates silently. Because `fail_if` fails closed, write it against a field the tool always returns: `{ "left": { "$result": "ok" }, "op": "eq", "right": false }` fails the call when `ok` is missing, not only when it is `false`. Use `exists` to test for an error field that is normally absent. Error messages never contain row contents.
 
 ### Scope
 
-Every action that returns data from a `read` tool states how it is tied to the viewer. There is no default.
+Every action whose result has `rows` states how it is tied to the viewer, whatever the tool's effect (an unlabelled tool counts as destructive). A `pick` result needs a scope when the tool is a `read` tool. There is no default.
 
 | `scope` | Meaning | Checked by |
 |---|---|---|
 | `result` | The top-level `where` is a leaf, or an `all` that directly contains a leaf, comparing a `$field` with a `$viewer` reference using `eq`, `in`, `contains` or `intersects`, and not optional | The validator |
-| `query` | At least one argument is, or has a template slot from, a `$viewer` reference | The validator checks the reference exists; the [canary](#the-canary) checks it restricts |
+| `query` | At least one argument is, or has a template slot from, a `$viewer` reference | The validator checks the reference exists; the [canary](#the-canary) checks it restricts. A `$param` in the arguments adds the `param_in_query` flag |
 | `all_viewers` | Everyone who passes `when` gets the same answer | Highlighted in the owner's review dialog |
 
 `scope` applies only to an action whose result returns rows or a picked object.
@@ -365,7 +365,8 @@ Every action that returns data from a `read` tool states how it is tied to the v
 - the tool exists, is not from an internal integration, and is not `delegable: false`;
 - the arguments, with each reference replaced by a sample value of its type, parse against the tool's input schema. A reference of the wrong type fails here;
 - **defaults are pinned.** Every key the parse adds (a schema default, such as a page size) is written into the stored arguments as a literal, so a plugin upgrade cannot move a default silently;
-- a write or destructive tool with no `fail_if`, an action with no `when`, an `all_viewers` scope and free-text params are accepted and flagged for the owner's review dialog.
+- a write or destructive tool with no `fail_if`, an action with no `when`, an `all_viewers` scope, a `query` scope with a `$param` in its arguments and free-text params are accepted and flagged for the owner's review dialog. The flags are `no_when`, `all_viewers`, `param_in_query`, `write_without_fail_if` and `free_text`, in that order;
+- the 64 KiB limit is checked on what you send and again on the stored form, after defaults are pinned.
 
 The viewer attributes an action references must already be declared by an admin.
 
@@ -381,11 +382,11 @@ The stored form has a fixed key order. One hash, `sha256` of the canonical `{ to
 
 1. Access to the Space (404).
 2. Consent to the current contract hash, access mode and owner (403 `CONSENT_REQUIRED`).
-3. The action exists, else 403 `ACTION_DENIED`. Its tool exists, else 404 `TOOL_UNAVAILABLE`.
-4. The viewer's rate limit, 60 calls per minute per viewer and Space, shared with `/call` and the store (429 `RATE_LIMITED`).
+3. The viewer's rate limit, 60 calls per minute per viewer and Space, shared with `/call` and the store (429 `RATE_LIMITED`). The token is taken before the action is looked up, so an unknown name costs one like any call.
+4. The action exists, else 403 `ACTION_DENIED`. Its tool exists, else 404 `TOOL_UNAVAILABLE`.
 5. Delegation, for a viewer who is not the owner: the same checks as `/call` (`DELEGATION_OFF`, `OWNER_NOT_CONNECTED`, `TOOL_NOT_DELEGABLE`). A delegated Space with no actions is off with reason `actions_required`.
 6. The viewer's identity. If the action reads `groups` or `attrs` and the provider-sourced identity is older than `IDENTITY_MAX_AGE_HOURS`: 401 `REAUTH_REQUIRED`.
-7. `when`, then params, then argument resolution. A false `when`, a missing viewer attribute or a viewer value a slot rejects: 403 `ACTION_DENIED`, the same code and message as an unknown action, so the answer does not reveal group membership. Bad params: 400 `INVALID_PARAMS`.
+7. `when`, then params, then argument resolution. A false `when`, a missing viewer attribute or a viewer value a slot rejects: 403 `ACTION_DENIED`, the same body as an unknown action: `{ "code": "ACTION_DENIED", "message": "This action is not available.", "action": "<name>" }`, with no integration or tool, so the answer does not reveal group membership. Bad params: 400 `INVALID_PARAMS`.
 8. Confirmation: the tool's approval mode decides, as on `/call`. A `destructive` tool always asks, whatever the stored mode (428 `CONFIRMATION_REQUIRED`).
 9. The owner's limit when delegated, 300 calls per minute per Space.
 10. Execute with strict HTTP, then shape the result. Runs as the pinned owner account when delegated, otherwise as the viewer.
@@ -418,13 +419,15 @@ One `EXECUTE` row per call, as for any Space call (`user_id` the owner when dele
 
 ### The canary
 
-When you turn delegation on, or confirm it again, the server runs every `scope: "query"` action on a `read` tool once, as a viewer who does not exist: an email `canary-<random>@canary.invalid`, a random id, no groups, and a random value for every attribute the action references. `when` is skipped. Params take a sample of their type (the first enum value, `min` or 0, today's date, `canary` for a string). Required params only.
+When you turn delegation on, or confirm it again, the server runs every `scope: "query"` action on a `read` tool as a viewer who does not exist: an email `canary-<random>@canary.invalid`, a random id, no groups, and a random value for every attribute the action references. `when` is skipped. Params take a sample of their type (`min` or 0, today's date, `canary` for a string), and the action runs once for **every combination of its enum and boolean values**, in the canonical (sorted by name) param order, at most 16 runs per action. If the action has optional params it also runs once with all of them omitted, and that run comes first (an optional filter that narrows rows must not hide a leak).
 
-- Any row returned fails the enable: 409 `CANARY_FAILED` with `actions: [{ action, rows }]`. The query does not restrict rows to the viewer.
-- An action that errors, times out (20 seconds), needs an account choice, or returns one object instead of rows is reported as unchecked and does not block.
-- On success the answer of `PATCH /api/spaces/:name/sharing` carries `canary: { checked, unchecked: [{ action, reason }] }`.
+- Any run that returns a row fails the enable: 409 `CANARY_FAILED` with `actions: [{ action, rows }]`. The query does not restrict rows to the viewer. This is never overridable.
+- If an action has more than 16 combinations, the first 16 run and the action is reported as unchecked with reason `TOO_MANY_VARIANTS`, unless one of them already failed.
+- An action that could not be checked is **unchecked**: it errored (the reason is the error code, for example `UPSTREAM_ERROR`), timed out (`TIMEOUT`, 20 seconds per call), needs an account choice (`ACCOUNT_REQUIRED`), or returns one object instead of rows. The whole canary has a 60 second deadline; actions not reached before it are unchecked with `TIMEOUT`.
+- An unchecked action blocks enabling: 409 `CANARY_UNCHECKED` with `message: "These actions could not be checked: <names>. Review them and confirm to enable anyway."` and `actions: [{ action, reason }]`. Nothing is written. Send the same request again with `canary_ack: ["<name>", ...]` naming every unchecked action to enable anyway. Extra names are ignored; a value that is not a list of strings is 400 `INVALID_ARGS`. The acknowledgement is recorded in the `SPACE_DELEGATION_ON` audit row (` canary_ack=<names>` after the Space name).
+- On success the answer of `PATCH /api/spaces/:name/sharing` carries `canary: { checked, unchecked: [{ action, reason }] }`; an acknowledged action still appears under `unchecked`.
 
-The canary catches a template that ignores its slot. It cannot prove that a query restricts rows, so the review dialog also highlights the template.
+The canary catches a template that ignores its slot. It cannot prove that a query restricts rows, so the review dialog also highlights the template. An action whose query also takes a `$param` is flagged `param_in_query`: the viewer controls part of the request besides the viewer-bound part, so check that no value widens it.
 
 ### Preview as viewer
 
@@ -434,12 +437,16 @@ The canary catches a template that ignores its slot. It cannot prove that a quer
 {
   "outcome": { "ok": true, "body": { "rows": [ { "order_id": "o1", "status": "open", "total": "120" } ] } },
   "stats": { "scanned": 240, "returned": 3 },
-  "compared": [ { "field": "owner_email", "row_value": "qa@example.com", "viewer_value": "dev@example.com" } ],
+  "compared": [ { "field": "owner_email", "row_value": "qa@example.com", "viewer_value": "dev@example.com", "matches": false } ],
   "viewer": { "email": "dev@example.com", "groups": ["idp:sales"], "attrs": { "region": "emea" } }
 }
 ```
 
-`stats` counts rows before and after filtering. For `scope: "result"`, `compared` holds the compared values of the first rows (the row's field next to the viewer's value), so a display name compared with an email is visible. An action that fails comes back as `outcome: { ok: false, code, message, param? }`. Errors of the route itself: 403 `FORBIDDEN` (not the owner), 404 `ACTION_NOT_FOUND`, 404 `USER_NOT_FOUND`, 400 `PREVIEW_READ_ONLY`. Each preview is audited as `SPACE_ACTION_PREVIEW`.
+`as` must be someone who can open the Space: the owner, or a person who passes the same access check a viewer would. Anyone else, and an email nobody has, get the same answer, 404 `USER_NOT_FOUND` with `No one with that email can open this Space.`
+
+`viewer` holds only what the action references: `email` always, `groups` only if the action reads `groups`, and `attrs` limited to the referenced keys. (The example above is an action that reads all three.)
+
+`stats` counts rows before and after filtering. For `scope: "result"`, `compared` holds the compared values of the first rows (the row's field next to the viewer's value), so a display name compared with an email is visible. Each entry has `matches`, computed by the same typed comparison the filter uses: `Dev@Example.com ` against `dev@example.com` on an `email` field is `matches: true`. An action that fails comes back as `outcome: { ok: false, code, message, param? }`. Errors of the route itself: 403 `FORBIDDEN` (not the owner), 404 `ACTION_NOT_FOUND`, 404 `USER_NOT_FOUND`, 400 `PREVIEW_READ_ONLY`. Each preview is audited as `SPACE_ACTION_PREVIEW`.
 
 ### Enabling delegation needs actions
 
@@ -447,7 +454,7 @@ The canary catches a template that ignores its slot. It cannot prove that a quer
 
 ### In the detail
 
-`GET /api/spaces/:name` adds `has_actions` and `actions`, a list of `{ name, description, params, tool, integration, integrationName, effect, scope, approval, flags }`. `flags` holds any of `no_when`, `all_viewers`, `write_without_fail_if` and `free_text`. The owner also gets each action's full `definition`. For a Space with actions, the owner's `tools_hash` is the contract hash. The `list_spaces` tool carries `has_actions`.
+`GET /api/spaces/:name` adds `has_actions` and `actions`, a list of `{ name, description, params, tool, integration, integrationName, effect, scope, approval, flags }`. `flags` holds any of `no_when`, `all_viewers`, `param_in_query`, `write_without_fail_if` and `free_text`, in that order. The owner also gets each action's full `definition`. For a Space with actions, the owner's `tools_hash` is the contract hash. The `list_spaces` tool carries `has_actions`.
 
 ### Settings
 
@@ -638,7 +645,7 @@ Used by the portal shell. Portal session JWT only (`Authorization: Bearer`); API
 | `PATCH /api/spaces/:name` | Owner only: change `title` and `description` (`{ title?, description? }`; an empty description clears it; 120 and 1000 characters at most). It does not change the tool list, so nobody is asked to approve again, and it does not count as the Space being updated. An agent's next `deploy_space` sets both again |
 | `PUT`, `DELETE /api/spaces/:name/favorite` | Mark or unmark the Space as the viewer's favorite; answers `{ favorited, favorite_count }`. Anyone who can open the Space may |
 | `POST /api/spaces/:name/open` | The shell reports that it mounted the Space. Recorded only for a viewer who has approved the tool list; answers `{ recorded }` |
-| `PATCH /api/spaces/:name/sharing` | Owner only: change `visibility`, add or remove people, and turn delegated access on or off (`{ visibility?, add_users?, remove_users?, delegate_access?, tools_hash? }`), same rules as `update_space`; answers `{ visibility, users, delegate_access, delegation_suspended }`, plus `canary` when delegation was turned on. 409 `ACTIONS_REQUIRED` and 409 `CANARY_FAILED` are described under [Space actions](#space-actions) |
+| `PATCH /api/spaces/:name/sharing` | Owner only: change `visibility`, add or remove people, and turn delegated access on or off (`{ visibility?, add_users?, remove_users?, delegate_access?, tools_hash?, canary_ack? }`), same rules as `update_space`; answers `{ visibility, users, delegate_access, delegation_suspended }`, plus `canary` when delegation was turned on. 409 `ACTIONS_REQUIRED`, 409 `CANARY_FAILED` and 409 `CANARY_UNCHECKED` (resend with `canary_ack`) are described under [Space actions](#space-actions) |
 | `POST`, `DELETE /api/spaces/:name/consent` | Approve (`{ consent_hash }` from the detail) or revoke. A missing hash, or a Space that changed since it was shown, is 409 `CONSENT_CHANGED`. Approving is refused with 409 `INTEGRATION_NOT_CONNECTED` while the viewer has not connected an integration the Space uses. For a viewer of a delegated Space the viewer's connections are not checked; instead it is refused with 409 `OWNER_NOT_CONNECTED` (`{ code, message }`) while the owner has not connected one |
 | `PUT /api/spaces/:name/tool-approvals` | Set approval modes: `{ tools: { <tool>: "auto" \| "ask" } }`, one tool or all at once, in one transaction; answers `{ tools }` in the detail's shape. 400 `INVALID_APPROVAL` for a body that is not an object of `auto` or `ask`, a tool the Space did not declare, an unavailable tool, or a read tool; nothing is applied. 403 `APPROVAL_SET_BY_OWNER` for a viewer of a Space whose stored mode is `owner`, delegation in effect or not. No consent is needed, so the consent screen can save its choices just before approving |
 | `POST /api/spaces/:name/call` | Run a declared tool as the viewer (or as the owner, when delegated); a viewer of a delegated Space whose owner is missing a connection gets 409 `OWNER_NOT_CONNECTED` for every tool. 403 `ACTIONS_ONLY` for a Space that has actions |

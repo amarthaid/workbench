@@ -7,6 +7,7 @@ import { ActionPreview } from "./ActionPreview";
 import {
   FLAG_NOTES,
   asDef,
+  describeUnchecked,
   describeParams,
   describeReturns,
   describeScope,
@@ -45,11 +46,14 @@ function ActionCard({
   spaceName,
   action,
   failedRows,
+  uncheckedReason,
 }: {
   spaceName: string;
   action: SpaceAction;
   /** CANARY_FAILED: rows this action returned for a viewer who does not exist. */
   failedRows?: number;
+  /** CANARY_UNCHECKED: why the canary could not check this action. */
+  uncheckedReason?: string;
 }) {
   const [open, setOpen] = useState(false);
   const def = asDef(action.definition);
@@ -122,6 +126,11 @@ function ActionCard({
           ))}
         </ul>
       )}
+      {uncheckedReason !== undefined && (
+        <ul className="space-review-flags" aria-label={`Not checked: ${action.name}`}>
+          <li>Could not be checked ({describeUnchecked(uncheckedReason)})</li>
+        </ul>
+      )}
       {failedRows !== undefined && (
         <div className="ui-form-error" role="alert">
           Returned {failedRows} {failedRows === 1 ? "row" : "rows"} for a viewer who does not exist. Its query does not
@@ -156,16 +165,19 @@ export function ActionReview({
   spaceName,
   actions,
   failures,
+  unchecked,
 }: {
   spaceName: string;
   actions: SpaceAction[];
-  failures?: Array<{ action: string; rows: number }>;
+  failures?: Array<{ action: string; rows?: number }>;
+  unchecked?: Array<{ action: string; reason?: string }>;
 }) {
-  const failed = new Map((failures ?? []).map((f) => [f.action, f.rows]));
+  const failed = new Map((failures ?? []).map((f) => [f.action, f.rows ?? 0]));
+  const notChecked = new Map((unchecked ?? []).map((u) => [u.action, u.reason ?? ""]));
   return (
     <div className="space-review">
       {actions.map((a) => (
-        <ActionCard key={a.name} spaceName={spaceName} action={a} failedRows={failed.get(a.name)} />
+        <ActionCard key={a.name} spaceName={spaceName} action={a} failedRows={failed.get(a.name)} uncheckedReason={notChecked.get(a.name)} />
       ))}
       <p className="space-muted space-review-note">{ORG_DATA_NOTE}</p>
     </div>

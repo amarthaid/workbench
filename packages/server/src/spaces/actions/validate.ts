@@ -214,8 +214,25 @@ function validateTemplate(v: Obj, path: string, c: ArgCtx): void {
   }
   const names = Object.keys(slots);
   if (names.length > 16) c.errors.push({ path: `${path}.slots`, message: "At most 16 slots per template." });
+  // A bare (quote none) slot is substituted as is: next to a '-' or another
+  // marker it would merge into a different token ("1 -{{n}}" with -1 reads "1 --1").
+  const bareAdjacent = new Set<string>();
+  for (const m of text.matchAll(/\{\{([a-z][a-z0-9_]{0,39})\}\}/g)) {
+    const slot = Object.hasOwn(slots, m[1]) ? slots[m[1]] : undefined;
+    if (!isObj(slot) || slot.quote !== "none") continue;
+    const i = m.index ?? 0;
+    const before = text.slice(0, i);
+    const after = text.slice(i + m[0].length);
+    if (before.endsWith("-") || /\{\{[a-z][a-z0-9_]{0,39}\}\}$/.test(before) || after.startsWith("{{")) bareAdjacent.add(m[1]);
+  }
   for (const name of names) {
     const sp = `${path}.slots.${name}`;
+    if (bareAdjacent.has(name)) {
+      c.errors.push({
+        path: `${sp}.quote`,
+        message: `A slot with quote 'none' may not directly follow a '-' or another {{marker}}, nor be directly followed by another {{marker}}. Put a space or other text between them, or use quote 'single' or 'double'.`,
+      });
+    }
     if (!markers.includes(name)) c.errors.push({ path: sp, message: `The slot '${name}' has no {{${name}}} marker in the template text.` });
     const s = slots[name];
     if (!isObj(s)) {
@@ -290,6 +307,16 @@ function walkArg(v: unknown, path: string, c: ArgCtx): unknown {
   }
   c.errors.push({ path, message: "Unsupported value in arguments (use JSON values and references only)." });
   return null;
+}
+
+/** True when any $param (whole value or template slot) appears in the arguments. */
+function refsParam(v: unknown): boolean {
+  if (Array.isArray(v)) return v.some(refsParam);
+  if (!isObj(v)) return false;
+  if ("$param" in v) return true;
+  if ("$template" in v) return isObj(v.slots) && Object.values(v.slots).some((s) => isObj(s) && isObj(s.from) && "$param" in s.from);
+  if ("$viewer" in v || "$gen" in v) return false;
+  return Object.values(v).some(refsParam);
 }
 
 function sampleParam(def: ParamDef, stringify: boolean): unknown {
@@ -710,7 +737,7 @@ export function validateActions(input: unknown, deps: ValidateDeps): ValidateRes
       } else if (!returnsData) {
         errors.push({ path: `${name}.scope`, message: "scope applies only to an action whose result returns rows or a picked object." });
       } else built.scope = scope;
-    } else if (returnsData && effect === "read") {
+    } else if (returnsData && (effect === "read" || (!!result && "rows" in result))) {
       errors.push({ path: `${name}.scope`, message: "A read action that returns data must state its scope: 'result' (rows filtered by a viewer comparison), 'query' (the query is scoped to the viewer) or 'all_viewers' (everyone who passes `when` sees the same data)." });
     }
     if (built.scope === "result") {
@@ -727,6 +754,7 @@ export function validateActions(input: unknown, deps: ValidateDeps): ValidateRes
     const f: string[] = [];
     if (raw.when === undefined) f.push("no_when");
     if (built.scope === "all_viewers") f.push("all_viewers");
+    if (built.scope === "query" && refsParam(args)) f.push("param_in_query");
     if (effect && effect !== "read" && !(result && result.fail_if && result.fail_if.length > 0)) f.push("write_without_fail_if");
     if (Object.values(params).some((p) => p.type === "string")) f.push("free_text");
     flags[name] = f;
@@ -735,7 +763,12 @@ export function validateActions(input: unknown, deps: ValidateDeps): ValidateRes
   }
 
   if (errors.length > 0) return { ok: false, errors };
-  const canonical = JSON.parse(canonicalJson(out)) as Actions;
+  const canonicalText = canonicalJson(out);
+  const canonicalSize = Buffer.byteLength(canonicalText, "utf8");
+  if (canonicalSize > LIMITS.maxActionsBytes) {
+    return { ok: false, errors: [{ path: "", message: `actions is ${canonicalSize} bytes once defaults are filled in; the limit is ${LIMITS.maxActionsBytes} (64 KiB).` }] };
+  }
+  const canonical = JSON.parse(canonicalText) as Actions;
   return { ok: true, actions: canonical, tools: [...tools].sort(), flags };
 }
 

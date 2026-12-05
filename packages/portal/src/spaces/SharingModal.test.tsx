@@ -649,6 +649,43 @@ describe("SharingModal: Spaces with actions", () => {
     expect(screen.getByRole("button", { name: "Delegate access" })).toBeInTheDocument();
   });
 
+  it("CANARY_UNCHECKED: marks each action in words, offers Enable anyway, and resends with canary_ack", async () => {
+    vi.mocked(updateSpaceSharing)
+      .mockRejectedValueOnce(
+        new SpaceApiError(409, {
+          code: "CANARY_UNCHECKED",
+          message: "x",
+          actions: [{ action: "my_orders", reason: "TIMEOUT" }, { action: "add_order", reason: "TOO_MANY_VARIANTS" }],
+        })
+      )
+      .mockResolvedValue(saved({ canary: { checked: [], unchecked: [{ action: "my_orders", reason: "TIMEOUT" }] } }));
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    const orders = await screen.findByRole("article", { name: "Action my_orders" });
+    expect(orders).toHaveTextContent("Could not be checked (it timed out)");
+    expect(screen.getByRole("article", { name: "Action add_order" })).toHaveTextContent("Could not be checked (too many parameter combinations)");
+    expect(screen.queryByRole("button", { name: "Delegate access" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Enable anyway" }));
+    await waitFor(() => expect(updateSpaceSharing).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(updateSpaceSharing).mock.calls[1][1]).toMatchObject({ delegate_access: true, canary_ack: ["my_orders", "add_order"] });
+    expect(vi.mocked(updateSpaceSharing).mock.calls[0][1]).not.toHaveProperty("canary_ack");
+  });
+
+  it("CANARY_FAILED has no override: the button stays Delegate access and no ack is sent", async () => {
+    vi.mocked(updateSpaceSharing).mockRejectedValue(
+      new SpaceApiError(409, { code: "CANARY_FAILED", message: "leak", actions: [{ action: "my_orders", rows: 1 }] })
+    );
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    await screen.findByText(/Returned 1 row for a viewer/);
+    expect(screen.queryByRole("button", { name: "Enable anyway" })).toBeNull();
+  });
+
   it("success with a canary report shows what was checked and what could not be, then Done closes", async () => {
     vi.mocked(updateSpaceSharing).mockResolvedValue(
       saved({ canary: { checked: ["my_orders"], unchecked: [{ action: "my_issues", reason: "the tool returned an error" }] } })
