@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
 import type { SpaceAction } from "../spaces-api";
@@ -174,8 +174,17 @@ export function ActionReview({
 }) {
   const failed = new Map((failures ?? []).map((f) => [f.action, f.rows ?? 0]));
   const notChecked = new Map((unchecked ?? []).map((u) => [u.action, u.reason ?? ""]));
+  const rootRef = useRef<HTMLDivElement>(null);
+  const firstAffected = actions.find((a) => failed.has(a.name) || notChecked.has(a.name))?.name;
+  useEffect(() => {
+    if (!firstAffected) return;
+    const card = Array.from(rootRef.current?.querySelectorAll<HTMLElement>("article") ?? []).find(
+      (el) => el.getAttribute("aria-label") === `Action ${firstAffected}`
+    );
+    if (card && typeof card.scrollIntoView === "function") card.scrollIntoView({ block: "nearest" });
+  }, [firstAffected, failures, unchecked]);
   return (
-    <div className="space-review">
+    <div className="space-review" ref={rootRef}>
       {actions.map((a) => (
         <ActionCard key={a.name} spaceName={spaceName} action={a} failedRows={failed.get(a.name)} uncheckedReason={notChecked.get(a.name)} />
       ))}

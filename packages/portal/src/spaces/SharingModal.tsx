@@ -389,6 +389,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
           run its tools as you, with your connected apps.
         </>
       );
+    const canarySummary = !!saveError && (canaryFailures !== null || canaryUnchecked !== null);
     return (
       <Modal
         open={open}
@@ -412,6 +413,9 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
         <div className="space-delegate-confirm">
           <p>{audience}</p>
           <p className="space-warn-title">{hasActions ? LENT_ACTIONS : LENT}</p>
+          {canarySummary && (
+            <div className="ui-form-error" role="alert" data-testid="canary-summary">{saveError}</div>
+          )}
           {hasActions ? (
             <ActionReview
               spaceName={space.name}
@@ -425,7 +429,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
           <p className="space-muted">
             Every call is logged under both names. Changing the {hasActions ? "actions" : "tool list"} pauses delegation until you confirm again.
           </p>
-          {saveError && (
+          {saveError && !canarySummary && (
             <div className="ui-form-error">
               {saveError}
               {saveFix && (

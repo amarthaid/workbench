@@ -45,7 +45,7 @@ function ParamInput({
   let control;
   if (def.type === "enum" && def.values) {
     control = (
-      <Select aria-label={label} value={typeof value === "string" ? value : ""} onChange={(e) => onChange(e.target.value)}>
+      <Select className="ui-select" aria-label={label} value={typeof value === "string" ? value : ""} onChange={(e) => onChange(e.target.value)}>
         <option value="">{def.optional ? "Not set" : "Choose"}</option>
         {def.values.map((v) => (
           <option key={v} value={v}>{v}</option>

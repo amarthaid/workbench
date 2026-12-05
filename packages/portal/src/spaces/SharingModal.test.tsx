@@ -645,6 +645,10 @@ describe("SharingModal: Spaces with actions", () => {
     const confirm = await screen.findByText(/Returned 4 rows for a viewer who does not exist/);
     expect(confirm).toHaveTextContent("Its query does not restrict rows to the viewer.");
     expect(screen.getByRole("article", { name: "Action add_order" })).not.toHaveTextContent("Returned");
+    const summary = screen.getByTestId("canary-summary");
+    expect(summary).toHaveTextContent("Delegation was not turned on");
+    const firstCard = screen.getAllByRole("article")[0];
+    expect(summary.compareDocumentPosition(firstCard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(onClose).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Delegate access" })).toBeInTheDocument();
   });

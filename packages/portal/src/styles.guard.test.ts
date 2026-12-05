@@ -100,8 +100,8 @@ describe("Space actions review and identity panel", () => {
     expect(rule(".space-review-card")).toMatch(/grid-template-columns:\s*minmax\(0,\s*1fr\)/);
   });
 
-  it("the identity panel's select has its own chevron instead of the native arrow", () => {
-    const sel = rule(".wb-identity-cell select.ui-input");
+  it("a select that opts in with .ui-select has its own chevron instead of the native arrow", () => {
+    const sel = rule(".ui-select");
     expect(sel).toMatch(/appearance:\s*none/);
     expect(sel).toMatch(/linear-gradient/);
     expect(sel).toMatch(/padding-right:/);

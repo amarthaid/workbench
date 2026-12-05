@@ -72,7 +72,7 @@ function AttributeEditor({
   } else {
     const text = typeof value === "string" ? value : "";
     control = allowed ? (
-      <Select aria-label={label} value={text} state={error ? "error" : "default"} onChange={(e) => onChange(e.target.value)}>
+      <Select className="ui-select" aria-label={label} value={text} state={error ? "error" : "default"} onChange={(e) => onChange(e.target.value)}>
         <option value="">Not set</option>
         {allowed.map((a) => (
           <option key={a} value={a}>{a}</option>

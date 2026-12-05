@@ -2484,9 +2484,9 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .wb-identity-row { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: var(--s-8); align-items: start; padding: var(--s-8) var(--s-16); }
 .wb-identity-row .ui-field-label { padding-top: var(--s-8); }
 .wb-identity-cell { display: grid; gap: var(--s-4); min-width: 0; }
-/* The single-select for an attribute with allowed values: the field's own border, radius and padding, with a chevron
+/* A single-select: the field's own border, radius and padding, with a chevron
    drawn from the text token instead of the native arrow. */
-.wb-identity-cell select.ui-input {
+.ui-select {
   appearance: none;
   -webkit-appearance: none;
   padding-right: var(--s-32);

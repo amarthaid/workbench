@@ -34,6 +34,7 @@ describe("ActionPreview", () => {
     render(<ActionPreview spaceName="acme" action={action} />);
     expect(screen.getByPlaceholderText("dev@example.com")).toBeInTheDocument();
     expect(screen.getByLabelText("status for my_orders").tagName).toBe("SELECT");
+    expect(screen.getByLabelText("status for my_orders")).toHaveClass("ui-select");
     expect(screen.getByLabelText("limit for my_orders")).toHaveAttribute("type", "number");
     expect(screen.getByLabelText("mine for my_orders")).toHaveAttribute("type", "checkbox");
     expect(screen.getByLabelText("note for my_orders")).toHaveAttribute("type", "text");
