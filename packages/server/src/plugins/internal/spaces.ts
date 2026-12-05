@@ -11,6 +11,8 @@ import { safeRelPath } from "../../jots/paths";
 import { isAdminEmail } from "../../auth/admin";
 import { getUserById } from "../../auth/users";
 import { mint } from "../../spaces/pending";
+import { validateSpaceActions } from "../../spaces/actions/wiring";
+import type { Actions } from "../../spaces/actions/types";
 import { delegationFor, recordModeReset } from "../../spaces/delegation";
 import {
   changeShares,
@@ -26,7 +28,7 @@ import {
   parseEmails,
   normalizeTools,
   setShares,
-  toolsHash,
+  spaceContractHash,
   type Space,
   updateSpaceMeta,
   upsertSpace,
@@ -126,22 +128,84 @@ const SUSPENDED_NOTE = "Delegated access is paused until you confirm the new too
 
 const HOW_TO_BUILD =
   "HOW TO BUILD A SPACE: a Space is a static site (root index.html) that runs in a sandboxed iframe inside the workbench portal, for whoever opens it. Its tool calls use the viewer's connections, or the owner's when the owner turned on delegated access in the portal. " +
-  "Load the SDK with <script src=\"/s/_sdk/workbench.js\"></script> (absolute path, exactly this), then call tools with `await workbench.call(integration, tool, args)`, e.g. `await workbench.call(\"github\", \"github_list_prs\", { owner: \"acme\", repo: \"demo-repo\" })` (the bare suffix `list_prs` also works). " +
+  "Load the SDK with <script src=\"/s/_sdk/workbench.js\"></script> (absolute path, exactly this), then call tools with `await workbench.call(integration, tool, args)`, e.g. `await workbench.call(\"github\", \"github_list_prs\", { owner: \"acme\", repo: \"demo-repo\" })` (the bare suffix `list_prs` also works). A Space with `actions` (below) uses `workbench.action` instead and refuses workbench.call. " +
   "Also available: `workbench.me()` -> { email }, and a small per-viewer store: `workbench.store.get(key)`, `.set(key, value)`, `.delete(key)`, `.keys()` (values are JSON, 64 KiB each, 256 KiB per viewer). " +
+  "ACTIONS: a Space meant to be delegated (the owner lends their access to the people it is shared with) MUST use actions, because raw calls would lend every declared tool with any input. Use actions for any Space that writes data or shows only a viewer's own rows. Declare them in `actions` (an object, action name -> definition) and the page calls `await workbench.action(name, params)`, which resolves to { rows: [...] } or { result: {...} } or { ok: true }; `await workbench.actions()` resolves to [{ name, description, params, effect }] so the page can build its UI. The page sets only the params you declare; the server fixes every other argument and shapes the result. `tools` is derived from the actions: omit it (a different list is refused with TOOLS_DERIVED). Definitions are JSON only, never code. " +
+  "ACTION FORMAT: { description (<=200 chars), params?: { <name>: { type, optional? } }, when?: <condition>, steps: [ { tool: <fully-qualified registry tool>, args: {...} } ] (exactly one step), scope, result? }. Names match [a-z][a-z0-9_]{0,39}; at most 32 actions, 16 params each, 64 KiB in all. " +
+  "PARAM TYPES: string (maxLength required, <=2000; only as a whole argument), integer and number (min, max), boolean, enum (values: 1 to 50 strings), uuid, date (YYYY-MM-DD), datetime (RFC 3339), id ([A-Za-z0-9_-]{1,64}), email. An optional param may appear only in an `optional` condition leaf. " +
+  "ARGUMENT VALUES in args (any depth): a literal you pin; { \"$viewer\": \"id\" | \"email\" | \"domain\" | \"groups\" | \"attrs.<declared key>\" }; { \"$param\": \"name\" }; { \"$gen\": \"uuid\" | \"now\" }; or, for a string holding a query language, { \"$template\": \"assignee = {{who}} AND project = OPS\", \"slots\": { \"who\": { \"from\": { \"$viewer\": \"attrs.jira_account_id\" }, \"quote\": \"double\" } } } (quote: single, double or none; a slot value must match [A-Za-z0-9_.@+:-]{1,128}). A reference fills a whole value. A literal object with a $ key, `{{vault:`, and a top-level `account` are refused. Every key must exist in the tool's input schema and the arguments must parse against it; schema defaults are pinned into the stored arguments. Add \"escape\": \"formula\" | \"slack\" to a reference to neutralise free text (Sheets and Slack write tools do it by default). " +
+  "CONDITIONS (when, where, fail_if): { all: [...] } | { any: [...] } | { not: cond } | { left, op, right, optional?: true } with op eq, ne, in, contains, intersects or exists (exists takes no right). Operands: $viewer, $param, $field (where only: a column of the row), $result (fail_if only: a path in the raw tool result), or a literal (a string, number, boolean or list of strings). A missing or null operand makes the leaf false, also under ne. Literals compared with groups start with idp: or wb:. `when` decides who may call; when it is false the answer is ACTION_DENIED, the same as an unknown action. " +
+  "RESULT: omit it and the action returns { ok: true } only. Rows: { rows: \"<dot path to the array, empty for the root>\", header: [\"col\", { name, type }] (matrix rows, first row must match exactly) OR fields: { out: \"path\" | { path, type } } (objects), where?: cond, select: [columns returned, required], limit_arg?: \"<top-level arg holding a literal positive integer>\", fail_if?: [conditions over $result], max_rows?: <=1000 }. One object: { pick: { out: \"path\" }, fail_if? }. Column types: string, number, boolean, email. Add fail_if when a tool reports errors inside a 200 body, and limit_arg when it truncates. " +
+  "SCOPE (required on an action that returns data from a read tool): \"result\" when `where` ties each row to the viewer (a leaf comparing a $field with a $viewer value using eq, in, contains or intersects, not optional); \"query\" when the viewer value goes into the tool's own query through an argument or template slot (the owner's enable step checks it with a canary); \"all_viewers\" when everyone who passes `when` may see the same data (the owner is warned). " +
+  "EXAMPLE: actions: { my_orders: { description: \"Orders in your name\", params: { status: { type: \"enum\", values: [\"open\", \"closed\"], optional: true } }, steps: [ { tool: \"google_sheets_read\", args: { spreadsheetId: \"1AbC\", range: \"Orders!A:F\" } } ], scope: \"result\", result: { rows: \"values\", header: [\"order_id\", { name: \"owner_email\", type: \"email\" }, \"status\", \"total\"], where: { all: [ { left: { $field: \"owner_email\" }, op: \"eq\", right: { $viewer: \"email\" } }, { left: { $field: \"status\" }, op: \"eq\", right: { $param: \"status\" }, optional: true } ] }, select: [\"order_id\", \"status\", \"total\"] } } }. " +
+  "Deploy errors: INVALID_ACTIONS (`errors` is a list of { path, message } with JSON paths), TOOLS_DERIVED. Changing the actions of a delegated Space pauses delegated access until the owner confirms it in the portal; delegating needs actions (ACTIONS_REQUIRED). " +
   "SCREENS AND SHAREABLE LINKS: build one page with several screens, never several HTML files (navigating to another file stops the Space). The screen lives after # in the portal address (/s/<name>#/route), so the address bar can be copied and shared and Back/Forward work. Easiest: use hash links (href=\"#/reports/42\") or a hash router and call `workbench.route.syncHash()` once after loading the SDK; it mirrors the page's location.hash into the portal address and back, and opens a shared link on the right screen. Or drive it yourself: `workbench.route.current` (the route the Space was opened with), `workbench.route.push(route)` / `.replace(route)`, `workbench.route.title(text)` for the tab title, `workbench.route.onChange(cb)` for Back/Forward. A route is text up to 1000 characters starting with /. " +
   "LINKS: `await workbench.openLink(url, { newTab })` opens a workbench path (\"/s/other-space#/x\", same tab by default) or an https link to a host the admin allowed for links (new tab); anything else fails with LINK_NOT_ALLOWED. Call it from a click handler; a plain <a target=_blank> cannot open from a Space. " +
   "VIDEO: ship an explainer inside the Space as a file (<video src=\"./explainer.mp4\" controls>, H.264 MP4, add a .vtt for captions; served with Range so seeking works), or play a hosted video with `await workbench.video.open(url)` (YouTube, Vimeo, Google Drive file, Loom links, or another https host the admin allowed for video); the portal plays it in its own player after the viewer presses Play, EMBED_NOT_ALLOWED when the host is not allowed. Never put an <iframe> to YouTube or similar in the page: it cannot play inside the sandbox. " +
-  "Failures reject with a WorkbenchError carrying `code` (NOT_CONNECTED, DENIED, TOOL_NOT_DECLARED, TOOL_UNAVAILABLE, INVALID_ARGS, UPSTREAM_ERROR, RATE_LIMITED, CONSENT_REQUIRED, TOO_LARGE, TIMEOUT, UNAUTHENTICATED, DELEGATION_OFF, TOOL_NOT_DELEGABLE, LINK_NOT_ALLOWED, EMBED_NOT_ALLOWED), `message`, `integration`, `tool`; render them in the page instead of failing silently. " +
-  "Only tools listed in `tools` can be called; viewers approve that list once, and every destructive call shows them a confirmation they can deny (DENIED). At most 60 calls per minute per viewer. " +
-  "The page has NO network access: the CSP sets connect-src 'none' (no fetch/XHR/WebSocket) and forms and nested frames are blocked. Scripts, styles, images, media and fonts load from the Space's own files or inline (data:/blob: for images, fonts and media); a remote host works only if an admin added it to the trusted origins for that use. So bundle or inline every asset by default (no CDNs, no Google Fonts), and get all data through workbench.call. " +
+  "Failures reject with a WorkbenchError carrying `code` (NOT_CONNECTED, DENIED, TOOL_NOT_DECLARED, TOOL_UNAVAILABLE, INVALID_ARGS, UPSTREAM_ERROR, RATE_LIMITED, CONSENT_REQUIRED, TOO_LARGE, TIMEOUT, UNAUTHENTICATED, DELEGATION_OFF, TOOL_NOT_DELEGABLE, LINK_NOT_ALLOWED, EMBED_NOT_ALLOWED; for actions also ACTIONS_ONLY, ACTION_DENIED, INVALID_PARAMS (with `param`), REAUTH_REQUIRED, RESULT_SHAPE, RESULT_TRUNCATED, RESULT_TOO_LARGE), `message`, `integration`, `tool`; render them in the page instead of failing silently. " +
+  "Only tools listed in `tools` (or used by an action) can be called; viewers approve that list once, and every destructive call shows them a confirmation they can deny (DENIED). At most 60 calls per minute per viewer. " +
+  "The page has NO network access: the CSP sets connect-src 'none' (no fetch/XHR/WebSocket) and forms and nested frames are blocked. Scripts, styles, images, media and fonts load from the Space's own files or inline (data:/blob: for images, fonts and media); a remote host works only if an admin added it to the trusted origins for that use. So bundle or inline every asset by default (no CDNs, no Google Fonts), and get all data through workbench.call or workbench.action. " +
   "Relative URLs resolve inside the Space, so ./app.js and ./style.css work. Vault references ({{vault:...}}) are refused in arguments.";
+
+type Resolved =
+  | { ok: true; tools: string[]; actions: Actions | null }
+  | { ok: false; failure: Record<string, unknown> };
+
+/**
+ * The tool list and actions a deploy or update stores. With actions the list
+ * is derived (a supplied one must equal it). Without, `tools` is the list.
+ * `actions: null` (update only) removes them and then needs `tools`.
+ */
+async function resolveToolsAndActions(
+  rawTools: unknown,
+  rawActions: unknown,
+  opts: { requireTools: boolean; existingActions?: Actions | null }
+): Promise<Resolved> {
+  if (rawActions !== undefined && rawActions !== null) {
+    const v = await validateSpaceActions(rawActions);
+    if (!v.ok) {
+      const shown = v.errors.slice(0, 5).map((e) => (e.path ? `${e.path}: ${e.message}` : e.message));
+      return {
+        ok: false,
+        failure: {
+          error: "INVALID_ACTIONS",
+          message: `The actions are not valid (${v.errors.length} error${v.errors.length === 1 ? "" : "s"}): ${shown.join(" | ")}`,
+          errors: v.errors,
+        },
+      };
+    }
+    if (rawTools !== undefined) {
+      const given = checkTools(rawTools);
+      if (!given.ok) return { ok: false, failure: given.tool ? { error: given.error, tool: given.tool, message: given.message } : { error: given.error, message: given.message } };
+      if (JSON.stringify(given.tools) !== JSON.stringify(v.tools)) {
+        return {
+          ok: false,
+          failure: {
+            error: "TOOLS_DERIVED",
+            message: `With actions, tools is derived from them: ${JSON.stringify(v.tools)}. Omit tools, or send exactly that list.`,
+            tools: v.tools,
+          },
+        };
+      }
+    }
+    return { ok: true, tools: v.tools, actions: v.actions };
+  }
+  // No actions in this call (absent, or null to remove them).
+  if (rawTools === undefined) {
+    if (!opts.requireTools) return { ok: true, tools: [], actions: null }; // caller keeps the stored list
+    return { ok: false, failure: { error: "INVALID_TOOLS", message: "Send tools, or actions (tools is then derived)." } };
+  }
+  const checked = checkTools(rawTools);
+  if (!checked.ok) return { ok: false, failure: checked.tool ? { error: checked.error, tool: checked.tool, message: checked.message } : { error: checked.error, message: checked.message } };
+  return { ok: true, tools: checked.tools, actions: null };
+}
 
 const tools: PluginTool[] = [
   {
     name: "deploy_space",
     description:
       "Create or replace a Space: a live web app at /s/<name> in the workbench portal that calls integrations as the viewer (or with the owner's access, when the owner turned on delegated access). " +
-      "`tools` lists the fully-qualified registry tool names the page may call (find them with search_tools; internal plugins and custom apps are refused with TOOL_NOT_ALLOWED). " +
+      "`tools` lists the fully-qualified registry tool names the page may call (find them with search_tools; internal plugins and custom apps are refused with TOOL_NOT_ALLOWED). Instead of `tools`, send `actions` (see ACTIONS below; required for a Space you will delegate): `tools` is then derived and optional. Redeploying without `actions` removes a Space's actions. " +
       "`visibility`: 'private' (only you), 'org' (any signed-in user of this workbench) or 'users' (the emails in `users`, required then). Deploying over an existing Space replaces its share list with `users` (empty if omitted); to grant or revoke one person use update_space with add_users / remove_users. " +
       "Delegated access (calls run with your connections) is turned on only by you in the portal; `delegate_access: false` turns it off, `true` is refused (DELEGATION_PORTAL_ONLY). A redeploy keeps the current setting unless the Space becomes private, which turns it off. While it is on, widening who can open the Space (to org, or adding anyone to `users`) is refused (DELEGATION_PORTAL_ONLY). The result has `delegate_access` (stored) and `delegation_active` (in effect now). " +
       "Metadata is saved at once; the files come from an upload: package your site directory as a gzip tarball and POST it to the returned uploadUrl within ~5 min, e.g. `tar czf - -C <dir> . | curl --data-binary @- -H 'Content-Type: application/gzip' <uploadUrl>`. " +
@@ -153,7 +217,8 @@ const tools: PluginTool[] = [
       name: z.string(),
       title: z.string().min(1),
       description: z.string().optional(),
-      tools: z.array(z.string()),
+      tools: z.array(z.string()).optional(),
+      actions: z.record(z.string(), z.unknown()).optional(),
       visibility: z.enum(["private", "org", "users"]),
       users: z.array(z.string()).optional(),
       delegate_access: z.boolean().optional(),
@@ -163,8 +228,8 @@ const tools: PluginTool[] = [
       if (!isValidSpaceName(args.name)) return { error: "INVALID_NAME", message: "Use lowercase letters, digits and hyphens (not _sdk or upload), at most 64 characters." };
       const existing = await getSpace(args.name);
       if (existing && existing.ownerId !== ctx.userId) return { error: "SPACE_NAME_TAKEN" };
-      const checked = checkTools(args.tools);
-      if (!checked.ok) return checked.tool ? { error: checked.error, tool: checked.tool, message: checked.message } : { error: checked.error, message: checked.message };
+      const resolved = await resolveToolsAndActions(args.tools, args.actions, { requireTools: true });
+      if (!resolved.ok) return resolved.failure;
       let emails: string[] = [];
       if (args.visibility === "users") {
         if (!Array.isArray(args.users) || args.users.length === 0) {
@@ -190,7 +255,8 @@ const tools: PluginTool[] = [
         ownerId: ctx.userId,
         title: args.title,
         description: args.description ?? null,
-        tools: checked.tools,
+        tools: resolved.tools,
+        actions: resolved.actions,
         visibility: args.visibility as Visibility,
         ...(args.delegate_access === false ? { accessMode: "viewer" as const } : {}),
       });
@@ -206,12 +272,13 @@ const tools: PluginTool[] = [
         expiresAt,
         maxBytes: config.SPACES_MAX_BYTES,
         url: spaceUrl(args.name),
+        has_actions: resolved.actions !== null,
       };
       const after = await getSpace(args.name);
       if (after) Object.assign(out, await delegationFields(after));
       // Still delegated, and this redeploy changed the confirmed tool list.
       const stillOwner = existing?.accessMode === "owner" && !saved.modeReset;
-      if (stillOwner && !delegationSuspended(existing) && toolsHash(checked.tools) !== existing.delegatedToolsHash) {
+      if (stillOwner && !delegationSuspended(existing) && spaceContractHash({ tools: resolved.tools, actions: resolved.actions }) !== existing.delegatedToolsHash) {
         Object.assign(out, { delegation_suspended: true, note: SUSPENDED_NOTE });
       }
       return out;
@@ -220,7 +287,7 @@ const tools: PluginTool[] = [
   {
     name: "update_space",
     description:
-      "Change a Space you own. `title`, `description`, `tools`, `visibility` and the share list apply immediately, without an upload (changing `tools` asks every viewer to approve again; `tools` replaces the whole list). " +
+      "Change a Space you own. `title`, `description`, `tools`, `visibility` and the share list apply immediately, without an upload (changing `tools` asks every viewer to approve again; `tools` replaces the whole list). Send `actions` to define or replace the Space's actions (see ACTIONS below; `tools` is then derived, omit it; the same ask-again and pause rules apply); `actions: null` removes them and needs `tools`. A Space with actions cannot take a separate `tools` list (TOOLS_DERIVED). " +
       "Share list: `add_users` / `remove_users` add or remove emails and leave everyone else on the list; use them to grant or revoke one person. `users` REPLACES the entire list (anyone not in it loses access); it cannot be combined with `add_users` / `remove_users`. list_spaces shows the current list. " +
       "Pass `files: true` (or a `delete` list) to also get a patch upload: the archive you upload is overlaid onto the live files, `delete` paths are removed first, and files you do not mention stay. Upload the same way as deploy_space, e.g. `tar czf - -C <dir> index.html | curl --data-binary @- -H 'Content-Type: application/gzip' <uploadUrl>`. " +
       "Call list_space_files to see the current tree. The merged tree must fit maxBytes (50 MiB by default) / <=1000 files and keep a root index.html. " +
@@ -233,6 +300,7 @@ const tools: PluginTool[] = [
       title: z.string().min(1).optional(),
       description: z.string().optional(),
       tools: z.array(z.string()).optional(),
+      actions: z.record(z.string(), z.unknown()).nullable().optional(),
       visibility: z.enum(["private", "org", "users"]).optional(),
       users: z.array(z.string()).optional(),
       add_users: z.array(z.string()).optional(),
@@ -250,7 +318,28 @@ const tools: PluginTool[] = [
 
       // Validate everything before changing anything.
       let toolList: string[] | undefined;
-      if (args.tools !== undefined) {
+      let actionsPatch: Actions | null | undefined;
+      if (args.actions === null) {
+        if (args.tools === undefined) {
+          return { error: "TOOLS_REQUIRED", message: "Removing the actions needs the tools list the Space will keep: send tools." };
+        }
+        const r = await resolveToolsAndActions(args.tools, null, { requireTools: true });
+        if (!r.ok) return r.failure;
+        toolList = r.tools;
+        actionsPatch = null;
+      } else if (args.actions !== undefined) {
+        const r = await resolveToolsAndActions(args.tools, args.actions, { requireTools: false });
+        if (!r.ok) return r.failure;
+        toolList = r.tools;
+        actionsPatch = r.actions;
+      } else if (args.tools !== undefined) {
+        if (existing.actions) {
+          return {
+            error: "TOOLS_DERIVED",
+            message: "This Space's tools are derived from its actions. Send actions to change them, or actions: null with tools to remove them.",
+            tools: existing.tools,
+          };
+        }
         const checked = checkTools(args.tools);
         if (!checked.ok) return checked.tool ? { error: checked.error, tool: checked.tool, message: checked.message } : { error: checked.error, message: checked.message };
         toolList = checked.tools;
@@ -311,6 +400,7 @@ const tools: PluginTool[] = [
         title: args.title,
         description: args.description,
         tools: toolList,
+        ...(actionsPatch !== undefined ? { actions: actionsPatch } : {}),
         visibility,
         ...(args.delegate_access === false ? { accessMode: "viewer" as const } : {}),
       });
@@ -341,6 +431,7 @@ const tools: PluginTool[] = [
           title: updated.title,
           description: updated.description,
           tools: updated.tools,
+          has_actions: updated.actions !== null,
           visibility: updated.visibility,
           users: await getShares(updated.name),
           ...(await delegationFields(updated)),
@@ -361,7 +452,7 @@ const tools: PluginTool[] = [
   {
     name: "list_spaces",
     description:
-      "List the Spaces you own (name, title, visibility, tools, users (the share list), url, updatedAt; `live` is false until the first upload lands; `delegate_access` is the stored setting (you turned delegated access on in the portal), `delegation_active` whether calls run with your connections right now, `delegation_suspended` true when the tool list changed since you confirmed it). Admins may pass `all: true` to list every Space with its owner's email.",
+      "List the Spaces you own (name, title, visibility, tools, `has_actions`, users (the share list), url, updatedAt; `live` is false until the first upload lands; `delegate_access` is the stored setting (you turned delegated access on in the portal), `delegation_active` whether calls run with your connections right now, `delegation_suspended` true when the tool list changed since you confirmed it). Admins may pass `all: true` to list every Space with its owner's email.",
     integration: SPACES_INTEGRATION_NAME,
     effect: "read",
     inputSchema: z.object({ all: z.boolean().optional() }),
@@ -375,6 +466,7 @@ const tools: PluginTool[] = [
             title: s.title,
             visibility: s.visibility,
             tools: s.tools,
+            has_actions: s.actions !== null,
             users: await getShares(s.name),
             url: spaceUrl(s.name),
             updatedAt: s.updatedAt,
@@ -392,6 +484,7 @@ const tools: PluginTool[] = [
           title: s.title,
           visibility: s.visibility,
           tools: s.tools,
+          has_actions: s.actions !== null,
           users: await getShares(s.name),
           url: spaceUrl(s.name),
           updatedAt: s.updatedAt,

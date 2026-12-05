@@ -5,6 +5,7 @@ import { effectOf, type ToolEffect } from "@a-workbench/shared";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { registry } from "../plugins/registry";
 import { createContext } from "../plugins/context";
+import { UpstreamStatusError } from "../plugins/upstream-status";
 import { auditLogger } from "../audit/logger";
 import { getToken, listAccounts } from "../auth/tokens";
 import { selectAccount, discoverableAccounts, ACCOUNT_MAX_LENGTH, type AccountView } from "./account-select";
@@ -365,15 +366,16 @@ export async function executeSingle(
   toolName: string,
   rawArgs: Record<string, unknown>,
   preSubstituted?: Map<string, string>,
-  opts?: { account?: string }
+  opts?: { account?: string; strictHttp?: boolean; auditArgs?: Record<string, unknown> }
 ): Promise<ExecResult> {
+  const run = { account: opts?.account, strictHttp: opts?.strictHttp, auditArgs: opts?.auditArgs };
   // An ordinary call never carries an actor, even inside a scope that has one.
   const audit = currentAuditContext();
   if (audit?.actor_user_id !== undefined) {
     const { actor_user_id: _actor, ...rest } = audit;
-    return runWithAuditContext(rest, () => runSingle(userId, toolName, rawArgs, preSubstituted, { account: opts?.account }));
+    return runWithAuditContext(rest, () => runSingle(userId, toolName, rawArgs, preSubstituted, run));
   }
-  return runSingle(userId, toolName, rawArgs, preSubstituted, { account: opts?.account });
+  return runSingle(userId, toolName, rawArgs, preSubstituted, run);
 }
 
 /**
@@ -397,10 +399,15 @@ export async function executeDelegated(
   rawArgs: Record<string, unknown>,
   // The owner's connection a delegated Space pinned. Never a caller-supplied
   // alias: a delegated call ignores `account` and reveals no owner account name.
-  opts?: { connectionId?: number }
+  opts?: { connectionId?: number; strictHttp?: boolean; auditArgs?: Record<string, unknown> }
 ): Promise<ExecResult> {
   return runWithAuditContext({ ...(currentAuditContext() ?? {}), actor_user_id: actorUserId }, () =>
-    runSingle(ownerId, toolName, rawArgs, undefined, { actorUserId, connectionId: opts?.connectionId })
+    runSingle(ownerId, toolName, rawArgs, undefined, {
+      actorUserId,
+      connectionId: opts?.connectionId,
+      strictHttp: opts?.strictHttp,
+      auditArgs: opts?.auditArgs,
+    })
   );
 }
 
@@ -409,13 +416,20 @@ async function runSingle(
   toolName: string,
   rawArgs: Record<string, unknown>,
   preSubstituted?: Map<string, string>,
-  opts?: { actorUserId?: string; account?: string; connectionId?: number }
+  opts?: {
+    actorUserId?: string;
+    account?: string;
+    connectionId?: number;
+    strictHttp?: boolean;
+    // Recorded instead of the arguments (a Space action: its params, not the resolved arguments).
+    auditArgs?: Record<string, unknown>;
+  }
 ): Promise<ExecResult> {
   const actor = opts?.actorUserId;
   // What the audit log may record of the arguments (AUDIT_PAYLOAD): the ones
   // the agent sent, `{{vault:…}}` references unresolved. Never for the vault's
   // own tools, whose arguments are the secrets themselves.
-  const auditArgs = toolName.startsWith("vault_") ? undefined : rawArgs;
+  const auditArgs = toolName.startsWith("vault_") ? undefined : (opts?.auditArgs ?? rawArgs);
   const targetTool = registry.getTool(toolName);
   if (!targetTool && !actor) {
     const appTool = await getToolForUser(userId, toolName);
@@ -648,13 +662,16 @@ async function runSingle(
         });
       }
 
+      const strict = opts?.strictHttp ? { strictHttp: true } : {};
       try {
         const toolCtx =
           connectionId !== undefined
-            ? await createContext(userId, targetTool.integration, { ...(actor ? NO_RECONNECT : {}), connectionId })
+            ? await createContext(userId, targetTool.integration, { ...(actor ? NO_RECONNECT : {}), connectionId, ...strict })
             : actor
-              ? await createContext(userId, targetTool.integration, NO_RECONNECT)
-              : await createContext(userId, targetTool.integration);
+              ? await createContext(userId, targetTool.integration, { ...NO_RECONNECT, ...strict })
+              : opts?.strictHttp
+                ? await createContext(userId, targetTool.integration, strict)
+                : await createContext(userId, targetTool.integration);
         const result = scrubVaultValues(
           await targetTool.handler(toolCtx, parsedArgs as Record<string, unknown>),
           scrubEntries,
@@ -755,6 +772,9 @@ async function runSingle(
         // The stored grant is dead (no refresh token, or the provider refused
         // it): the caller's fix is to reconnect, so say NOT_CONNECTED, not a
         // generic upstream failure. A Space maps this to its own NOT_CONNECTED.
+        if (e instanceof UpstreamStatusError) {
+          return { error: "UPSTREAM_STATUS", message: `Upstream answered ${e.status}.` };
+        }
         if (e instanceof TokenRefreshError) {
           return {
             error: "NOT_CONNECTED",

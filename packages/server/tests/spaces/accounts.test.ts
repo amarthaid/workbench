@@ -99,6 +99,8 @@ afterAll(async () => {
 beforeEach(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), "spaces-acc-"));
   flag.MULTI_ACCOUNT_ENABLED = true;
+  // These tests drive raw delegated calls; the default now requires actions.
+  config.SPACES_DELEGATED_RAW_CALLS = true;
   await resetSpacesDb();
   _resetRateLimitForTest();
   for (const [id, email] of [["u1", "dev@example.com"], ["u2", "qa@example.com"]]) {
@@ -116,6 +118,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   flag.MULTI_ACCOUNT_ENABLED = false;
+  config.SPACES_DELEGATED_RAW_CALLS = false;
   await app.close();
   fs.rmSync(tmp, { recursive: true, force: true });
 });

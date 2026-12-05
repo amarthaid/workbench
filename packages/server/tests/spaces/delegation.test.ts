@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { config } from "../../src/config";
 import { auditLogger } from "../../src/audit/logger";
 import { db } from "../../src/db";
 import { setPermission } from "../../src/permissions/store";
@@ -29,9 +30,14 @@ async function delegated(): Promise<Space> {
 }
 
 beforeEach(async () => {
+  // These tests drive raw delegated calls; the default now requires actions.
+  config.SPACES_DELEGATED_RAW_CALLS = true;
   await resetSpacesDb();
   await seedUser("u1", "dev@example.com");
   await seedUser("u2", "qa@example.com");
+});
+afterEach(() => {
+  config.SPACES_DELEGATED_RAW_CALLS = false;
 });
 
 describe("mayEnableDelegation", () => {

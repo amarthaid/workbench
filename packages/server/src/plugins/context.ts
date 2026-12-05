@@ -9,6 +9,9 @@ import { reconnectSession } from "../auth/reconnect/runner";
 import { updateReconnectState } from "../auth/reconnect/state";
 import { resolveCookieAuth, instanceUrlFromConfig, cookieOrigin, instanceRequestError } from "../auth/cookie-instance";
 import { normalizeInstanceUrl } from "../auth/instance-url";
+import { UpstreamStatusError } from "./upstream-status";
+
+export { UpstreamStatusError };
 
 // A login bounce means the upstream never processed the request, so it is
 // safe to re-send, but only a body we still hold. A stream is spent.
@@ -66,6 +69,10 @@ export interface CreateContextOptions {
   // false: a dead cookie session is returned as is, never revived through the
   // reconnect recipe (a call made on someone else's behalf, a delegated Space).
   autoReconnect?: boolean;
+  // true: ctx.http throws UpstreamStatusError on any non-2xx answer (3xx
+  // included), so a handler that reads `(await r.json()).items ?? []` can never
+  // turn an upstream error into an empty result. Used by Space actions.
+  strictHttp?: boolean;
 }
 
 // Pre-fetch connection config so getConfig() can stay synchronous on ToolContext.
@@ -311,5 +318,16 @@ export async function createContext(
       return send(tokenData.accessToken);
     },
   };
+  if (opts?.strictHttp) {
+    const inner = ctx.http.bind(ctx);
+    ctx.http = async (url, init) => {
+      const res = await inner(url, init);
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new UpstreamStatusError(res.status);
+      }
+      return res;
+    };
+  }
   return ctx;
 }

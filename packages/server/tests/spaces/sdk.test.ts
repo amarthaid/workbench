@@ -526,3 +526,38 @@ describe("Space SDK", () => {
     expect(await p).toMatchObject({ code: "TIMEOUT", integration: "acme", tool: "list_items" });
   });
 });
+
+describe("Space SDK: actions", () => {
+  it("action sends exactly { name, params } and actions() sends an empty payload", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell((m) => ({ ok: true, result: { echo: m.payload } }));
+    dispatch(handshake(parent, s.port2));
+    const params = { status: "open" };
+    const p = win.workbench.action("my_orders", params);
+    params.status = "closed"; // mutated after the call: the copy was taken
+    expect(await p).toEqual({ echo: { name: "my_orders", params: { status: "open" } } });
+    expect(await win.workbench.action("ping")).toEqual({ echo: { name: "ping", params: {} } });
+    expect(await win.workbench.actions()).toEqual({ echo: {} });
+    expect(s.seen.map((m) => m.type)).toEqual(["action", "action", "actions"]);
+    expect(Object.keys(s.seen[0].payload).sort()).toEqual(["name", "params"]);
+    expect(Object.keys(s.seen[0]).sort()).toEqual(["__wb", "id", "payload", "type"]);
+  });
+
+  it("action rejects a bad name or non-plain params with INVALID_ARGS before sending", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell(() => ({ ok: true, result: null }));
+    dispatch(handshake(parent, s.port2));
+    for (const bad of [[""], [undefined], [42], ["a", []], ["a", null], ["a", "x"], ["a", new Date()], ["a", { f: () => 1 }]] as unknown[][]) {
+      await expect(win.workbench.action(...bad)).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    }
+    expect(s.seen).toHaveLength(0);
+  });
+
+  it("action queues before the port and surfaces a server error code", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell(() => ({ ok: false, error: { code: "ACTION_DENIED", message: "nope" } }));
+    const p = win.workbench.action("a", {});
+    dispatch(handshake(parent, s.port2));
+    await expect(p).rejects.toMatchObject({ code: "ACTION_DENIED", message: "nope" });
+  });
+});

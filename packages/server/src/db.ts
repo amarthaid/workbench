@@ -505,6 +505,8 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     "ALTER TABLE spaces ADD COLUMN delegate_accounts TEXT",
     // null (never pinned), pinned, or paused: a durable marker so a restart never re-pins a paused Space.
     "ALTER TABLE spaces ADD COLUMN delegate_accounts_state TEXT",
+    // JSON object (canonical Space actions) or NULL. See spaces/actions.
+    "ALTER TABLE spaces ADD COLUMN actions TEXT",
     "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
     "ALTER TABLE space_consents ADD COLUMN auto_tools TEXT",
     "ALTER TABLE space_consents ADD COLUMN space_updated_at INTEGER",
@@ -586,6 +588,7 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegated_tools_hash TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts_state TEXT;
+    ALTER TABLE spaces ADD COLUMN IF NOT EXISTS actions TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS auto_tools TEXT;
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS space_updated_at BIGINT;

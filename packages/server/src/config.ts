@@ -218,6 +218,14 @@ export const configSchema = z.object({
   // cap so a Space can ship a short explainer video.
   SPACES_MAX_BYTES: z.coerce.number().int().positive().default(52_428_800),
   SPACES_MAX_FILES: z.coerce.number().int().positive().default(1000),
+  // true: a Space with delegated access and no actions keeps the raw call route
+  // (any declared tool, any input, with the owner's access). Default false: a
+  // delegated Space must use actions. A stopgap for deployments that need time
+  // to migrate.
+  SPACES_DELEGATED_RAW_CALLS: z
+    .enum(["true", "false", "1", "0"])
+    .default("false")
+    .transform((v) => v === "true" || v === "1"),
   // The agent file workspace. Its own mount, deliberately: RWX on a shared PVC
   // solves visibility between pods, not capacity, and a growing per-user tree
   // sharing a volume with tokens.db is

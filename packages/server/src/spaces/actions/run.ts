@@ -11,6 +11,7 @@ import {
   type ActionTool,
   type ActionViewer,
   type Executor,
+  type ParamDef,
 } from "./types";
 
 export type { ActionOutcome, Executor, ActionViewer };
@@ -22,23 +23,26 @@ function err(code: ActionErrorCode, message: string, param?: string): ActionOutc
 const DENIED = "This action is not available.";
 const UPSTREAM = "The integration returned an error.";
 
+type PrecheckInput = {
+  viewer: ActionViewer;
+  params: unknown;
+  skipWhen?: boolean;
+  tool: ActionTool;
+  now?: () => Date;
+  uuid?: () => string;
+};
+
+type Prechecked =
+  | { ok: true; args: Record<string, unknown>; paramValues: Record<string, unknown>; paramDefs: Record<string, ParamDef> }
+  | { ok: false; status: number; code: string; message: string; param?: string };
+
 /**
- * Run one action for one viewer: `when`, params, argument resolution, the
- * tool call (through `execute`) and result shaping. Access, consent, rate
- * limits, identity freshness, confirmation and audit belong to the route.
+ * The steps of runAction that run before the tool is called: `when`, params and
+ * argument resolution. Nothing is executed. Returns the same failure outcomes
+ * as runAction, so a route can refuse (and ask nothing of the viewer) before it
+ * asks for confirmation.
  */
-export async function runAction(
-  def: ActionDef,
-  input: {
-    viewer: ActionViewer;
-    params: unknown;
-    skipWhen?: boolean;
-    tool: ActionTool;
-    execute: Executor;
-    now?: () => Date;
-    uuid?: () => string;
-  }
-): Promise<ActionOutcome> {
+export function precheckAction(def: ActionDef, input: PrecheckInput): Prechecked {
   const { viewer, tool } = input;
   const paramDefs = def.params ?? {};
 
@@ -46,8 +50,8 @@ export async function runAction(
   // fails `when` learns nothing about the params.
   const p = normaliseParams(paramDefs, input.params);
   const condEnv = { viewer, params: p.ok ? p.values : {}, paramDefs };
-  if (def.when && !input.skipWhen && !evalCond(def.when, condEnv)) return err("ACTION_DENIED", DENIED);
-  if (!p.ok) return err("INVALID_PARAMS", p.message, p.param);
+  if (def.when && !input.skipWhen && !evalCond(def.when, condEnv)) return err("ACTION_DENIED", DENIED) as Prechecked;
+  if (!p.ok) return err("INVALID_PARAMS", p.message, p.param) as Prechecked;
 
   const step = def.steps[0];
   const base = { viewer, params: p.values, paramDefs, textSink: tool.textSink, now: input.now, uuid: input.uuid };
@@ -58,9 +62,22 @@ export async function runAction(
     if (alt.ok && tool.inputSchema.safeParse(alt.args).success) r = alt;
   }
   if (!r.ok) {
-    return r.kind === "denied" ? err("ACTION_DENIED", DENIED) : err("INVALID_PARAMS", r.message, r.param);
+    return (r.kind === "denied" ? err("ACTION_DENIED", DENIED) : err("INVALID_PARAMS", r.message, r.param)) as Prechecked;
   }
-  const args = r.args;
+  return { ok: true, args: r.args, paramValues: p.values, paramDefs };
+}
+
+/**
+ * Run one action for one viewer: `when`, params, argument resolution, the
+ * tool call (through `execute`) and result shaping. Access, consent, rate
+ * limits, identity freshness, confirmation and audit belong to the route.
+ */
+export async function runAction(def: ActionDef, input: PrecheckInput & { execute: Executor }): Promise<ActionOutcome> {
+  const { viewer, tool } = input;
+  const pre = precheckAction(def, input);
+  if (!pre.ok) return pre;
+  const { args, paramDefs } = pre;
+  const pvalues = pre.paramValues;
 
   let res;
   try {
@@ -85,7 +102,7 @@ export async function runAction(
   if (size > LIMITS.maxRawBytes) return err("RESULT_TOO_LARGE", "The result is too large.");
 
   if (!def.result) return { ok: true, body: { ok: true } };
-  const shaped = shapeResult(def.result, raw, { viewer, params: p.values, paramDefs }, args);
+  const shaped = shapeResult(def.result, raw, { viewer, params: pvalues, paramDefs }, args);
   if (!shaped.ok) return { ok: false, status: shaped.status, code: shaped.code, message: shaped.message };
   return { ok: true, body: shaped.body, ...(shaped.stats ? { stats: shaped.stats } : {}) };
 }
