@@ -1098,6 +1098,60 @@ export function userStatus(u: Pick<AdminUser, "status" | "disabled_at">): AdminU
 export const fetchAdminUsers = () =>
   adminGet<{ users: AdminUser[]; total: number }>("/api/admin/users", "users");
 
+/** One user's page: the list row plus what the Overview needs. */
+export interface AdminUserDetail extends AdminUser {
+  spaces_owned: number;
+  delegated_spaces: number;
+  /** How the person signs in, null when unknown. */
+  provider: "google" | "keycloak" | null;
+  /** Unix milliseconds of the last identity sync, null when never synced. */
+  identity_synced_at: number | null;
+}
+
+/** GET /api/admin/users/:id. Null when the user does not exist. */
+export async function fetchAdminUser(id: string): Promise<AdminUserDetail | null> {
+  const res = await fetch(`${API_URL}/api/admin/users/${encodeURIComponent(id)}`, { headers: getHeaders() });
+  if (res.status === 401) {
+    localStorage.removeItem("awb_token");
+    window.location.href = "/login";
+    throw new Error("Unauthorized");
+  }
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error("Failed to fetch user");
+  return res.json();
+}
+
+export interface AdminUserConnection {
+  integration: string;
+  integration_name: string;
+  /** "custom_app" for a custom OAuth app's connection. */
+  kind: "integration" | "custom_app";
+  status: "connected" | "needs_reconnect";
+  /** Unix seconds. */
+  connected_at: number;
+}
+
+/** GET /api/admin/users/:id/connections. No account identity and no token data. */
+export const fetchAdminUserConnections = (id: string) =>
+  adminGet<{ connections: AdminUserConnection[] }>(
+    `/api/admin/users/${encodeURIComponent(id)}/connections`,
+    "connections"
+  );
+
+export interface AdminUserSpace {
+  name: string;
+  title: string;
+  visibility: "private" | "users" | "org";
+  delegate_access: boolean;
+  delegation_suspended: boolean;
+  /** Unix milliseconds. */
+  updated_at: number;
+}
+
+/** GET /api/admin/users/:id/spaces: the Spaces this user owns, newest first. `truncated` when the server stopped at 200. */
+export const fetchAdminUserSpaces = (id: string) =>
+  adminGet<{ spaces: AdminUserSpace[]; truncated: boolean }>(`/api/admin/users/${encodeURIComponent(id)}/spaces`, "Spaces");
+
 const ADMIN_ACTION_MESSAGES: Record<string, string> = {
   cannot_disable_self: "You can't disable your own account.",
   cannot_disable_admin: "Admins named in ADMIN_EMAILS can't be disabled here.",

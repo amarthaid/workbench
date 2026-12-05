@@ -1146,8 +1146,7 @@ body {
 .wb-page-toolbar .ui-tabs { align-items: stretch; }
 .wb-toolbar-controls input.ui-input { min-width: 220px; }
 
-/* Admin > Users: the per-user permissions panel, opened under its row. */
-.ui-table tbody tr.wb-perm-tr td { background: var(--bg-sunk); padding: var(--s-12) var(--s-16); }
+/* Admin > Users > a user: the permissions panel. */
 .wb-perm-panel .ui-box { background: var(--surface); }
 .wb-perm-row { justify-content: space-between; align-items: center; }
 .wb-perm-text { display: grid; gap: var(--s-2); min-width: 0; }
@@ -2501,3 +2500,35 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .wb-identity-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--s-8); padding: var(--s-8) var(--s-16); }
 .wb-attr-form { display: grid; gap: var(--s-12); }
 .wb-attr-spaces { margin: var(--s-4) 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: var(--s-4); }
+
+/* Admin > Users > one user's page. */
+.wb-user-link { color: var(--accent); font-weight: 500; text-decoration: none; overflow-wrap: anywhere; }
+.wb-user-link:hover { text-decoration: underline; }
+.wb-user-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.ui-table tbody tr.wb-user-row { cursor: pointer; }
+.ui-table tbody tr.wb-user-row:hover td { background: var(--bg-sunk); }
+.wb-crumbs { display: flex; align-items: center; gap: var(--s-8); font-size: 13px; color: var(--text-3); min-width: 0; }
+.wb-crumbs .wb-page-back { margin-bottom: 0; font-size: 13px; }
+.wb-crumb-here { color: var(--text-2); overflow-wrap: anywhere; min-width: 0; }
+.wb-user-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-16); flex-wrap: wrap; }
+.wb-user-head-main { display: grid; gap: var(--s-4); min-width: 0; }
+.wb-user-title-row { display: flex; align-items: center; gap: var(--s-12); flex-wrap: wrap; min-width: 0; }
+.wb-user-title { font-size: 20px; font-weight: 700; letter-spacing: -0.02em; color: var(--text); overflow-wrap: anywhere; }
+.wb-user-meta { display: flex; flex-wrap: wrap; gap: var(--s-4) var(--s-8); font-size: 13px; color: var(--text-3); margin: 0; }
+.wb-user-head-side { display: grid; gap: var(--s-8); justify-items: end; }
+.wb-user-head-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--s-8); }
+.wb-btn-danger-text { color: var(--danger); }
+.wb-user-skel-title { width: 280px; max-width: 100%; height: 20px; }
+.wb-user-skel-meta { width: 180px; height: 12px; margin-top: var(--s-4); }
+.wb-user-tabs { border-bottom: 1px solid var(--border); overflow-x: auto; scrollbar-width: none; }
+.wb-user-tabs::-webkit-scrollbar { display: none; }
+.wb-user-tabs .ui-tabs { gap: var(--s-16); flex-wrap: nowrap; }
+.wb-user-tabs .ui-tab { white-space: nowrap; }
+.wb-kv-row { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: var(--s-8); }
+.wb-kv-label { font-size: 13px; color: var(--text-3); }
+.wb-kv-value { min-width: 0; overflow-wrap: anywhere; }
+.wb-logo-row .ui-list-row-tile { border: 0; background: transparent; width: 28px; height: 28px; }
+@media (max-width: 520px) { .wb-kv-row { grid-template-columns: minmax(0, 1fr); gap: var(--s-2); } }
+.wb-user-head { min-height: 52px; }
+.wb-card-error { display: flex; align-items: center; justify-content: space-between; gap: var(--s-12); flex-wrap: wrap; }
+.wb-custom-app-icon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; color: var(--text-3); }

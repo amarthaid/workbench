@@ -1,4 +1,5 @@
 import { useId, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { DECISION_NOTE_MAX } from "../../approvals-api";
 import { shortDate } from "../../format";
 import { Button } from "../ui/Button";
@@ -8,6 +9,8 @@ export const DELEGATED_WARNING = "This Space runs with your connected apps. Appr
 export interface ApprovalRowProps {
   /** Who is asking. Text only. */
   who: string;
+  /** Makes the name a link (an admin's request opens that user's page). */
+  whoHref?: string;
   /** What they ask for, when the list mixes Spaces. */
   what?: ReactNode;
   /** Unix seconds. */
@@ -29,6 +32,7 @@ export interface ApprovalRowProps {
  */
 export function ApprovalRow({
   who,
+  whoHref,
   what,
   createdAt,
   message,
@@ -46,7 +50,9 @@ export function ApprovalRow({
   return (
     <li className="wb-approval">
       <div className="wb-approval-head">
-        <span className="wb-approval-who">{who}</span>
+        <span className="wb-approval-who">
+          {whoHref ? <Link className="wb-user-link" to={whoHref}>{who}</Link> : who}
+        </span>
         <span className="wb-approval-date">{shortDate(createdAt)}</span>
       </div>
       {what && <div className="wb-approval-what">{what}</div>}

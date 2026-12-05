@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { renderWithClient } from "../../test-utils";
 import { shortDate } from "../../format";
 import ApprovalsTab from "./ApprovalsTab";
@@ -11,10 +12,18 @@ const api = vi.hoisted(() => ({
 }));
 vi.mock("../../approvals-api", async (orig) => ({ ...(await orig<typeof import("../../approvals-api")>()), ...api }));
 
+const renderTab = () =>
+  renderWithClient(
+    <MemoryRouter>
+      <ApprovalsTab />
+    </MemoryRouter>
+  );
+
 const NOW = Math.floor(Date.now() / 1000);
 const item = (n: number, over: Record<string, unknown> = {}) => ({
   id: `a${n}`,
   kind: "account.activate" as const,
+  requester_id: `u${n}`,
   requester_email: `user${n}@example.com`,
   message: `please let me in ${n}`,
   created_at: NOW - 3600 * n,
@@ -29,8 +38,15 @@ beforeEach(() => {
 });
 
 describe("ApprovalsTab", () => {
+  it("links each requester to that user's page", async () => {
+    renderTab();
+    expect(await screen.findByRole("link", { name: "user1@example.com" })).toHaveAttribute("href", "/admin/users/u1");
+    expect(screen.getByRole("link", { name: "user2@example.com" })).toHaveAttribute("href", "/admin/users/u2");
+    expect(screen.getByRole("link", { name: "user1@example.com" })).toHaveClass("wb-user-link");
+  });
+
   it("shows the count badge, the banner, and each request with email, date and message", async () => {
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     expect(await screen.findByText("user1@example.com")).toBeInTheDocument();
     expect(screen.getByLabelText("2 waiting")).toHaveTextContent("2");
     expect(screen.getByRole("status")).toHaveTextContent("2 accounts are waiting for approval.");
@@ -39,13 +55,13 @@ describe("ApprovalsTab", () => {
   });
 
   it("states that Disable on the Users tab is the permanent no", async () => {
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     expect(await screen.findByText(/Disable on the Users tab is the permanent no/)).toBeInTheDocument();
   });
 
   it("uses the singular for one request", async () => {
     api.fetchAdminApprovals.mockResolvedValue({ items: [item(1)], next_cursor: null, pending_total: 1 });
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     expect(await screen.findByRole("status")).toHaveTextContent("1 account is waiting for approval.");
   });
 
@@ -55,13 +71,13 @@ describe("ApprovalsTab", () => {
       next_cursor: null,
       pending_total: 1,
     });
-    const { container } = renderWithClient(<ApprovalsTab />);
+    const { container } = renderTab();
     expect(await screen.findByText("<script>alert(1)</script>")).toBeInTheDocument();
     expect(container.querySelector("script")).toBeNull();
   });
 
   it("approves a request, drops the row and lowers the count", async () => {
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     fireEvent.click(await screen.findByRole("button", { name: "Approve user1@example.com" }));
     await waitFor(() => expect(api.approveAdminApproval).toHaveBeenCalledWith("a1"));
     await waitFor(() => expect(screen.queryByText("user1@example.com")).not.toBeInTheDocument());
@@ -70,7 +86,7 @@ describe("ApprovalsTab", () => {
   });
 
   it("rejects with an optional note", async () => {
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     fireEvent.click(await screen.findByRole("button", { name: "Reject user2@example.com" }));
     fireEvent.change(screen.getByLabelText(/Note for user2@example.com/), { target: { value: "wrong team" } });
     fireEvent.click(screen.getByRole("button", { name: "Send rejection to user2@example.com" }));
@@ -80,7 +96,7 @@ describe("ApprovalsTab", () => {
 
   it("keeps the row and shows the error when a decision fails", async () => {
     api.approveAdminApproval.mockRejectedValue(new Error("That request is no longer open."));
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     fireEvent.click(await screen.findByRole("button", { name: "Approve user1@example.com" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("That request is no longer open.");
     expect(screen.getByText("user1@example.com")).toBeInTheDocument();
@@ -90,7 +106,7 @@ describe("ApprovalsTab", () => {
     api.fetchAdminApprovals
       .mockResolvedValueOnce({ items: [item(1)], next_cursor: "c2", pending_total: 2 })
       .mockResolvedValueOnce({ items: [item(2)], next_cursor: null, pending_total: 2 });
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
     expect(await screen.findByText("user2@example.com")).toBeInTheDocument();
     expect(api.fetchAdminApprovals).toHaveBeenLastCalledWith({ limit: 25, cursor: "c2" });
@@ -100,7 +116,7 @@ describe("ApprovalsTab", () => {
 
   it("shows an empty state and no badge when nothing waits", async () => {
     api.fetchAdminApprovals.mockResolvedValue({ items: [], next_cursor: null, pending_total: 0 });
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     expect(await screen.findByText("No account requests are waiting.")).toBeInTheDocument();
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/waiting$/)).not.toBeInTheDocument();
@@ -108,7 +124,7 @@ describe("ApprovalsTab", () => {
 
   it("says when the list could not be loaded", async () => {
     api.fetchAdminApprovals.mockRejectedValue(new Error("down"));
-    renderWithClient(<ApprovalsTab />);
+    renderTab();
     expect(await screen.findByText("Couldn't load approvals.")).toBeInTheDocument();
   });
 });
