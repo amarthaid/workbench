@@ -3,11 +3,13 @@ import { fetchAdminUserConnections, fetchIntegrations, type IntegrationSummary }
 import { shortDate } from "../../../format";
 import IntegrationLogo from "../../IntegrationLogo";
 import { integrationLookup } from "../../ActivityTable";
+import { LinkIcon } from "../../ui/Icons";
 import { Badge } from "../../ui/Badge";
 import { Box } from "../../ui/Box";
 import { EmptyState } from "../../ui/EmptyState";
 import { ListRow } from "../../ui/ListRow";
 import { ADMIN_STALE_MS, CardBody } from "../CardBody";
+import { USER_QUERY_RETRY } from "./tabs";
 
 /**
  * One row per stored connection, with its state and date. Never an account
@@ -19,6 +21,7 @@ export function ConnectionsPanel({ id }: { id: string }) {
     queryKey: ["admin", "users", id, "connections"],
     queryFn: () => fetchAdminUserConnections(id),
     staleTime: ADMIN_STALE_MS,
+    ...USER_QUERY_RETRY,
   });
   // Only for the logo: the list is useful without it.
   const { data: registry } = useQuery({ queryKey: ["integrations"], queryFn: fetchIntegrations });
@@ -36,18 +39,25 @@ export function ConnectionsPanel({ id }: { id: string }) {
               key={`${c.integration}-${i}`}
               className="wb-logo-row"
               icon={
-                <IntegrationLogo
-                  name={c.integration}
-                  displayName={c.integration_name}
-                  logo={appFor(c.integration).logo}
-                  size={28}
-                />
+                c.kind === "custom_app" ? (
+                  <span className="wb-custom-app-icon" aria-hidden="true"><LinkIcon /></span>
+                ) : (
+                  <IntegrationLogo
+                    name={c.integration}
+                    displayName={c.integration_name}
+                    logo={appFor(c.integration).logo}
+                    size={28}
+                  />
+                )
               }
               title={c.integration_name}
               chips={
-                <Badge variant={c.status === "connected" ? "green" : "orange"}>
-                  {c.status === "connected" ? "Connected" : "Needs reconnect"}
-                </Badge>
+                <>
+                  {c.kind === "custom_app" && <Badge variant="neutral">Custom app</Badge>}
+                  <Badge variant={c.status === "connected" ? "green" : "orange"}>
+                    {c.status === "connected" ? "Connected" : "Needs reconnect"}
+                  </Badge>
+                </>
               }
               subtitle={`Connected ${shortDate(c.connected_at)}`}
             />

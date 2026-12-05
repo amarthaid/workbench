@@ -51,6 +51,8 @@ export async function getConnectionStats(
 export interface UserConnection {
   integration: string;
   integration_name: string;
+  /** "custom_app" for a `custom:<id>` connection (an OAuth custom app). */
+  kind: "integration" | "custom_app";
   status: "connected" | "needs_reconnect";
   /** Unix seconds. */
   connected_at: number;
@@ -59,9 +61,12 @@ export interface UserConnection {
 /**
  * One user's connections, one row per stored connection (several for one
  * integration with MULTI_ACCOUNT_ENABLED). Deliberately thin: no label, remote
- * id, scope, expiry or any token or cookie field, so nothing identifies the
- * remote account. Custom-app connections (`custom:<id>`) are left out: they
- * have their own count (custom_app_count) and card. Sorted by display name.
+ * id, scope, expiry, base URL, header or any token or cookie field, so nothing
+ * identifies the remote account. Custom-app connections (`custom:<id>`) are
+ * included as kind "custom_app", named from custom_apps ("Custom app" when the
+ * row is gone), so the list matches the user's connection_count. A header-auth
+ * custom app keeps its credential on custom_apps and has no connections row, so
+ * it is not here (it is counted in custom_app_count). Sorted by display name.
  */
 export async function getUserConnections(
   userId: string,
@@ -69,25 +74,31 @@ export async function getUserConnections(
 ): Promise<UserConnection[]> {
   const rows = await db.all<{
     integration: string;
+    app_name: string | null;
     needs_reconnect: number | boolean | string;
     connected_at: number | string | null;
   }>(
-    `SELECT integration,
-            CASE WHEN ${NEEDS_RECONNECT_SQL} THEN 1 ELSE 0 END AS needs_reconnect,
-            created_at AS connected_at
-       FROM connections
-      WHERE user_id = ? AND integration NOT LIKE ?
-      ORDER BY integration, id`,
-    [nowSeconds, userId, "custom:%"]
+    `SELECT c.integration AS integration, a.name AS app_name,
+            CASE WHEN ${NEEDS_RECONNECT_SQL.replace(/\b(expires_at|refresh_token)\b/g, "c.$1")} THEN 1 ELSE 0 END AS needs_reconnect,
+            c.created_at AS connected_at
+       FROM connections c
+       LEFT JOIN custom_apps a ON a.user_id = c.user_id AND c.integration = 'custom:' || a.id
+      WHERE c.user_id = ?
+      ORDER BY c.integration, c.id`,
+    [nowSeconds, userId]
   );
   const nameOf = (id: string) => registry.listAllIntegrations().find((i) => i.name === id)?.displayName || id;
   return rows
-    .map((r) => ({
-      integration: r.integration,
-      integration_name: nameOf(r.integration),
-      status: Number(r.needs_reconnect) === 1 ? ("needs_reconnect" as const) : ("connected" as const),
-      connected_at: Number(r.connected_at ?? 0),
-    }))
+    .map((r) => {
+      const custom = r.integration.startsWith("custom:");
+      return {
+        integration: r.integration,
+        integration_name: custom ? (r.app_name ?? "Custom app") : nameOf(r.integration),
+        kind: custom ? ("custom_app" as const) : ("integration" as const),
+        status: Number(r.needs_reconnect) === 1 ? ("needs_reconnect" as const) : ("connected" as const),
+        connected_at: Number(r.connected_at ?? 0),
+      };
+    })
     .sort(
       (a, b) =>
         a.integration_name.localeCompare(b.integration_name) || a.integration.localeCompare(b.integration)

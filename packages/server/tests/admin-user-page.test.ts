@@ -216,20 +216,43 @@ describe("GET /users/:id/connections", () => {
     await seedConn("user-dev", "acme-zeta", { expires: NOW + 3600, created: 500 });
     await seedConn("user-dev", "acme-alpha", { expires: NOW - 10, refresh: false, created: 600 });
     await seedConn("user-dev", "gone-plugin", { expires: null, created: 700 });
-    await seedConn("user-dev", "custom:abc123", { created: 800 });
     await seedConn("user-admin", "acme-zeta");
 
     const res = await get("/api/admin/users/user-dev/connections");
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({
       connections: [
-        { integration: "acme-alpha", integration_name: "Alpha Docs", status: "needs_reconnect", connected_at: 600 },
-        { integration: "gone-plugin", integration_name: "gone-plugin", status: "connected", connected_at: 700 },
-        { integration: "acme-zeta", integration_name: "Zeta Mail", status: "connected", connected_at: 500 },
+        { integration: "acme-alpha", integration_name: "Alpha Docs", kind: "integration", status: "needs_reconnect", connected_at: 600 },
+        { integration: "gone-plugin", integration_name: "gone-plugin", kind: "integration", status: "connected", connected_at: 700 },
+        { integration: "acme-zeta", integration_name: "Zeta Mail", kind: "integration", status: "connected", connected_at: 500 },
       ],
     });
     expect(res.body).not.toContain("scope-a");
     expect(res.body).not.toContain("tok-abc");
+  });
+
+  it("lists custom-app connections and matches connection_count; header-auth apps have no row", async () => {
+    await seedConn("user-dev", "acme-zeta", { created: 500 });
+    await db.run("INSERT INTO custom_apps (id, user_id, name, base_url, metadata) VALUES (?, ?, ?, ?, ?)", [
+      "abc123", "user-dev", "Acme Tracker", "https://mcp.example.com", "{}",
+    ]);
+    await seedConn("user-dev", "custom:abc123", { created: 800, expires: NOW - 5 });
+    // A header-auth app: credential on custom_apps, no connections row.
+    await db.run("INSERT INTO custom_apps (id, user_id, name, base_url, metadata) VALUES (?, ?, ?, ?, ?)", [
+      "hdr456", "user-dev", "Acme Keyed", "https://keyed.example.com", "{}",
+    ]);
+    await seedConn("user-dev", "custom:gone789", { created: 900 });
+
+    const { connections } = (await get("/api/admin/users/user-dev/connections")).json();
+    expect(connections).toEqual([
+      { integration: "custom:abc123", integration_name: "Acme Tracker", kind: "custom_app", status: "needs_reconnect", connected_at: 800 },
+      { integration: "custom:gone789", integration_name: "Custom app", kind: "custom_app", status: "connected", connected_at: 900 },
+      { integration: "acme-zeta", integration_name: "Zeta Mail", kind: "integration", status: "connected", connected_at: 500 },
+    ]);
+    const user = (await get("/api/admin/users/user-dev")).json();
+    expect(connections.length).toBe(user.connection_count);
+    expect(user.custom_app_count).toBe(2);
+    expect(JSON.stringify(connections)).not.toContain("example.com");
   });
 
   it("an expired token with a refresh token is still connected", async () => {

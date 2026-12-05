@@ -1124,6 +1124,8 @@ export async function fetchAdminUser(id: string): Promise<AdminUserDetail | null
 export interface AdminUserConnection {
   integration: string;
   integration_name: string;
+  /** "custom_app" for a custom OAuth app's connection. */
+  kind: "integration" | "custom_app";
   status: "connected" | "needs_reconnect";
   /** Unix seconds. */
   connected_at: number;

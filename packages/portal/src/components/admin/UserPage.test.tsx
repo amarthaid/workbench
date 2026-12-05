@@ -386,11 +386,19 @@ describe("UserPage", () => {
   });
 
   it("says so when the user cannot be loaded, and Try again loads it", async () => {
-    api.fetchAdminUser.mockRejectedValueOnce(new Error("boom"));
+    api.fetchAdminUser.mockRejectedValue(new Error("boom"));
     renderPage();
-    expect(await screen.findByText("Couldn't load this user.")).toBeInTheDocument();
+    expect(await screen.findByText("Couldn't load this user.", undefined, { timeout: 3000 })).toBeInTheDocument();
+    api.fetchAdminUser.mockResolvedValue({ ...user(), spaces_owned: 0, delegated_spaces: 0, provider: null, identity_synced_at: null });
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("heading", { name: "dev@example.com" })).toBeInTheDocument();
+    expect(api.fetchAdminUser).toHaveBeenCalledTimes(3);
+  });
+
+  it("a rejected fetch shows the error after one retry, not three", async () => {
+    api.fetchAdminUser.mockRejectedValue(new Error("boom"));
+    renderPage();
+    expect(await screen.findByText("Couldn't load this user.", undefined, { timeout: 3000 })).toBeInTheDocument();
     expect(api.fetchAdminUser).toHaveBeenCalledTimes(2);
   });
 
@@ -507,8 +515,8 @@ describe("UserPage", () => {
     it("lists integrations with status and date, and nothing token related", async () => {
       api.fetchAdminUserConnections.mockResolvedValue({
         connections: [
-          { integration: "google-sheets", integration_name: "Google Sheets", status: "connected", connected_at: NOW - 86400 * 3 },
-          { integration: "slack", integration_name: "Slack", status: "needs_reconnect", connected_at: NOW - 86400 * 9 },
+          { integration: "google-sheets", integration_name: "Google Sheets", kind: "integration", status: "connected", connected_at: NOW - 86400 * 3 },
+          { integration: "slack", integration_name: "Slack", kind: "integration", status: "needs_reconnect", connected_at: NOW - 86400 * 9 },
         ],
       });
       renderPage("connections");
@@ -524,20 +532,35 @@ describe("UserPage", () => {
       expect(await screen.findByText("No connections.")).toBeInTheDocument();
     });
 
+    it("marks custom apps with a chip and a neutral icon instead of a logo", async () => {
+      api.fetchAdminUserConnections.mockResolvedValue({
+        connections: [
+          { integration: "custom:abc", integration_name: "Acme Tracker", kind: "custom_app", status: "connected", connected_at: NOW },
+          { integration: "slack", integration_name: "Slack", kind: "integration", status: "connected", connected_at: NOW },
+        ],
+      });
+      renderPage("connections");
+      const row = (await screen.findByText("Acme Tracker")).closest(".ui-list-row") as HTMLElement;
+      expect(within(row).getByText("Custom app")).toBeInTheDocument();
+      expect(row.querySelector(".wb-custom-app-icon")).not.toBeNull();
+      const slack = screen.getByText("Slack").closest(".ui-list-row") as HTMLElement;
+      expect(within(slack).queryByText("Custom app")).toBeNull();
+    });
+
     it("shows repeated rows for several connections to one integration", async () => {
-      const row = { integration: "slack", integration_name: "Slack", status: "connected", connected_at: NOW };
+      const row = { integration: "slack", integration_name: "Slack", kind: "integration", status: "connected", connected_at: NOW };
       api.fetchAdminUserConnections.mockResolvedValue({ connections: [row, row] });
       renderPage("connections");
       expect(await screen.findAllByText("Slack")).toHaveLength(2);
     });
 
     it("a failed load shows the error with Try again, not an empty list", async () => {
-      api.fetchAdminUserConnections.mockRejectedValueOnce(new Error("boom"));
+      api.fetchAdminUserConnections.mockRejectedValue(new Error("boom"));
       renderPage("connections");
-      expect(await screen.findByText("Couldn't load connections.")).toBeInTheDocument();
+      expect(await screen.findByText("Couldn't load connections.", undefined, { timeout: 3000 })).toBeInTheDocument();
       expect(screen.queryByText("No connections.")).toBeNull();
       api.fetchAdminUserConnections.mockResolvedValue({
-        connections: [{ integration: "slack", integration_name: "Slack", status: "connected", connected_at: NOW }],
+        connections: [{ integration: "slack", integration_name: "Slack", kind: "integration", status: "connected", connected_at: NOW }],
       });
       fireEvent.click(screen.getByRole("button", { name: "Try again" }));
       expect(await screen.findByText("Slack")).toBeInTheDocument();
@@ -578,10 +601,11 @@ describe("UserPage", () => {
     });
 
     it("a failed load shows the error with Try again, not an empty list", async () => {
-      api.fetchAdminUserSpaces.mockRejectedValueOnce(new Error("boom"));
+      api.fetchAdminUserSpaces.mockRejectedValue(new Error("boom"));
       renderPage("spaces");
-      expect(await screen.findByText("Couldn't load Spaces.")).toBeInTheDocument();
+      expect(await screen.findByText("Couldn't load Spaces.", undefined, { timeout: 3000 })).toBeInTheDocument();
       expect(screen.queryByText("No Spaces.")).toBeNull();
+      api.fetchAdminUserSpaces.mockResolvedValue({ spaces: [], truncated: false });
       fireEvent.click(screen.getByRole("button", { name: "Try again" }));
       expect(await screen.findByText("No Spaces.")).toBeInTheDocument();
     });

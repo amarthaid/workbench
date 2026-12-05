@@ -17,7 +17,7 @@ import { AccountActions } from "./user/AccountActions";
 import { ConnectionsPanel } from "./user/ConnectionsPanel";
 import { OverviewPanel } from "./user/OverviewPanel";
 import { SpacesPanel } from "./user/SpacesPanel";
-import { USER_TABS, userPath, type UserTabId } from "./user/tabs";
+import { USER_QUERY_RETRY, USER_TABS, userPath, type UserTabId } from "./user/tabs";
 
 export { USER_TABS, isUserTab, type UserTabId } from "./user/tabs";
 
@@ -48,6 +48,7 @@ export default function UserPage({ id, tab }: { id: string; tab: UserTabId }) {
     queryKey: ["admin", "users", id, "detail"],
     queryFn: () => fetchAdminUser(id),
     staleTime: ADMIN_STALE_MS,
+    ...USER_QUERY_RETRY,
   });
 
   const label = user ? userLabel(user) : "";

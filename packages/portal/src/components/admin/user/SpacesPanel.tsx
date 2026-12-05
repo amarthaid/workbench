@@ -7,6 +7,7 @@ import { Box } from "../../ui/Box";
 import { EmptyState } from "../../ui/EmptyState";
 import { ListRow } from "../../ui/ListRow";
 import { ADMIN_STALE_MS, CardBody } from "../CardBody";
+import { USER_QUERY_RETRY } from "./tabs";
 
 const AUDIENCE = { private: "Only them", users: "Specific people", org: "Everyone signed in" } as const;
 
@@ -16,6 +17,7 @@ export function SpacesPanel({ id }: { id: string }) {
     queryKey: ["admin", "users", id, "spaces"],
     queryFn: () => fetchAdminUserSpaces(id),
     staleTime: ADMIN_STALE_MS,
+    ...USER_QUERY_RETRY,
   });
   const rows = data?.spaces ?? [];
   return (

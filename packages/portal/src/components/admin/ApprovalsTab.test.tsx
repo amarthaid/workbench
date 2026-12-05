@@ -42,6 +42,7 @@ describe("ApprovalsTab", () => {
     renderTab();
     expect(await screen.findByRole("link", { name: "user1@example.com" })).toHaveAttribute("href", "/admin/users/u1");
     expect(screen.getByRole("link", { name: "user2@example.com" })).toHaveAttribute("href", "/admin/users/u2");
+    expect(screen.getByRole("link", { name: "user1@example.com" })).toHaveClass("wb-user-link");
   });
 
   it("shows the count badge, the banner, and each request with email, date and message", async () => {
