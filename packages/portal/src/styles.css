@@ -2367,3 +2367,119 @@ button.wb-app-cell-link:focus-visible { outline: none; }
 .space-actions-heading { margin: 0 0 var(--s-4); font-size: 13px; font-weight: 600; color: var(--text-2); }
 .space-action-tool-row { background: var(--surface-2, transparent); }
 .space-confirm-tool { font-size: 12px; }
+
+/* A block that scrolls inside itself. The thumb and track come from the global
+   themed scrollbar rules above; the gutter is reserved so opening it, or a
+   scrollbar appearing, never moves the text beside it. */
+.wb-scroll {
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+/* Space actions: the owner's per-action review, inside the delegation dialog. */
+.space-review { display: grid; gap: var(--s-8); }
+.space-review-card {
+  display: grid;
+  gap: var(--s-8);
+  min-width: 0;
+  padding: var(--s-12);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.space-review-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s-8); }
+.space-review-runs { margin: 0; font-size: 12px; color: var(--text-3); }
+.space-review-lines { display: grid; gap: var(--s-8); margin: 0; }
+.space-review-line { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: var(--s-8); font-size: 13px; color: var(--text-2); }
+.space-review-line dt { color: var(--text-3); }
+.space-review-line dd { margin: 0; display: grid; gap: var(--s-4); min-width: 0; overflow-wrap: anywhere; }
+.space-review-strong { color: var(--warn); background: var(--warn-soft); border-radius: var(--radius-sm); padding: 0 var(--s-4); justify-self: start; }
+.space-review-params { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--s-2); }
+.space-review-tpl { display: grid; gap: var(--s-2); }
+.space-review-template {
+  display: block;
+  padding: var(--s-4) var(--s-8);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunk);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  white-space: pre-wrap;
+}
+.space-slot { background: var(--accent-soft); color: var(--accent-hover); border-radius: 3px; padding: 0 2px; }
+.space-review-flags { margin: 0; padding: var(--s-8) var(--s-12); list-style: none; display: grid; gap: var(--s-2); border-radius: var(--radius); background: var(--warn-soft); color: var(--warn); font-size: 12px; }
+.space-review-json {
+  margin: 0;
+  max-height: 240px;
+  padding: var(--s-8) var(--s-12);
+  border-radius: var(--radius);
+  background: var(--bg-sunk);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  white-space: pre;
+}
+.space-review-note { margin: 0; }
+.space-preview { display: grid; gap: var(--s-8); padding-top: var(--s-8); border-top: 1px solid var(--border); }
+.space-preview-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s-8); }
+.space-preview-param { display: grid; gap: var(--s-4); min-width: 140px; }
+.space-preview-param input[type="checkbox"] { justify-self: start; }
+.space-preview-result { display: grid; gap: var(--s-8); min-width: 0; }
+.space-preview-identity { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: var(--s-4) var(--s-8); margin: 0; font-size: 13px; }
+.space-preview-identity dt { color: var(--text-3); }
+.space-preview-identity dd { margin: 0; overflow-wrap: anywhere; }
+.space-preview-scroll { max-height: 240px; border: 1px solid var(--border); border-radius: var(--radius); }
+.space-preview-table { width: 100%; }
+.space-preview-code { margin-right: var(--s-4); }
+
+/* A box of removable tags with a text input (groups, multi-value attributes). */
+.ui-taginput {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-4);
+  padding: var(--s-4) var(--s-8);
+  min-height: 34px;
+  cursor: text;
+}
+.ui-taginput:focus-within { border-color: var(--accent); }
+.ui-taginput-prefix { font-family: var(--mono); font-size: 12px; color: var(--text-3); }
+.ui-taginput-input {
+  flex: 1;
+  min-width: 120px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  padding: var(--s-4) 0;
+}
+.ui-taginput-input::placeholder { color: var(--text-4); }
+.ui-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-4);
+  max-width: 100%;
+  padding: 2px var(--s-4) 2px var(--s-8);
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg-sunk);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+.ui-tag-x { border: none; background: transparent; color: inherit; font: inherit; line-height: 1; padding: 0 2px; cursor: pointer; opacity: .7; }
+.ui-tag-x:hover { opacity: 1; }
+
+/* Admin > Users > Identity, and Admin > Identity. */
+.wb-identity-panel { display: grid; gap: var(--s-12); }
+.wb-identity-panel .ui-box { background: var(--surface); }
+.wb-identity-block { display: grid; gap: var(--s-8); padding: var(--s-12) var(--s-16); min-width: 0; }
+.wb-identity-sub { font-size: 12px; color: var(--text-3); }
+.wb-identity-row { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: var(--s-8); align-items: start; padding: var(--s-8) var(--s-16); }
+.wb-identity-row .ui-field-label { padding-top: var(--s-8); }
+.wb-identity-cell { display: grid; gap: var(--s-4); min-width: 0; }
+.wb-identity-foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--s-8); padding: var(--s-8) var(--s-16); }
+.wb-attr-form { display: grid; gap: var(--s-12); }
+.wb-attr-spaces { margin: var(--s-4) 0 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: var(--s-4); }

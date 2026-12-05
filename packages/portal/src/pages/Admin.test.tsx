@@ -20,6 +20,7 @@ vi.mock("../components/admin/FilesTab", () => ({ default: () => <p>files-body</p
 vi.mock("../components/admin/SpacesTab", () => ({ default: () => <p>spaces-body</p> }));
 const approvals = vi.hoisted(() => ({ fetchAdminApprovals: vi.fn() }));
 vi.mock("../approvals-api", async (orig) => ({ ...(await orig<typeof import("../approvals-api")>()), ...approvals }));
+vi.mock("../components/admin/IdentityTab", () => ({ default: () => <p>identity-body</p> }));
 vi.mock("../components/admin/UsersTab", () => ({ default: () => <p>users-body</p> }));
 vi.mock("../components/admin/ConfigTab", () => ({ default: () => <p>config-body</p> }));
 
@@ -60,7 +61,7 @@ describe("Admin page", () => {
     renderAt("/admin");
     const names = screen.getAllByRole("tab").map((t) => t.textContent);
     expect(names).toEqual([
-      "Overview", "Activity", "Connections", "Custom apps", "Browser profiles", "Vault", "Files", "Spaces", "Approvals", "Users", "Config",
+      "Overview", "Activity", "Connections", "Custom apps", "Browser profiles", "Vault", "Files", "Spaces", "Approvals", "Users", "Identity", "Config",
     ]);
   });
 

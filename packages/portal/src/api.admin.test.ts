@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
+  AdminIdentityError,
+  deleteIdentityAttribute,
+  getUserIdentity,
+  listIdentityAttributes,
+  putIdentityAttribute,
+  putUserIdentity,
   clearUserPermission,
   disableAdminUser,
   getUserPermissions,
@@ -150,5 +156,54 @@ describe("userStatus", () => {
     expect(userStatus({ disabled_at: null })).toBe("active");
     expect(userStatus({ disabled_at: 5 })).toBe("disabled");
     expect(userStatus({ status: "active", disabled_at: 5 })).toBe("disabled");
+  });
+});
+
+describe("admin identity", () => {
+  const bearer = (init: RequestInit) => (init.headers as Record<string, string>).Authorization;
+
+  it("lists attributes", async () => {
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => ({ attributes: [] }) });
+    await expect(listIdentityAttributes()).resolves.toEqual({ attributes: [] });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/admin/identity/attributes");
+    expect(init.method).toBe("GET");
+    expect(bearer(init)).toBe("Bearer tok-abc");
+  });
+
+  it("puts an attribute by key with a JSON body", async () => {
+    await putIdentityAttribute("cost_center", { label: "Cost center", type: "string", allowed_values: null, idp_claim: "cc" });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/admin/identity/attributes/cost_center");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ label: "Cost center", type: "string", allowed_values: null, idp_claim: "cc" });
+  });
+
+  it("deletes an attribute without a body", async () => {
+    await deleteIdentityAttribute("region");
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/api/admin/identity/attributes/region");
+    expect(init.method).toBe("DELETE");
+    expect(init.body).toBeUndefined();
+  });
+
+  it("reads and replaces a user's identity", async () => {
+    await getUserIdentity("u 1");
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/admin/users/u%201/identity");
+    await putUserIdentity("u1", { groups: ["pilot"], attributes: { region: "eu" } });
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(url).toBe("/api/admin/users/u1/identity");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ groups: ["pilot"], attributes: { region: "eu" } });
+  });
+
+  it("carries the code, the key and the Spaces of a refusal", async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 409, json: async () => ({ error: "ATTRIBUTE_IN_USE", spaces: ["orders"] }) });
+    const err = await deleteIdentityAttribute("region").catch((e) => e);
+    expect(err).toBeInstanceOf(AdminIdentityError);
+    expect(err).toMatchObject({ status: 409, code: "ATTRIBUTE_IN_USE", spaces: ["orders"] });
+    fetchMock.mockResolvedValue({ ok: false, status: 400, json: async () => ({ error: "invalid_attribute_value", key: "region" }) });
+    const bad = await putUserIdentity("u1", { groups: [], attributes: {} }).catch((e) => e);
+    expect(bad).toMatchObject({ code: "invalid_attribute_value", key: "region", message: "That value is not allowed." });
   });
 });

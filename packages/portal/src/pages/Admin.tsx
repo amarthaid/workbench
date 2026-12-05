@@ -7,6 +7,7 @@ import ConfigTab from "../components/admin/ConfigTab";
 import ConnectionsCard from "../components/admin/ConnectionsCard";
 import CustomAppsCard from "../components/admin/CustomAppsCard";
 import FilesTab from "../components/admin/FilesTab";
+import IdentityTab from "../components/admin/IdentityTab";
 import OverviewTab from "../components/admin/OverviewTab";
 import SpacesTab from "../components/admin/SpacesTab";
 import ProfilesCard from "../components/admin/ProfilesCard";
@@ -28,6 +29,7 @@ const TABS = [
   { id: "spaces", label: "Spaces", path: "/admin/spaces", Body: SpacesTab },
   { id: "approvals", label: "Approvals", path: "/admin/approvals", Body: ApprovalsTab },
   { id: "users", label: "Users", path: "/admin/users", Body: UsersTab },
+  { id: "identity", label: "Identity", path: "/admin/identity", Body: IdentityTab },
   { id: "config", label: "Config", path: "/admin/config", Body: ConfigTab },
 ];
 

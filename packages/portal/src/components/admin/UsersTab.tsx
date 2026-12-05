@@ -24,6 +24,7 @@ import { Modal } from "../ui/Modal";
 import { RowAction } from "../ui/RowActions";
 import { Segmented } from "../ui/Segmented";
 import { ADMIN_STALE_MS, CardBody } from "./CardBody";
+import { IdentityPanel } from "./IdentityPanel";
 
 type Action = { kind: "disable" | "enable" | "revoke"; id: string };
 type UserFilter = "current" | "pending" | "all";
@@ -162,7 +163,9 @@ export default function UsersTab() {
   });
 
   const [query, setQuery] = useState("");
-  const [expanded, setExpanded] = useState<string | null>(null);
+  const [expanded, setExpanded] = useState<{ id: string; kind: "permissions" | "identity" } | null>(null);
+  const toggle = (id: string, kind: "permissions" | "identity") =>
+    setExpanded((cur) => (cur && cur.id === id && cur.kind === kind ? null : { id, kind }));
   // Pending sign-ups are decided on the Approvals tab, so the main list hides
   // them until asked.
   const [filter, setFilter] = useState<UserFilter>("current");
@@ -243,7 +246,8 @@ export default function UsersTab() {
                 const status = userStatus(u);
                 const pending = status === "pending";
                 const disabled = status === "disabled";
-                const open = expanded === u.id;
+                const open = expanded?.id === u.id && expanded.kind === "permissions";
+                const identityOpen = expanded?.id === u.id && expanded.kind === "identity";
                 return (
                   <Fragment key={u.id}>
                   <tr>
@@ -264,9 +268,17 @@ export default function UsersTab() {
                           aria-expanded={open}
                           aria-controls={open ? `perm-${u.id}` : undefined}
                           aria-label={`Permissions for ${label(u)}`}
-                          onClick={() => setExpanded(open ? null : u.id)}
+                          onClick={() => toggle(u.id, "permissions")}
                         >
                           Permissions
+                        </RowAction>
+                        <RowAction
+                          aria-expanded={identityOpen}
+                          aria-controls={identityOpen ? `identity-${u.id}` : undefined}
+                          aria-label={`Identity for ${label(u)}`}
+                          onClick={() => toggle(u.id, "identity")}
+                        >
+                          Identity
                         </RowAction>
                         {u.has_api_key && (
                           <RowAction
@@ -302,6 +314,13 @@ export default function UsersTab() {
                     <tr id={`perm-${u.id}`} className="wb-perm-tr">
                       <td colSpan={COLUMNS}>
                         <PermissionsPanel user={u} label={label(u)} />
+                      </td>
+                    </tr>
+                  )}
+                  {identityOpen && (
+                    <tr className="wb-perm-tr">
+                      <td colSpan={COLUMNS}>
+                        <IdentityPanel user={u} label={label(u)} />
                       </td>
                     </tr>
                   )}
