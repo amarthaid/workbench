@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { effectOf } from "@a-workbench/shared";
 import { noteRequestAuth, currentAuditContext, runWithAuditContext } from "../audit/context";
 import { auditLogger } from "../audit/logger";
+import { db } from "../db";
 import { verifySession } from "../auth/session";
 import { getUserById } from "../auth/users";
 import { getToken } from "../auth/tokens";
@@ -25,6 +26,13 @@ import {
   type ApprovalRows,
 } from "./approvals";
 import { executeDelegated, executeSingle } from "../mcp/meta-tools";
+import { buildViewerIdentity, identityStale } from "../identity/viewer";
+import { precheckAction, runAction } from "./actions/run";
+import { runCanary, type CanaryReport } from "./actions/canary";
+import { normaliseEmail } from "../identity/viewer";
+import { referencedViewerPaths, referencesIdentityAttributes } from "./actions/refs";
+import { validateSpaceActions } from "./actions/wiring";
+import type { ActionDef, Executor } from "./actions/types";
 import { can } from "../permissions/store";
 import { canView, type Viewer } from "./access";
 import { delegationFor, mayEnableDelegation, recordDelegationChange, recordModeReset, type DelegationState } from "./delegation";
@@ -51,7 +59,7 @@ import {
   revokeConsent,
   deleteSpace,
   setFavorite,
-  toolsHash,
+  spaceContractHash,
   userSpaceStates,
   updateSpaceMeta,
   type DelegatePins,
@@ -102,6 +110,22 @@ interface ErrorBody {
   reason?: string;
   // NOT_CONNECTED on a delegated call: the owner must reconnect, not the viewer.
   delegated?: boolean;
+  // Space actions: the action asked for, and the parameter an INVALID_PARAMS names.
+  action?: string;
+  param?: string;
+  // CANARY_FAILED: the actions that returned rows for a viewer who does not exist.
+  // CANARY_UNCHECKED: the actions the canary could not check, with the reason.
+  actions?: Array<{ action: string; rows: number } | { action: string; reason: string }>;
+}
+
+/** The viewer values the preview shows: only what the action references. */
+function previewViewer(def: ActionDef, identity: { email: string | null; groups: string[]; attrs: Record<string, string | string[]> }) {
+  const paths = referencedViewerPaths(def);
+  const attrs: Record<string, string | string[]> = {};
+  for (const p of paths) {
+    if (p.startsWith("attrs.") && Object.hasOwn(identity.attrs, p.slice(6))) attrs[p.slice(6)] = identity.attrs[p.slice(6)];
+  }
+  return { email: identity.email, ...(paths.includes("groups") ? { groups: identity.groups } : {}), attrs };
 }
 
 function fail(reply: FastifyReply, status: number, body: ErrorBody) {
@@ -242,6 +266,205 @@ export function containsVaultRef(value: unknown, depth = 0): boolean {
   return false;
 }
 
+type Refuse = (status: number, err: ErrorBody) => Promise<FastifyReply>;
+
+/**
+ * Refusals of a delegated call from the delegation step on are audited as the
+ * owner's row with the viewer as actor, so "every call is audited" holds for
+ * refusals too. The actor goes in a copy of the request's audit context, scoped
+ * to this write (the AsyncLocalStorage scope ends when it returns). A failed
+ * write is logged and the refusal still answers, as with recordDelegationChange.
+ * Shared by /call and /action; `spaceAction` marks the row for /action.
+ */
+function makeRefuser(
+  reply: FastifyReply,
+  space: Space,
+  integration: string,
+  toolName: string,
+  actor: string | undefined,
+  spaceAction?: string
+): Refuse {
+  return async (status, err) => {
+    if (actor) {
+      try {
+        await runWithAuditContext(
+          {
+            ...(currentAuditContext() ?? {}),
+            client_name: `space:${space.name}`,
+            actor_user_id: actor,
+            ...(spaceAction !== undefined ? { space_action: spaceAction } : {}),
+          },
+          () =>
+            auditLogger.log({
+              user_id: space.ownerId,
+              integration,
+              tool: toolName,
+              action: "EXECUTE",
+              success: false,
+              error: err.code,
+            })
+        );
+      } catch (e) {
+        console.error(
+          `[spaces] audit of refused delegated call failed: space=${space.name} tool=${toolName} code=${err.code}: ` +
+            (e instanceof Error ? e.message : String(e))
+        );
+      }
+    }
+    return fail(reply, status, err);
+  };
+}
+
+/** The viewer's rate limit, taken before anything that can be refused and audited. Null: allowed. */
+function viewerRateRefusal(reply: FastifyReply, viewerId: string, space: Space, integration: string, toolName: string, extra: Partial<ErrorBody> = {}) {
+  const r = takeToken(viewerId, space.name);
+  if (r.ok) return null;
+  return fail(reply, 429, {
+    code: "RATE_LIMITED",
+    message: "Too many calls. Try again shortly.",
+    retryAfterMs: r.retryAfterMs,
+    integration,
+    tool: toolName,
+    ...extra,
+  });
+}
+
+/**
+ * Delegation, decided per call: an owner mode that is no longer valid is
+ * refused, never run with the viewer's own access instead. The owner opening
+ * their own Space is never delegation, so it costs no lookup.
+ */
+async function delegationOf(space: Space, viewerId: string): Promise<{ delegation: DelegationState; actor: string | undefined }> {
+  const delegation: DelegationState = space.ownerId === viewerId ? { mode: "viewer" } : await delegationFor(space);
+  return { delegation, actor: delegation.mode === "viewer" ? undefined : viewerId };
+}
+
+/**
+ * The delegation refusals shared by both call routes: off or paused, the owner
+ * missing a connection (the Space is closed to viewers whichever tool was
+ * asked for), and a tool that cannot run with someone else's access. Null:
+ * nothing refused.
+ */
+async function delegationRefusal(
+  space: Space,
+  delegation: DelegationState,
+  actor: string | undefined,
+  tool: PluginToolLike,
+  toolName: string,
+  refuse: Refuse,
+  extra: Partial<ErrorBody> = {}
+): Promise<{ reply: FastifyReply } | null> {
+  if (delegation.mode === "off") {
+    return { reply: await refuse(403, { code: "DELEGATION_OFF", reason: delegation.reason, message: delegation.message, integration: tool.integration, tool: toolName, ...extra }) };
+  }
+  if (delegation.mode === "owner" && actor) {
+    const held = await ownerNotConnectedMessage(space, delegation.runAs);
+    if (held) {
+      return { reply: await refuse(409, { code: "OWNER_NOT_CONNECTED", reason: "owner_not_connected", message: held, integration: tool.integration, tool: toolName, ...extra }) };
+    }
+  }
+  if (actor && tool.delegable === false) {
+    return { reply: await refuse(403, { code: "TOOL_NOT_DELEGABLE", message: `${toolName} cannot run with someone else's access.`, integration: tool.integration, tool: toolName, ...extra }) };
+  }
+  return null;
+}
+
+type PluginToolLike = NonNullable<ReturnType<typeof registry.getTool>>;
+
+/** When delegated, the owner's bucket per Space too, so many viewers cannot exhaust the owner's upstream quota. Taken last, only for a call about to run. */
+function ownerRateRefusal(reply: FastifyReply, space: Space, actor: string | undefined, integration: string, toolName: string, extra: Partial<ErrorBody> = {}) {
+  if (!actor) return null;
+  const r = takeOwnerToken(space.ownerId, space.name);
+  if (r.ok) return null;
+  return fail(reply, 429, {
+    code: "RATE_LIMITED",
+    message: "Too many calls. Try again shortly.",
+    retryAfterMs: r.retryAfterMs,
+    integration,
+    tool: toolName,
+    ...extra,
+  });
+}
+
+/**
+ * A viewer's own call runs as their default account, reads and writes alike.
+ * With several accounts and none chosen it is held, in words that name no
+ * account: the page sees only that a choice is needed.
+ */
+async function viewerAccountOrRefusal(
+  reply: FastifyReply,
+  viewerId: string,
+  integration: string,
+  toolName: string,
+  extra: Partial<ErrorBody> = {}
+): Promise<{ account: string | undefined } | { reply: FastifyReply }> {
+  const v = await viewerAccountFor(viewerId, integration);
+  if (v.kind === "ambiguous") {
+    return {
+      reply: fail(reply, 409, { code: "ACCOUNT_REQUIRED", message: "Choose a default account in Settings.", integration, tool: toolName, ...extra }),
+    };
+  }
+  return { account: v.kind === "default" ? v.account : undefined };
+}
+
+/** NOT_CONNECTED as the page sees it: a delegated call names the owner, never a connect action for the viewer. */
+async function notConnectedBody(
+  space: Space,
+  actor: string | undefined,
+  tool: PluginToolLike,
+  toolName: string,
+  upstream: { message?: string; integration?: string },
+  extra: Partial<ErrorBody> = {}
+): Promise<ErrorBody> {
+  if (actor) {
+    const ownerEmail = (await ownerEmailOf(space.ownerId)) ?? "The owner";
+    const integrationName = registry.getIntegration(tool.integration)?.displayName ?? tool.integration;
+    return {
+      code: "NOT_CONNECTED",
+      delegated: true,
+      message: `${ownerEmail} needs to reconnect ${integrationName}.`,
+      integration: tool.integration,
+      tool: toolName,
+      ...extra,
+    };
+  }
+  return {
+    code: "NOT_CONNECTED",
+    message: upstream.message ?? `${tool.integration} is not connected.`,
+    integration: upstream.integration ?? tool.integration,
+    tool: toolName,
+    ...extra,
+  };
+}
+
+/** The Space's actions as the detail shows them. */
+async function buildActionList(space: Space, viewerId: string, rows: ApprovalRows, owner: boolean) {
+  if (!space.actions) return [];
+  const checked = await validateSpaceActions(space.actions);
+  const flags = checked.ok ? checked.flags : {};
+  const out = [];
+  for (const [name, def] of Object.entries(space.actions)) {
+    const toolName = def.steps[0].tool;
+    const tool = registry.getTool(toolName);
+    const integ = tool ? registry.getIntegration(tool.integration) : undefined;
+    const usable = !!tool && !!integ && !isInternal(tool);
+    out.push({
+      name,
+      description: def.description ?? "",
+      params: def.params ?? {},
+      tool: toolName,
+      integration: usable ? tool.integration : "",
+      integrationName: usable ? (integ?.displayName ?? tool.integration) : "",
+      effect: usable ? effectOf(tool) : ("destructive" as const),
+      scope: def.scope ?? null,
+      approval: usable ? approvalFor(space, viewerId, toolName, rows) : ("ask" as const),
+      flags: flags[name] ?? [],
+      ...(owner ? { definition: def } : {}),
+    });
+  }
+  return out;
+}
+
 export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void> {
   await app.register(
     async (scope) => {
@@ -320,7 +543,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
             delegate_access: mine ? s.accessMode === "owner" : delegation?.mode === "owner",
             delegation_suspended: mine
               ? delegationSuspended(s) || !(await pinsValid(s))
-              : delegation?.mode === "off" && (delegation.reason === "tools_changed" || delegation.reason === "account_changed"),
+              : delegation?.mode === "off" && (delegation.reason === "tools_changed" || delegation.reason === "account_changed" || delegation.reason === "actions_required"),
             ...(mine && s.accessMode === "owner" && ownerCan === false ? { delegation_blocked: "no_permission" as const } : {}),
           });
         }
@@ -348,6 +571,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         // hash and the consent state all come from the same rows.
         const rows = await policyRows(space, viewer.userId);
         const tools = await buildToolList(space, viewer.userId, connectedAs, rows, delegation.mode === "owner");
+        const actions = await buildActionList(space, viewer.userId, rows, mine);
         const consent = await checkConsent(space, viewer.userId, rows);
         const runsAs = await runsAsFor(space, viewer.userId);
         const delegatedAs = mine && space.accessMode === "owner" ? await runsAsFor(space, "", undefined, true) : [];
@@ -362,6 +586,8 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           users: mine ? await getShares(space.name) : [],
           updatedAt: space.updatedAt,
           tools,
+          has_actions: space.actions !== null,
+          actions,
           consented: consent.consented,
           ...(consent.reason ? { reconsent_reason: consent.reason } : {}),
           // What the viewer approves when they approve this screen; sent back
@@ -374,7 +600,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           delegate_access: mine ? space.accessMode === "owner" : delegation.mode === "owner",
           delegation_suspended: mine
             ? delegationSuspended(space) || (delegation.mode === "off" && delegation.reason === "account_changed")
-            : delegation.mode === "off" && (delegation.reason === "tools_changed" || delegation.reason === "account_changed"),
+            : delegation.mode === "off" && (delegation.reason === "tools_changed" || delegation.reason === "account_changed" || delegation.reason === "actions_required"),
           // "Runs as <label>": only for an integration where the viewer (or, for
           // a delegated Space, the owner) has two or more accounts. The label is
           // display text; never a login, email or remote id.
@@ -394,7 +620,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
                 ? { reason: "owner_not_connected" as const, message: ownerGate }
                 : null,
           // Owner only: the hash of the list shown, sent back to confirm it.
-          ...(mine ? { tools_hash: toolsHash(space.tools), can_delegate: ownerCanDelegate === true } : {}),
+          ...(mine ? { tools_hash: spaceContractHash(space), can_delegate: ownerCanDelegate === true } : {}),
         };
       });
 
@@ -494,7 +720,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
 
       scope.patch<{
         Params: { name: string };
-        Body: { visibility?: unknown; add_users?: unknown; remove_users?: unknown; delegate_access?: unknown; tools_hash?: unknown };
+        Body: { visibility?: unknown; add_users?: unknown; remove_users?: unknown; delegate_access?: unknown; tools_hash?: unknown; canary_ack?: unknown };
       }>("/:name/sharing", async (request, reply) => {
         const viewer = viewerOf(request);
         const space = await openable(request.params.name, viewer);
@@ -508,6 +734,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           remove_users?: unknown;
           delegate_access?: unknown;
           tools_hash?: unknown;
+          canary_ack?: unknown;
         };
 
         let visibility: Visibility = space.visibility;
@@ -536,6 +763,11 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         if (body.tools_hash !== undefined && typeof body.tools_hash !== "string") {
           return fail(reply, 400, { code: "INVALID_ARGS", message: "tools_hash must be a string" });
         }
+        // The owner's acknowledgement of actions the canary could not check.
+        if (body.canary_ack !== undefined && (!Array.isArray(body.canary_ack) || !body.canary_ack.every((x) => typeof x === "string"))) {
+          return fail(reply, 400, { code: "INVALID_ARGS", message: "canary_ack must be a list of action names." });
+        }
+        const canaryAck = (body.canary_ack as string[] | undefined) ?? [];
         const delegate = body.delegate_access as boolean | undefined;
         const reviewedHash = body.tools_hash as string | undefined;
         if (delegate === true && reviewedHash === undefined) {
@@ -546,6 +778,14 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         if (delegate === true) {
           const check = await mayEnableDelegation(viewer.userId, visibility);
           if (!check.ok) return fail(reply, 403, { code: check.code, message: check.message });
+          // A delegated Space lends exactly its actions (unless raw delegated
+          // calls are kept on for a migration).
+          if (!space.actions && !config.SPACES_DELEGATED_RAW_CALLS) {
+            return fail(reply, 409, {
+              code: "ACTIONS_REQUIRED",
+              message: "This Space needs actions before it can run with shared access.",
+            });
+          }
         }
         if (visibility === "users") {
           const removed = new Set(remove);
@@ -576,7 +816,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const pinBroken = config.MULTI_ACCOUNT_ENABLED && space.accessMode === "owner" && !(await pinsValid(space));
         const reconfirm =
           delegate === true &&
-          (pinBroken || !(space.accessMode === "owner" && !delegationSuspended(space) && reviewedHash === toolsHash(space.tools)));
+          (pinBroken || !(space.accessMode === "owner" && !delegationSuspended(space) && reviewedHash === spaceContractHash(space)));
         // Turning delegation on, or confirming it again, pins the owner's
         // current default (or only) account per integration, in the same write.
         // Two or more accounts with none chosen is refused: nothing is guessed.
@@ -591,6 +831,33 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
             });
           }
           pins = resolved.pins;
+        }
+        // The canary: every query-scoped read action runs once as a viewer who
+        // does not exist, on the owner's own access. Rows mean the query does not
+        // restrict to the viewer. Runs after every other check and before the write.
+        let canary: Pick<CanaryReport, "checked" | "unchecked"> | undefined;
+        let acked: string[] = [];
+        if (reconfirm) {
+          const report = await runCanary(space, viewer.userId);
+          if (report.failed.length > 0) {
+            return fail(reply, 409, {
+              code: "CANARY_FAILED",
+              message: `These actions returned rows for a viewer who does not exist: ${report.failed.map((f) => f.action).join(", ")}. Their query does not restrict rows to the viewer.`,
+              actions: report.failed,
+            });
+          }
+          // An action that could not be checked is not a pass: the owner must
+          // acknowledge each one by name. A failure is never overridable.
+          const ackSet = new Set(canaryAck);
+          if (report.unchecked.some((u) => !ackSet.has(u.action))) {
+            return fail(reply, 409, {
+              code: "CANARY_UNCHECKED",
+              message: `These actions could not be checked: ${report.unchecked.map((u) => u.action).join(", ")}. Review them and confirm to enable anyway.`,
+              actions: report.unchecked,
+            });
+          }
+          canary = { checked: report.checked, unchecked: report.unchecked };
+          acked = report.unchecked.map((u) => u.action);
         }
         if (visibility !== space.visibility || reconfirm || modeOff || forcedOff) {
           const updated = await updateSpaceMeta(space.name, viewer.userId, {
@@ -610,7 +877,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           if (!updated) return fail(reply, 403, { code: "FORBIDDEN", message: "Only the owner can change who can open this Space." });
           current = updated.space;
           if (reconfirm) {
-            await recordDelegationChange(current, viewer.userId, "on");
+            await recordDelegationChange(current, viewer.userId, "on", undefined, acked);
           } else if (updated.modeReset) {
             if (forcedOff) {
               await recordDelegationChange(current, viewer.userId, "off", "audience widened without permission");
@@ -638,6 +905,8 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           ...(current.accessMode === "owner" && !(await can(viewer.userId, "spaces.delegate_access"))
             ? { delegation_blocked: "no_permission" as const }
             : {}),
+          // A double submit (nothing to confirm) runs no canary and answers the same shape.
+          ...(delegate === true ? { canary: canary ?? { checked: [], unchecked: [] } } : {}),
         };
       });
 
@@ -747,6 +1016,15 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const space = await openable(request.params.name, viewer);
         if (!space) return notFound(reply);
 
+        // 1a. A Space with actions is reached through them only, by everyone
+        // (the owner included): a raw call would lend any input to the tool.
+        if (space.actions) {
+          return fail(reply, 403, {
+            code: "ACTIONS_ONLY",
+            message: "This Space uses actions. Call workbench.action(name, params) instead of workbench.call.",
+          });
+        }
+
         // 1b. A page never picks the account: whose account a call runs as is
         // decided by the person (their default) or the owner's pin, never by
         // page code. A top-level `account` is refused; `args.account` is the
@@ -784,85 +1062,14 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         // is held to the same 60 a minute, so it cannot flood the owner's
         // audit log. Rate limiting itself is never audited; it is what bounds
         // the log.
-        const viewerRate = takeToken(viewer.userId, space.name);
-        if (!viewerRate.ok) {
-          return fail(reply, 429, {
-            code: "RATE_LIMITED",
-            message: "Too many calls. Try again shortly.",
-            retryAfterMs: viewerRate.retryAfterMs,
-            integration: tool.integration,
-            tool: toolName,
-          });
-        }
+        const limited = viewerRateRefusal(reply, viewer.userId, space, tool.integration, toolName);
+        if (limited) return limited;
 
-        // 6. Delegation. Decided per call; an owner mode that is no longer valid
-        // is refused, never run with the viewer's own access instead. The
-        // owner opening their own Space is never delegation: it is their own
-        // access, so it costs no lookup.
-        const delegation: DelegationState =
-          space.ownerId === viewer.userId ? { mode: "viewer" } : await delegationFor(space);
-        const actor = delegation.mode === "viewer" ? undefined : viewer.userId;
-        // Every delegated refusal from here on (rate limiting aside) is audited, as the owner's row
-        // with the viewer as actor, so "every call is audited" holds for
-        // refusals too. The actor goes in a copy of the request's audit
-        // context, scoped to this write (the AsyncLocalStorage scope ends when
-        // it returns). A failed write is logged and the refusal still answers,
-        // as with recordDelegationChange.
-        const refuse = async (status: number, err: ErrorBody) => {
-          if (actor) {
-            try {
-              await runWithAuditContext(
-                { ...(currentAuditContext() ?? {}), client_name: `space:${space.name}`, actor_user_id: actor },
-                () =>
-                  auditLogger.log({
-                    user_id: space.ownerId,
-                    integration: tool.integration,
-                    tool: toolName,
-                    action: "EXECUTE",
-                    success: false,
-                    error: err.code,
-                  })
-              );
-            } catch (e) {
-              console.error(
-                `[spaces] audit of refused delegated call failed: space=${space.name} tool=${toolName} code=${err.code}: ` +
-                  (e instanceof Error ? e.message : String(e))
-              );
-            }
-          }
-          return fail(reply, status, err);
-        };
-        if (delegation.mode === "off") {
-          return refuse(403, {
-            code: "DELEGATION_OFF",
-            reason: delegation.reason,
-            message: delegation.message,
-            integration: tool.integration,
-            tool: toolName,
-          });
-        }
-        // The owner is missing a connection the Space uses: the Space is closed
-        // to viewers, whichever tool was asked for, before anything runs.
-        if (delegation.mode === "owner" && actor) {
-          const held = await ownerNotConnectedMessage(space, delegation.runAs);
-          if (held) {
-            return refuse(409, {
-              code: "OWNER_NOT_CONNECTED",
-              reason: "owner_not_connected",
-              message: held,
-              integration: tool.integration,
-              tool: toolName,
-            });
-          }
-        }
-        if (actor && tool.delegable === false) {
-          return refuse(403, {
-            code: "TOOL_NOT_DELEGABLE",
-            message: `${toolName} cannot run with someone else's access.`,
-            integration: tool.integration,
-            tool: toolName,
-          });
-        }
+        // 6. Delegation (see delegationOf and makeRefuser).
+        const { delegation, actor } = await delegationOf(space, viewer.userId);
+        const refuse = makeRefuser(reply, space, tool.integration, toolName, actor);
+        const refused = await delegationRefusal(space, delegation, actor, tool, toolName, refuse);
+        if (refused) return refused.reply;
 
         // 7. A tool whose mode is "ask" needs the shell's own confirmation.
         if (approvalFor(space, viewer.userId, toolName, rows) === "ask" && body.confirmed !== true) {
@@ -893,41 +1100,20 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           });
         }
 
-        // 9. When delegated, the owner's bucket per Space too, so many viewers
-        // cannot exhaust the owner's upstream quota. Taken last, only for a
-        // call about to run; like the viewer's, not audited.
-        if (actor) {
-          const ownerRate = takeOwnerToken(space.ownerId, space.name);
-          if (!ownerRate.ok) {
-            return fail(reply, 429, {
-              code: "RATE_LIMITED",
-              message: "Too many calls. Try again shortly.",
-              retryAfterMs: ownerRate.retryAfterMs,
-              integration: tool.integration,
-              tool: toolName,
-            });
-          }
-        }
+        // 9. When delegated, the owner's bucket per Space too. Like the
+        // viewer's, not audited.
+        const ownerLimited = ownerRateRefusal(reply, space, actor, tool.integration, toolName);
+        if (ownerLimited) return ownerLimited;
 
         // 10. Run as the viewer, or as the owner with the viewer as actor,
         // attributed to the Space in the audit log.
         const audit = currentAuditContext();
         if (audit) audit.client_name = `space:${space.name}`;
-        // A viewer's own call runs as their default account, reads and writes
-        // alike. With several accounts and none chosen it is held, in words that
-        // name no account: the page sees only that a choice is needed.
         let viewerAccount: string | undefined;
         if (!actor) {
-          const v = await viewerAccountFor(viewer.userId, tool.integration);
-          if (v.kind === "ambiguous") {
-            return fail(reply, 409, {
-              code: "ACCOUNT_REQUIRED",
-              message: "Choose a default account in Settings.",
-              integration: tool.integration,
-              tool: toolName,
-            });
-          }
-          if (v.kind === "default") viewerAccount = v.account;
+          const v = await viewerAccountOrRefusal(reply, viewer.userId, tool.integration, toolName);
+          if ("reply" in v) return v.reply;
+          viewerAccount = v.account;
         }
         const pin = actor ? pinnedConnection(space, tool.integration) : undefined;
         const outcome = actor
@@ -939,25 +1125,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
             : await executeSingle(viewer.userId, toolName, args as Record<string, unknown>, new Map());
         if ("result" in outcome) return { result: outcome.result };
         if (outcome.error === "NOT_CONNECTED") {
-          if (actor) {
-            // The owner's connection, not the viewer's: no connect action for
-            // the viewer, and no fallback to their own.
-            const ownerEmail = (await ownerEmailOf(space.ownerId)) ?? "The owner";
-            const integrationName = registry.getIntegration(tool.integration)?.displayName ?? tool.integration;
-            return fail(reply, 409, {
-              code: "NOT_CONNECTED",
-              delegated: true,
-              message: `${ownerEmail} needs to reconnect ${integrationName}.`,
-              integration: tool.integration,
-              tool: toolName,
-            });
-          }
-          return fail(reply, 409, {
-            code: "NOT_CONNECTED",
-            message: outcome.message ?? `${tool.integration} is not connected.`,
-            integration: outcome.integration ?? tool.integration,
-            tool: toolName,
-          });
+          return fail(reply, 409, await notConnectedBody(space, actor, tool, toolName, outcome));
         }
         if (outcome.error.startsWith("Invalid arguments for ")) {
           return fail(reply, 400, { code: "INVALID_ARGS", message: outcome.error, integration: tool.integration, tool: toolName });
@@ -968,6 +1136,232 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           integration: tool.integration,
           tool: toolName,
         });
+      });
+
+      // A named action: the page sets only the parameters the action declares,
+      // the server fixes every other argument and shapes the result. Spec:
+      // docs/internal/superpowers/specs/2026-12-05-space-actions-design.md section 3.
+      scope.post<{ Params: { name: string } }>("/:name/action", async (request, reply) => {
+        const viewer = viewerOf(request);
+        const body = (request.body && typeof request.body === "object" && !Array.isArray(request.body) ? request.body : {}) as Record<string, unknown>;
+
+        // 1. Access.
+        const space = await openable(request.params.name, viewer);
+        if (!space) return notFound(reply);
+        if (config.MULTI_ACCOUNT_ENABLED && Object.prototype.hasOwnProperty.call(body, "account")) {
+          return fail(reply, 400, { code: "ACCOUNT_NOT_ALLOWED", message: "A Space cannot choose which account a call runs as." });
+        }
+
+        // 2. Consent to the current contract (tools, actions, mode, owner).
+        const rows = await policyRows(space, viewer.userId);
+        if (!(await checkConsent(space, viewer.userId, rows)).consented) {
+          return fail(reply, 403, { code: "CONSENT_REQUIRED", message: "Approve this Space's tools first." });
+        }
+
+        if (typeof body.action !== "string") {
+          return fail(reply, 400, { code: "INVALID_ARGS", message: "action must be the name of an action." });
+        }
+        if (body.confirmed !== undefined && typeof body.confirmed !== "boolean") {
+          return fail(reply, 400, { code: "INVALID_ARGS", message: "confirmed must be true or false." });
+        }
+        const actionName = body.action;
+
+        // 3a. The viewer's rate limit, before the action is looked up: an
+        // unknown name costs a token like any other call.
+        const bucket = takeToken(viewer.userId, space.name);
+        if (!bucket.ok) {
+          return fail(reply, 429, { code: "RATE_LIMITED", message: "Too many calls. Try again shortly.", retryAfterMs: bucket.retryAfterMs, action: actionName });
+        }
+
+        // 3. The action exists (the same answer for an unknown name and for a
+        // Space without actions), and so does its tool.
+        const def: ActionDef | undefined =
+          space.actions && Object.prototype.hasOwnProperty.call(space.actions, actionName) ? space.actions[actionName] : undefined;
+        if (!def) {
+          return fail(reply, 403, { code: "ACTION_DENIED", message: "This action is not available.", action: actionName });
+        }
+        const toolName = def.steps[0].tool;
+        const tool = registry.getTool(toolName);
+        if (!tool || !registry.getIntegration(tool.integration) || isInternal(tool)) {
+          return fail(reply, 404, { code: "TOOL_UNAVAILABLE", message: `${toolName} is not available.`, tool: toolName, action: actionName });
+        }
+        const ctxExtra = { action: actionName };
+
+        // 5. Delegation (non-owner viewers only).
+        const { delegation, actor } = await delegationOf(space, viewer.userId);
+        const refuse = makeRefuser(reply, space, tool.integration, toolName, actor, actionName);
+        const refused = await delegationRefusal(space, delegation, actor, tool, toolName, refuse, ctxExtra);
+        if (refused) return refused.reply;
+
+        // Attribute everything from here on to the Space and the action.
+        const audit = currentAuditContext();
+        if (audit) {
+          audit.client_name = `space:${space.name}`;
+          audit.space_action = actionName;
+        }
+
+        // 6. The viewer's identity. Provider-sourced groups and attributes can
+        // be stale; only an action that reads them cares.
+        const identity = await buildViewerIdentity(viewer.userId);
+        // One body for every ACTION_DENIED (unknown action, `when`, no identity): no integration or tool.
+        const denied = { code: "ACTION_DENIED", message: "This action is not available.", ...ctxExtra };
+        if (!identity) return refuse(403, denied);
+        if (referencesIdentityAttributes(def) && identityStale(identity)) {
+          return refuse(401, {
+            code: "REAUTH_REQUIRED",
+            message: "Sign in again to refresh your access.",
+            integration: tool.integration,
+            tool: toolName,
+            ...ctxExtra,
+          });
+        }
+
+        // 7 and 8. `when`, params and arguments are checked before anything is
+        // asked of the viewer: a viewer who fails `when` never sees a prompt.
+        const pre = precheckAction(def, { viewer: identity, params: body.params === undefined ? {} : body.params, tool });
+        if (!pre.ok) {
+          if (pre.code === "ACTION_DENIED") return refuse(pre.status, denied);
+          return refuse(pre.status, {
+            code: pre.code,
+            message: pre.message,
+            ...(pre.param !== undefined ? { param: pre.param } : {}),
+            integration: tool.integration,
+            tool: toolName,
+            ...ctxExtra,
+          });
+        }
+
+        // 9. Confirmation: the tool's approval mode, and a destructive tool
+        // always asks, whatever the stored mode.
+        if ((approvalFor(space, viewer.userId, toolName, rows) === "ask" || effectOf(tool) === "destructive") && body.confirmed !== true) {
+          const runsAs = await runsAsFor(space, viewer.userId, tool.integration);
+          return refuse(428, {
+            code: "CONFIRMATION_REQUIRED",
+            message: `${actionName} needs your confirmation.`,
+            integration: tool.integration,
+            tool: toolName,
+            ...ctxExtra,
+            ...(runsAs.length > 0 ? { runsAs } : {}),
+          });
+        }
+
+        // 10. The owner's bucket, when delegated.
+        const ownerLimited = ownerRateRefusal(reply, space, actor, tool.integration, toolName, ctxExtra);
+        if (ownerLimited) return ownerLimited;
+
+        // 11. Execute with strict HTTP (an upstream error never reads as an
+        // empty result). The audit row records the action's params, not the
+        // resolved arguments.
+        let viewerAccount: string | undefined;
+        if (!actor) {
+          const v = await viewerAccountOrRefusal(reply, viewer.userId, tool.integration, toolName, ctxExtra);
+          if ("reply" in v) return v.reply;
+          viewerAccount = v.account;
+        }
+        const pin = actor ? pinnedConnection(space, tool.integration) : undefined;
+        const auditArgs = pre.paramValues;
+        let notConnected: ErrorBody | undefined;
+        const execute: Executor = async (name, args) => {
+          const out = actor
+            ? await executeDelegated(space.ownerId, actor, name, args, {
+                ...(pin !== undefined ? { connectionId: pin } : {}),
+                strictHttp: true,
+                auditArgs,
+              })
+            : await executeSingle(viewer.userId, name, args, new Map(), {
+                ...(viewerAccount !== undefined ? { account: viewerAccount } : {}),
+                strictHttp: true,
+                auditArgs,
+              });
+          if ("error" in out && out.error === "NOT_CONNECTED") {
+            notConnected = await notConnectedBody(space, actor, tool, toolName, out, ctxExtra);
+          }
+          return out;
+        };
+        const outcome = await runAction(def, { viewer: identity, params: body.params === undefined ? {} : body.params, tool, execute });
+        if (outcome.ok) return outcome.body;
+        if (outcome.code === "NOT_CONNECTED" && notConnected) return fail(reply, 409, notConnected);
+        return fail(reply, outcome.status, {
+          code: outcome.code,
+          message: outcome.message,
+          ...(outcome.param !== undefined ? { param: outcome.param } : {}),
+          integration: tool.integration,
+          tool: toolName,
+          ...ctxExtra,
+        });
+      });
+
+      // Owner-only preview: run a read action with the owner's own access and
+      // the identity of an existing user, and show what the viewer would get
+      // plus what the filter compared. Never returned by the public route.
+      scope.post<{ Params: { name: string } }>("/:name/actions/preview", async (request, reply) => {
+        const viewer = viewerOf(request);
+        const body = (request.body && typeof request.body === "object" && !Array.isArray(request.body) ? request.body : {}) as Record<string, unknown>;
+        const space = await openable(request.params.name, viewer);
+        if (!space) return notFound(reply);
+        if (space.ownerId !== viewer.userId) {
+          return fail(reply, 403, { code: "FORBIDDEN", message: "Only the owner can preview actions." });
+        }
+        if (typeof body.action !== "string" || typeof body.as !== "string" || (body.params !== undefined && (body.params === null || typeof body.params !== "object" || Array.isArray(body.params)))) {
+          return fail(reply, 400, { code: "INVALID_ARGS", message: "action and as must be strings, params an object." });
+        }
+        const actionName = body.action;
+        const email = normaliseEmail(body.as);
+        const target = email ? await db.get<{ id: string; email: string | null }>("SELECT id, email FROM users WHERE lower(trim(email)) = ?", [email]) : undefined;
+        // The same answer for an unknown email and for someone who cannot open the Space.
+        const noOne = () => fail(reply, 404, { code: "USER_NOT_FOUND", message: "No one with that email can open this Space." });
+        if (!target || !(await canView(space, { userId: target.id, email: target.email }))) return noOne();
+        const def: ActionDef | undefined =
+          space.actions && Object.prototype.hasOwnProperty.call(space.actions, actionName) ? space.actions[actionName] : undefined;
+        if (!def) return fail(reply, 404, { code: "ACTION_NOT_FOUND", message: "This Space has no action with that name.", action: actionName });
+        const toolName = def.steps[0].tool;
+        const tool = registry.getTool(toolName);
+        if (!tool || !registry.getIntegration(tool.integration) || isInternal(tool)) {
+          return fail(reply, 404, { code: "TOOL_UNAVAILABLE", message: `${toolName} is not available.`, tool: toolName, action: actionName });
+        }
+        if (effectOf(tool) !== "read") {
+          return fail(reply, 400, { code: "PREVIEW_READ_ONLY", message: "Preview runs read actions only.", action: actionName });
+        }
+        const limited = viewerRateRefusal(reply, viewer.userId, space, tool.integration, toolName, { action: actionName });
+        if (limited) return limited;
+        const identity = await buildViewerIdentity(target.id);
+        if (!identity) return noOne();
+
+        const ownerAccount = await viewerAccountOrRefusal(reply, viewer.userId, tool.integration, toolName, { action: actionName });
+        if ("reply" in ownerAccount) return ownerAccount.reply;
+        const params = body.params === undefined ? {} : body.params;
+        const paramsForAudit = params as Record<string, unknown>;
+        const execute: Executor = (name, args) =>
+          runWithAuditContext(
+            { ...(currentAuditContext() ?? {}), client_name: `space:${space.name}`, space_action: `${actionName} (preview)` },
+            () =>
+              executeSingle(viewer.userId, name, args, new Map(), {
+                ...(ownerAccount.account !== undefined ? { account: ownerAccount.account } : {}),
+                strictHttp: true,
+                auditArgs: paramsForAudit,
+              })
+          );
+        const outcome = await runAction(def, { viewer: identity, params, tool, execute, explain: def.scope === "result" });
+        try {
+          await auditLogger.log({
+            user_id: viewer.userId,
+            integration: "spaces",
+            tool: `space.action.preview \u2192 ${space.name}/${actionName} as ${identity.email ?? target.id}`,
+            action: "SPACE_ACTION_PREVIEW",
+            success: outcome.ok,
+            ...(outcome.ok ? {} : { error: outcome.code }),
+          });
+        } catch (e) {
+          console.error(`[spaces] audit of preview failed: space=${space.name}: ` + (e instanceof Error ? e.message : String(e)));
+        }
+        return {
+          outcome: outcome.ok
+            ? { ok: true, body: outcome.body }
+            : { ok: false, code: outcome.code, message: outcome.message, ...(outcome.param !== undefined ? { param: outcome.param } : {}) },
+          ...(outcome.ok && outcome.stats ? { stats: outcome.stats } : {}),
+          ...(outcome.ok && outcome.compared ? { compared: outcome.compared } : {}),
+          viewer: previewViewer(def, identity),
+        };
       });
 
       // ---- per-viewer KV: access and consent required ----

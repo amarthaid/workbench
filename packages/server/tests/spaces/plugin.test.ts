@@ -15,7 +15,7 @@ vi.mock("../../src/spaces/store", async (importOriginal) => {
 import { config } from "../../src/config";
 import { db } from "../../src/db";
 import { consume } from "../../src/spaces/pending";
-import { getShares, getSpace, grantConsent, kvPut, toolsHash, updateSpaceMeta } from "../../src/spaces/store";
+import { getShares, getSpace, grantConsent, kvPut, spaceContractHash, toolsHash, updateSpaceMeta } from "../../src/spaces/store";
 import { setPermission } from "../../src/permissions/store";
 import { auditLogger } from "../../src/audit/logger";
 import { spacesPlugin } from "../../src/plugins/internal/spaces";
@@ -40,9 +40,12 @@ beforeEach(async () => {
   await seedUser("u2", "qa@example.com");
   await seedUser("admin", "admin@example.com");
   config.ADMIN_EMAILS = ["admin@example.com"];
+  // These tests delegate Spaces without actions; the default now requires them.
+  config.SPACES_DELEGATED_RAW_CALLS = true;
 });
 afterEach(() => {
   config.ADMIN_EMAILS = prevAdmins;
+  config.SPACES_DELEGATED_RAW_CALLS = false;
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -511,3 +514,135 @@ describe("spaces plugin: approvals are portal-only", () => {
     expect(await rows()).toEqual(before);
   });
 });
+
+describe("spaces plugin: actions", () => {
+  const actions = {
+    list: {
+      description: "List for you",
+      steps: [{ tool: "acme_list_items", args: { q: { $viewer: "email" } } }],
+      scope: "query",
+      result: { pick: { q: "echo.q" } },
+    },
+    drop: {
+      description: "Delete one",
+      params: { id: { type: "id" } },
+      steps: [{ tool: "acme_delete_item", args: { id: { $param: "id" } } }],
+    },
+  };
+  const base = { name: "s1", title: "Items", visibility: "org" };
+
+  const enable = async () => {
+    await setPermission({ userId: "u1", capability: "spaces.delegate_access", effect: "allow", grantedBy: "admin" });
+    const cur = (await getSpace("s1"))!;
+    const r = await updateSpaceMeta("s1", "u1", { accessMode: "owner", confirmDelegation: true, expectedToolsHash: spaceContractHash(cur) });
+    expect(r).toMatchObject({ space: { accessMode: "owner" } });
+  };
+
+  it("deploy_space takes actions without tools, derives the tools and stores the canonical form", async () => {
+    const r = await deploy("u1", { ...base, actions });
+    expect(r).toMatchObject({ has_actions: true, url: expect.any(String) });
+    const s = (await getSpace("s1"))!;
+    expect(s.tools).toEqual(["acme_delete_item", "acme_list_items"]);
+    expect(Object.keys(s.actions!)).toEqual(["drop", "list"]);
+    expect(await list("u1", {})).toMatchObject({ spaces: [{ name: "s1", has_actions: true, tools: ["acme_delete_item", "acme_list_items"] }] });
+  });
+
+  it("a matching tools list is accepted, a different one is TOOLS_DERIVED", async () => {
+    expect(await deploy("u1", { ...base, actions, tools: ["acme_list_items", "acme_delete_item"] })).not.toHaveProperty("error");
+    const bad = await deploy("u1", { ...base, actions, tools: ["acme_list_items"] });
+    expect(bad).toMatchObject({ error: "TOOLS_DERIVED", tools: ["acme_delete_item", "acme_list_items"] });
+  });
+
+  it("invalid actions come back as INVALID_ACTIONS with paths, and nothing is stored", async () => {
+    const r = await deploy("u1", { ...base, actions: { list: { ...actions.list, steps: [{ tool: "acme_nope", args: {} }] } } });
+    expect(r.error).toBe("INVALID_ACTIONS");
+    expect(r.errors.length).toBeGreaterThan(0);
+    expect(r.errors[0]).toEqual({ path: expect.any(String), message: expect.any(String) });
+    expect(r.message).toContain(r.errors[0].message);
+    expect(await getSpace("s1")).toBeNull();
+    // A Space without tools or actions is refused too.
+    expect((await deploy("u1", base)).error).toBe("INVALID_TOOLS");
+  });
+
+  it("an internal-plugin tool is refused inside an action", async () => {
+    const r = await deploy("u1", { ...base, actions: { x: { description: "x", steps: [{ tool: "deploy_space", args: {} }] } } });
+    expect(r.error).toBe("INVALID_ACTIONS");
+  });
+
+  it("redeploying without actions removes them and pauses delegation", async () => {
+    await deploy("u1", { ...base, actions });
+    await enable();
+    expect(delegationSuspendedNow(await getSpace("s1"))).toBe(false);
+    const r = await deploy("u1", { ...base, tools: ["acme_list_items", "acme_delete_item"] });
+    expect(r).toMatchObject({ has_actions: false, delegation_suspended: true });
+    const s = (await getSpace("s1"))!;
+    expect(s.actions).toBeNull();
+    expect(s.accessMode).toBe("owner");
+  });
+
+  it("update_space changes actions (tools derived), pauses delegation, and refuses a separate tools list", async () => {
+    await deploy("u1", { ...base, actions });
+    await enable();
+    const tooMuch = await update("u1", { name: "s1", tools: ["acme_list_items"] });
+    expect(tooMuch.error).toBe("TOOLS_DERIVED");
+    const same = await update("u1", { name: "s1", title: "T2" });
+    expect(same.delegation_suspended).toBeUndefined();
+    const r = await update("u1", { name: "s1", actions: { ...actions, drop: { ...actions.drop, description: "Delete two" } } });
+    expect(r).toMatchObject({ delegation_suspended: true, applied: { has_actions: true } });
+    expect((await getSpace("s1"))!.actions!.drop.description).toBe("Delete two");
+    const bad = await update("u1", { name: "s1", actions: { drop: {} } });
+    expect(bad.error).toBe("INVALID_ACTIONS");
+    expect((await getSpace("s1"))!.actions!.drop.description).toBe("Delete two");
+  });
+
+  it("update_space actions: null removes them and needs tools", async () => {
+    await deploy("u1", { ...base, actions });
+    expect((await update("u1", { name: "s1", actions: null })).error).toBe("TOOLS_REQUIRED");
+    expect((await getSpace("s1"))!.actions).not.toBeNull();
+    const r = await update("u1", { name: "s1", actions: null, tools: ["acme_list_items"] });
+    expect(r).toMatchObject({ applied: { has_actions: false, tools: ["acme_list_items"] } });
+    expect((await getSpace("s1"))!.actions).toBeNull();
+    // Without actions a tools list is a plain update again.
+    expect((await update("u1", { name: "s1", tools: ["acme_delete_item"] })).error).toBeUndefined();
+  });
+
+  it("list_spaces shows has_actions false for a plain Space", async () => {
+    await deploy("u1", { ...base, tools: ["acme_list_items"] });
+    expect((await list("u1", {})).spaces[0].has_actions).toBe(false);
+    expect((await list("admin", { all: true })).spaces[0].has_actions).toBe(false);
+  });
+
+  it("HOW_TO_BUILD teaches actions: when to use them, the format, the SDK calls and the error codes", () => {
+    const d = spacesPlugin.tools.find((t) => t.name === "deploy_space")!.description;
+    for (const needle of [
+      "workbench.action(name, params)",
+      "workbench.actions()",
+      "MUST use actions",
+      "$viewer",
+      "$param",
+      "$template",
+      "scope",
+      "all_viewers",
+      "INVALID_ACTIONS",
+      "TOOLS_DERIVED",
+      "ACTIONS_ONLY",
+      "ACTION_DENIED",
+      "INVALID_PARAMS",
+      "REAUTH_REQUIRED",
+      "RESULT_TRUNCATED",
+      "ACTIONS_REQUIRED",
+      // what it taught before still stands
+      "workbench.route.syncHash()",
+      "workbench.video.open(url)",
+      "connect-src 'none'",
+    ]) {
+      expect(d).toContain(needle);
+    }
+    expect(d).not.toContain(String.fromCharCode(0x2014));
+    expect(spacesPlugin.tools.find((t) => t.name === "update_space")!.description).toContain("actions: null");
+  });
+});
+
+function delegationSuspendedNow(s: Awaited<ReturnType<typeof getSpace>>): boolean {
+  return s!.accessMode === "owner" && s!.delegatedToolsHash !== spaceContractHash(s!);
+}

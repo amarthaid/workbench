@@ -232,6 +232,11 @@ export interface ToolDefinition {
   // access), e.g. tools that rewrite their own stored credential. Unset means
   // delegable.
   delegable?: boolean;
+  // Space actions: how a viewer- or param-derived string is made safe inside a
+  // text this tool writes into another system. "formula": a leading =, +, -, @,
+  // tab or carriage return gets a leading apostrophe (spreadsheets). "slack":
+  // & < > become entities. Unset means no encoding unless the action asks.
+  textSink?: "formula" | "slack";
 }
 
 /** A tool's effective side-effect label: unlabelled tools count as destructive. */
@@ -277,7 +282,11 @@ export interface AuditEvent {
     | "APPROVAL_REJECT"
     | "APPROVAL_CANCEL"
     | "SPACE_APPROVAL_CHANGE"
-    | "SPACE_DELETE";
+    | "SPACE_DELETE"
+    | "ADMIN_IDENTITY_ATTR_SET"
+    | "ADMIN_IDENTITY_ATTR_DELETE"
+    | "ADMIN_IDENTITY_SET"
+    | "SPACE_ACTION_PREVIEW";
   success: boolean;
   error?: string;
   /** The user's email when the event was written (null if unknown). */
@@ -297,6 +306,8 @@ export interface AuditEvent {
    */
   actor_user_id?: string;
   actor_email?: string | null;
+  /** The Space action that ran (an EXECUTE row from a Space's action route). Absent otherwise. */
+  space_action?: string;
   /** Which account (alias) of the integration the call ran as, when one was resolved. */
   account?: string;
   /** AUDIT_PAYLOAD: sanitised JSON text of the arguments the agent sent, capped. */

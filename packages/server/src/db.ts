@@ -198,6 +198,31 @@ const SQLITE_SCHEMA = `
     granted_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, capability, subject)
   );
+  -- Viewer identity (space actions design): declared attributes, and per-user
+  -- groups and attribute values, each labelled with its source ('idp' | 'admin').
+  CREATE TABLE IF NOT EXISTS identity_attributes (
+    key TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    type TEXT NOT NULL,
+    allowed_values TEXT,
+    idp_claim TEXT,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_groups (
+    user_id TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (user_id, group_name, source)
+  );
+  CREATE TABLE IF NOT EXISTS user_attributes (
+    user_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (user_id, key, source)
+  );
+
   -- Maker-checker: one request table for every "someone asks, someone else decides".
   -- Times are epoch seconds (like users and user_permissions).
   CREATE TABLE IF NOT EXISTS approval_requests (
@@ -402,6 +427,31 @@ const POSTGRES_SCHEMA = `
     PRIMARY KEY (user_id, capability, subject)
   );
 
+  -- Viewer identity (space actions design): declared attributes, and per-user
+  -- groups and attribute values, each labelled with its source ('idp' | 'admin').
+  CREATE TABLE IF NOT EXISTS identity_attributes (
+    key TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    type TEXT NOT NULL,
+    allowed_values TEXT,
+    idp_claim TEXT,
+    created_by TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS user_groups (
+    user_id TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (user_id, group_name, source)
+  );
+  CREATE TABLE IF NOT EXISTS user_attributes (
+    user_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    source TEXT NOT NULL,
+    PRIMARY KEY (user_id, key, source)
+  );
+
   -- Maker-checker: one request table for every "someone asks, someone else decides".
   -- Times are epoch seconds (like users and user_permissions).
   CREATE TABLE IF NOT EXISTS approval_requests (
@@ -455,6 +505,8 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     "ALTER TABLE spaces ADD COLUMN delegate_accounts TEXT",
     // null (never pinned), pinned, or paused: a durable marker so a restart never re-pins a paused Space.
     "ALTER TABLE spaces ADD COLUMN delegate_accounts_state TEXT",
+    // JSON object (canonical Space actions) or NULL. See spaces/actions.
+    "ALTER TABLE spaces ADD COLUMN actions TEXT",
     "ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
     "ALTER TABLE space_consents ADD COLUMN auto_tools TEXT",
     "ALTER TABLE space_consents ADD COLUMN space_updated_at INTEGER",
@@ -467,6 +519,10 @@ async function initSqliteSchema(db: DbAdapter): Promise<void> {
     // True once a person named the account in the portal; false while the label is whatever the provider reported.
     "ALTER TABLE connections ADD COLUMN label_custom INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE audit_log ADD COLUMN account TEXT",
+    // The Space action an EXECUTE row ran (space actions design). Null otherwise.
+    "ALTER TABLE audit_log ADD COLUMN space_action TEXT",
+    // Epoch ms of the last provider identity sync (groups and attributes). Null: never.
+    "ALTER TABLE users ADD COLUMN identity_synced_at INTEGER",
     // What a connect flow is for ('add' or 'reconnect:<id>') and which pending
     // connect-link record it completes. Null on every legacy flow.
     "ALTER TABLE pending_auth ADD COLUMN intent TEXT",
@@ -532,6 +588,7 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegated_tools_hash TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts_state TEXT;
+    ALTER TABLE spaces ADD COLUMN IF NOT EXISTS actions TEXT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS auto_tools TEXT;
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS space_updated_at BIGINT;
@@ -545,6 +602,8 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS is_default BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS label_custom BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS account TEXT;
+    ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS space_action TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_synced_at BIGINT;
     ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS intent TEXT;
     ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS connect_id TEXT;
   `);

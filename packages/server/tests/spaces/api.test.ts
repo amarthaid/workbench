@@ -64,6 +64,7 @@ let app: FastifyInstance;
 const tokens: Record<string, string> = {};
 const TOOLS = ["acme_list_items", "acme_delete_item", "acme_unlabelled", "acme_fail", "acme_set_secret", "acmeo_list_things", "acmeo_whoami", "acmec_me"];
 const prevAdmins = config.ADMIN_EMAILS;
+const prevRaw = config.SPACES_DELEGATED_RAW_CALLS;
 
 function as(user: string) {
   return { authorization: `Bearer ${tokens[user]}` };
@@ -121,6 +122,8 @@ beforeEach(async () => {
   _resetRateLimitForTest();
   setRateNow(() => Date.now());
   config.ADMIN_EMAILS = ["admin@example.com"];
+  // These tests drive raw delegated calls; the default now requires actions.
+  config.SPACES_DELEGATED_RAW_CALLS = true;
   for (const [id, email] of [
     ["u1", "dev@example.com"],
     ["u2", "qa@example.com"],
@@ -143,6 +146,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await app.close();
   config.ADMIN_EMAILS = prevAdmins;
+  config.SPACES_DELEGATED_RAW_CALLS = prevRaw;
   vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
@@ -635,7 +639,7 @@ describe("delegated access in the portal API", () => {
 
     const res = await enable();
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ visibility: "users", users: ["qa@example.com"], delegate_access: true, delegation_suspended: false });
+    expect(res.json()).toEqual({ visibility: "users", users: ["qa@example.com"], delegate_access: true, delegation_suspended: false, canary: { checked: [], unchecked: [] } });
     const s = (await getSpace("s1"))!;
     expect(s.accessMode).toBe("owner");
     expect(s.delegatedToolsHash).toBe(toolsHash(s.tools));

@@ -4,6 +4,7 @@ import { db } from "../db";
 import { isBlocked } from "../auth/user-status";
 import { delegationSuspended, type Space, type Visibility } from "./store";
 import { pinsValid } from "./pins";
+import { config } from "../config";
 
 // Delegated access: whether a Space's tool calls may run with its owner's
 // connections. See docs/internal/superpowers/specs/2026-11-26-space-delegated-access-design.md.
@@ -31,7 +32,7 @@ export async function mayEnableDelegation(ownerId: string, visibility: Visibilit
 export type DelegationState =
   | { mode: "viewer" }
   | { mode: "owner"; runAs: string }
-  | { mode: "off"; reason: "turned_off" | "tools_changed" | "account_changed"; message: string };
+  | { mode: "off"; reason: "turned_off" | "tools_changed" | "account_changed" | "actions_required"; message: string };
 
 /**
  * Whose access a call on this Space runs with, decided per call (no cache, so
@@ -57,6 +58,15 @@ export async function delegationFor(
   // A caller that already read the owner's permission passes it in.
   const granted = known.ownerCanDelegate ?? (await can(space.ownerId, "spaces.delegate_access"));
   if (!granted) return off;
+  // A delegated Space lends exactly its actions: one without any is off, unless
+  // the deployment keeps raw delegated calls while it migrates.
+  if (!space.actions && !config.SPACES_DELEGATED_RAW_CALLS) {
+    return {
+      mode: "off",
+      reason: "actions_required",
+      message: "This Space needs actions before it can run with shared access.",
+    };
+  }
   if (delegationSuspended(space)) {
     return {
       mode: "off",
@@ -92,13 +102,16 @@ export async function recordDelegationChange(
   space: Pick<Space, "name">,
   ownerId: string,
   change: "on" | "off",
-  reason?: string
+  reason?: string,
+  canaryAck?: string[]
 ): Promise<void> {
   try {
     await auditLogger.log({
       user_id: ownerId,
       integration: "spaces",
-      tool: reason ? `space:${space.name} (reason: ${reason})` : `space:${space.name}`,
+      tool:
+        (reason ? `space:${space.name} (reason: ${reason})` : `space:${space.name}`) +
+        (canaryAck && canaryAck.length > 0 ? ` canary_ack=${canaryAck.join(",")}` : ""),
       action: change === "on" ? "SPACE_DELEGATION_ON" : "SPACE_DELEGATION_OFF",
       success: true,
     });

@@ -75,6 +75,11 @@ The flow mirrors Google's: authorization code, ID token verified against the
 realm's JWKS with the audience pinned to `KEYCLOAK_CLIENT_ID`, users linked or
 created on `keycloak_sub`. It is a confidential-client flow with no PKCE.
 
+At each Keycloak sign-in the server also reads groups and declared attributes from
+the ID token for [Space actions](../integrations/spaces.md#space-actions). See
+[Identity: groups and attributes](admin.md#identity-groups-and-attributes) for the
+mappers the realm needs. Google sign-in syncs nothing.
+
 Two behavioural differences to be aware of:
 
 - **Email verification is checked more loosely.** Keycloak logins are rejected only

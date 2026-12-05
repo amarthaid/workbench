@@ -1181,6 +1181,103 @@ export async function clearUserPermission(id: string, capability: string): Promi
   await throwIfAdminActionFailed(res);
 }
 
+// ─── Admin identity (declared attributes, per-user groups and values) ────
+export type IdentitySource = "idp" | "admin";
+
+export interface IdentityAttributeDef {
+  key: string;
+  label: string;
+  type: "string" | "string[]";
+  allowed_values: string[] | null;
+  idp_claim: string | null;
+  created_by: string;
+  created_at: number;
+}
+
+export interface IdentityAttributeInput {
+  label: string;
+  type: "string" | "string[]";
+  allowed_values?: string[] | null;
+  idp_claim?: string | null;
+}
+
+export interface UserIdentity {
+  groups: { name: string; source: IdentitySource }[];
+  attributes: { key: string; value: string | string[]; source: IdentitySource }[];
+  definitions: IdentityAttributeDef[];
+  /** Unix seconds of the last provider sync, or null. */
+  synced_at: number | null;
+}
+
+export interface UserIdentityInput {
+  groups: string[];
+  attributes: Record<string, string | string[]>;
+}
+
+/** A refused identity request: the server's code, plus the attribute `key` or the `spaces` it names. */
+export class AdminIdentityError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly key?: string;
+  readonly spaces?: string[];
+  constructor(status: number, body: { error?: string; key?: string; spaces?: unknown }) {
+    const code = body.error ?? "";
+    super(IDENTITY_MESSAGES[code] ?? "Action failed");
+    this.name = "AdminIdentityError";
+    this.status = status;
+    this.code = code;
+    if (typeof body.key === "string") this.key = body.key;
+    if (Array.isArray(body.spaces)) this.spaces = body.spaces.filter((s): s is string => typeof s === "string");
+  }
+}
+
+const IDENTITY_MESSAGES: Record<string, string> = {
+  invalid_key: "The key must start with a lowercase letter and use only lowercase letters, digits and underscores (40 characters at most).",
+  invalid_label: "Enter a label of up to a few words.",
+  invalid_type: "Choose text or a list of text values.",
+  invalid_allowed_values: "Allowed values must be a non-empty list of plain values.",
+  invalid_idp_claim: "The provider claim must be a dot path such as department or resource_access.app.roles.",
+  ATTRIBUTE_TYPE_LOCKED: "The type cannot change while any user has a value for this attribute.",
+  ATTRIBUTE_IN_USE: "Spaces still use this attribute.",
+  attribute_not_found: "That attribute no longer exists.",
+  user_not_found: "That user no longer exists.",
+  invalid_body: "That request is not valid.",
+  invalid_group: "A group name is not valid.",
+  unknown_attribute: "That attribute is not declared.",
+  invalid_attribute_value: "That value is not allowed.",
+};
+
+async function identityRequest<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    method,
+    headers: body === undefined ? authHeaders() : getHeaders(),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+  if (res.status === 401) {
+    localStorage.removeItem("awb_token");
+    window.location.href = "/login";
+    throw new Error("Unauthorized");
+  }
+  if (!res.ok) throw new AdminIdentityError(res.status, (await res.json().catch(() => ({}))) as { error?: string; key?: string; spaces?: unknown });
+  return res.json() as Promise<T>;
+}
+
+const attrPath = (key: string) => `/api/admin/identity/attributes/${encodeURIComponent(key)}`;
+const userIdentityPath = (id: string) => `/api/admin/users/${encodeURIComponent(id)}/identity`;
+
+export const listIdentityAttributes = () =>
+  identityRequest<{ attributes: IdentityAttributeDef[] }>("GET", "/api/admin/identity/attributes");
+
+export const putIdentityAttribute = (key: string, input: IdentityAttributeInput) =>
+  identityRequest<{ attribute: IdentityAttributeDef }>("PUT", attrPath(key), input);
+
+export const deleteIdentityAttribute = (key: string) => identityRequest<{ ok: true }>("DELETE", attrPath(key));
+
+export const getUserIdentity = (id: string) => identityRequest<UserIdentity>("GET", userIdentityPath(id));
+
+export const putUserIdentity = (id: string, input: UserIdentityInput) =>
+  identityRequest<{ ok: true }>("PUT", userIdentityPath(id), input);
+
 // ─── Admin config ────────────────────────────────────────────────────────
 export interface AdminConfig {
   integrations: { name: string; display_name: string; enabled: boolean }[];

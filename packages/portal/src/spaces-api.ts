@@ -63,7 +63,7 @@ export type ApprovalMode = "auto" | "ask";
  * connected every integration the Space uses.
  */
 export interface DelegationOff {
-  reason: "turned_off" | "tools_changed" | "owner_not_connected" | "account_changed";
+  reason: "turned_off" | "tools_changed" | "owner_not_connected" | "account_changed" | "actions_required";
   message: string;
 }
 
@@ -79,6 +79,35 @@ export interface RunsAsEntry {
   label: string | null;
 }
 
+/** What the server's validator flags on an action, in this order. */
+export type SpaceActionFlag = "no_when" | "all_viewers" | "param_in_query" | "write_without_fail_if" | "free_text";
+
+export interface SpaceActionParam {
+  type: string;
+  optional?: boolean;
+  values?: string[];
+  min?: number;
+  max?: number;
+  maxLength?: number;
+}
+
+/** A named operation a Space declares: the page asks for it by name and the server runs the tool. */
+export interface SpaceAction {
+  name: string;
+  description?: string;
+  params?: Record<string, SpaceActionParam>;
+  /** Fully-qualified tool the action runs. */
+  tool: string;
+  integration: string;
+  integrationName: string;
+  effect: ToolEffect;
+  scope?: "result" | "query" | "all_viewers";
+  approval?: "auto" | "ask" | null;
+  flags: SpaceActionFlag[];
+  /** Owner only. */
+  definition?: unknown;
+}
+
 export interface SpaceDetail {
   name: string;
   title: string;
@@ -91,6 +120,9 @@ export interface SpaceDetail {
   /** Epoch ms. */
   updatedAt: number;
   tools: SpaceTool[];
+  /** True when the page declares actions: it then reaches tools only through them. */
+  has_actions?: boolean;
+  actions?: SpaceAction[];
   consented: boolean;
   /** What approving this screen approves; sent back with the approval. */
   consent_hash?: string;
@@ -146,7 +178,16 @@ export interface SpaceErrorBody {
   reason?: string;
   /** NOT_CONNECTED on a delegated call: the owner must reconnect, not the viewer. */
   delegated?: boolean;
+  /** INVALID_PARAMS: the parameter at fault. */
+  param?: string;
+  /** Action errors: the action that was asked for. */
+  action?: string;
+  /** CANARY_FAILED: the actions that returned rows the viewer should not see (`rows`). CANARY_UNCHECKED: the actions that could not be checked (`reason`). */
+  actions?: SpaceCanaryAction[];
 }
+
+/** One action named in a CANARY_FAILED (`rows`) or CANARY_UNCHECKED (`reason`) refusal. */
+export type SpaceCanaryAction = { action: string; rows?: number; reason?: string };
 
 /** A non-200 from /api/spaces, or a network failure (UPSTREAM_ERROR, status 0). */
 export class SpaceApiError extends Error {
@@ -157,6 +198,9 @@ export class SpaceApiError extends Error {
   readonly retryAfterMs?: number;
   readonly reason?: string;
   readonly delegated?: boolean;
+  readonly param?: string;
+  readonly action?: string;
+  readonly actions?: SpaceCanaryAction[];
 
   constructor(status: number, body: Partial<SpaceErrorBody> & { retryAfterMs?: number }) {
     super(body.message || body.code || "Request failed");
@@ -168,6 +212,9 @@ export class SpaceApiError extends Error {
     if (typeof body.retryAfterMs === "number") this.retryAfterMs = body.retryAfterMs;
     if (typeof body.reason === "string") this.reason = body.reason;
     if (body.delegated === true) this.delegated = true;
+    if (typeof body.param === "string") this.param = body.param;
+    if (typeof body.action === "string") this.action = body.action;
+    if (Array.isArray(body.actions)) this.actions = body.actions;
   }
 
   /** The shape the bridge sends back to a Space. */
@@ -179,6 +226,9 @@ export class SpaceApiError extends Error {
       ...(this.tool ? { tool: this.tool } : {}),
       ...(this.reason ? { reason: this.reason } : {}),
       ...(this.delegated ? { delegated: true } : {}),
+      ...(this.param ? { param: this.param } : {}),
+      ...(this.action ? { action: this.action } : {}),
+      ...(this.actions ? { actions: this.actions } : {}),
     };
   }
 }
@@ -190,7 +240,7 @@ function bearer(): Record<string, string> {
 
 // The existing portal 401 handling, plus the return path so the viewer lands
 // back on the Space they were using after signing in again.
-function redirectToLogin(): void {
+export function redirectToLogin(): void {
   try {
     sessionStorage.setItem("awb_return_to", window.location.pathname + window.location.search);
   } catch {
@@ -215,6 +265,11 @@ async function request<T>(path: string, init: { method?: string; body?: unknown 
     throw new SpaceApiError(0, { code: "UPSTREAM_ERROR", message: "Network request failed" });
   }
   if (res.status === 401) {
+    // REAUTH_REQUIRED is not an expired session: the token is fine but the
+    // identity it carries is stale for this action. The shell shows a banner
+    // instead of leaving the Space.
+    const body = (await res.json().catch(() => ({}))) as Partial<SpaceErrorBody>;
+    if (body && typeof body === "object" && body.code === "REAUTH_REQUIRED") throw new SpaceApiError(401, body);
     redirectToLogin();
     throw new SpaceApiError(401, { code: "UNAUTHENTICATED", message: "Sign in again to continue" });
   }
@@ -251,6 +306,8 @@ export interface SpaceSharingChange {
   /** true needs tools_hash: the hash of the tool list the owner reviewed. */
   delegate_access?: boolean;
   tools_hash?: string;
+  /** Every action the canary could not check, acknowledged by the owner after a CANARY_UNCHECKED. */
+  canary_ack?: string[];
 }
 
 /** Owner only. add_users / remove_users leave everyone else on the list. */
@@ -287,8 +344,20 @@ export async function recordSpaceOpen(name: string): Promise<void> {
   }
 }
 
-export function updateSpaceSharing(name: string, change: SpaceSharingChange): Promise<SpaceSharing> {
-  return request<SpaceSharing>(`/api/spaces/${seg(name)}/sharing`, { method: "PATCH", body: change });
+/** Owner: what the canary run checked when sharing was saved. */
+export interface SpaceCanaryResult {
+  checked: string[];
+  unchecked: Array<{ action: string; reason: string }>;
+}
+
+export function updateSpaceSharing(
+  name: string,
+  change: SpaceSharingChange
+): Promise<SpaceSharing & { canary?: SpaceCanaryResult }> {
+  return request<SpaceSharing & { canary?: SpaceCanaryResult }>(`/api/spaces/${seg(name)}/sharing`, {
+    method: "PATCH",
+    body: change,
+  });
 }
 
 /**
@@ -323,6 +392,36 @@ export interface SpaceCallBody {
 export async function callSpaceTool(name: string, body: SpaceCallBody): Promise<unknown> {
   const data = await request<{ result: unknown }>(`/api/spaces/${seg(name)}/call`, { method: "POST", body });
   return data.result;
+}
+
+export interface SpaceActionCall {
+  action: string;
+  params?: Record<string, unknown>;
+  confirmed?: true;
+}
+
+/** What an action answers with: rows, one result object, or a bare ok. */
+export type SpaceActionResult = { rows: unknown[] } | { result: Record<string, unknown> } | { ok: true };
+
+export function callSpaceAction(name: string, body: SpaceActionCall): Promise<SpaceActionResult> {
+  return request<SpaceActionResult>(`/api/spaces/${seg(name)}/action`, { method: "POST", body });
+}
+
+export interface SpaceActionPreview {
+  outcome: { ok: true; body: unknown } | { ok: false; code: string; message: string; param?: string };
+  stats?: { scanned: number; returned: number };
+  /** `matches`: whether the filter's own typed comparison matched (decided by the server). */
+  compared?: Array<{ field: string; row_value: unknown; viewer_value: unknown; matches: boolean }>;
+  /** Only what the action references: `groups` only when it reads them, `attrs` only the referenced keys. */
+  viewer: { email: string; groups?: string[]; attrs: Record<string, string | string[]> };
+}
+
+/** Owner: run an action as another person, without a side effect, to see what they would get. */
+export function previewSpaceAction(
+  name: string,
+  body: { action: string; params?: Record<string, unknown>; as: string }
+): Promise<SpaceActionPreview> {
+  return request<SpaceActionPreview>(`/api/spaces/${seg(name)}/actions/preview`, { method: "POST", body });
 }
 
 /** Origins an admin has allowed for the `embed` use: the only hosts the portal's video player will show. */

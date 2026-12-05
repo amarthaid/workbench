@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { renderWithClient } from "../../test-utils";
 import UsersTab from "./UsersTab";
+import { AdminIdentityError } from "../../api";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -20,6 +21,8 @@ const api = vi.hoisted(() => ({
   getUserPermissions: vi.fn(),
   setUserPermission: vi.fn(),
   clearUserPermission: vi.fn(),
+  getUserIdentity: vi.fn(),
+  putUserIdentity: vi.fn(),
 }));
 vi.mock("../../api", async (orig) => ({ ...(await orig<typeof import("../../api")>()), ...api }));
 vi.mock("../../context/AuthContext", () => ({
@@ -449,5 +452,130 @@ describe("UsersTab permissions", () => {
     expect(rule(".wb-user-actions")).not.toMatch(/(?<![-\w])width:\s*\d+px/);
     // Below 900px the actions may wrap inside the card instead of overflowing it.
     expect(css).toMatch(/@media \(max-width: 900px\)\s*\{[^}]*\.wb-user-actions\s*\{\s*flex-wrap:\s*wrap/);
+  });
+});
+
+describe("UsersTab: Identity panel", () => {
+  const DEFS = [
+    { key: "department", label: "Department", type: "string", allowed_values: null, idp_claim: "department", created_by: "me", created_at: 1 },
+    { key: "region", label: "Region", type: "string", allowed_values: ["eu", "us"], idp_claim: null, created_by: "me", created_at: 1 },
+    { key: "roles", label: "Roles", type: "string[]", allowed_values: null, idp_claim: null, created_by: "me", created_at: 1 },
+    { key: "tier", label: "Tier", type: "string[]", allowed_values: ["gold", "silver"], idp_claim: null, created_by: "me", created_at: 1 },
+  ];
+  const IDENTITY = {
+    groups: [
+      { name: "sales", source: "idp" },
+      { name: "pilot", source: "admin" },
+    ],
+    attributes: [
+      { key: "department", value: "Sales", source: "idp" },
+      { key: "region", value: "eu", source: "admin" },
+    ],
+    definitions: DEFS,
+    synced_at: Date.now() - 3 * 3600 * 1000,
+  };
+
+  async function openIdentity() {
+    api.getUserIdentity.mockResolvedValue(IDENTITY);
+    api.putUserIdentity.mockResolvedValue({ ok: true });
+    renderWithClient(<UsersTab />);
+    await screen.findByText("dev@example.com");
+    fireEvent.click(screen.getByRole("button", { name: "Identity for dev@example.com" }));
+    await screen.findByRole("button", { name: "Save identity" });
+  }
+
+  it("shows provider values read-only, labelled From sign-in with the sync time", async () => {
+    await openIdentity();
+    expect(screen.getByText("idp:sales")).toBeInTheDocument();
+    expect(screen.getByText("department: Sales")).toBeInTheDocument();
+    expect(screen.getByText("Last synced 3h ago")).toBeInTheDocument();
+    expect(api.getUserIdentity).toHaveBeenCalledWith("u1");
+  });
+
+  it("says never synced when there was no sign-in sync", async () => {
+    api.getUserIdentity.mockResolvedValue({ ...IDENTITY, synced_at: null });
+    renderWithClient(<UsersTab />);
+    await screen.findByText("dev@example.com");
+    fireEvent.click(screen.getByRole("button", { name: "Identity for dev@example.com" }));
+    expect(await screen.findByText("Never synced")).toBeInTheDocument();
+  });
+
+  it("shows the admin groups with the wb: prefix and one editor per declared attribute", async () => {
+    await openIdentity();
+    expect(screen.getByLabelText("Groups for dev@example.com")).toBeInTheDocument();
+    expect(screen.getByText("pilot")).toBeInTheDocument();
+    expect(screen.getByText("wb:")).toBeInTheDocument();
+    expect(screen.getByLabelText("Department for dev@example.com").tagName).toBe("INPUT");
+    expect(screen.getByLabelText("Region for dev@example.com").tagName).toBe("SELECT");
+    expect(screen.getByLabelText("Region for dev@example.com")).toHaveValue("eu");
+    expect(screen.getByLabelText("Roles for dev@example.com").tagName).toBe("INPUT");
+    expect(screen.getByRole("group", { name: "Tier for dev@example.com" })).toBeInTheDocument();
+  });
+
+  it("says an admin value overrides the sign-in value", async () => {
+    await openIdentity();
+    expect(screen.queryByText(/Overrides the sign-in value/)).toBeNull();
+    fireEvent.change(screen.getByLabelText("Department for dev@example.com"), { target: { value: "Ops" } });
+    expect(screen.getByText("Overrides the sign-in value (Sales)")).toBeInTheDocument();
+  });
+
+  it("Save sends the admin groups and filled attributes only", async () => {
+    await openIdentity();
+    const groups = screen.getByLabelText("Groups for dev@example.com");
+    fireEvent.change(groups, { target: { value: "beta" } });
+    fireEvent.keyDown(groups, { key: "Enter" });
+    fireEvent.change(screen.getByLabelText("Region for dev@example.com"), { target: { value: "us" } });
+    fireEvent.click(screen.getByLabelText("gold"));
+    fireEvent.click(screen.getByRole("button", { name: "Save identity" }));
+    await waitFor(() =>
+      expect(api.putUserIdentity).toHaveBeenCalledWith("u1", {
+        groups: ["pilot", "beta"],
+        attributes: { region: "us", tier: ["gold"] },
+      })
+    );
+    expect(await screen.findByText("Saved")).toBeInTheDocument();
+  });
+
+  it("clearing a value drops it from the replacement", async () => {
+    await openIdentity();
+    fireEvent.change(screen.getByLabelText("Region for dev@example.com"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save identity" }));
+    await waitFor(() => expect(api.putUserIdentity).toHaveBeenCalledWith("u1", { groups: ["pilot"], attributes: {} }));
+  });
+
+  it("shows the server's field error under the attribute that failed", async () => {
+    await openIdentity();
+    api.putUserIdentity.mockRejectedValue(new AdminIdentityError(400, { error: "invalid_attribute_value", key: "region" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save identity" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("That value is not allowed.");
+    expect(alert.closest(".wb-identity-cell")).toContainElement(screen.getByLabelText("Region for dev@example.com"));
+  });
+
+  it("shows other errors at the top of the section", async () => {
+    await openIdentity();
+    api.putUserIdentity.mockRejectedValue(new AdminIdentityError(400, { error: "invalid_group" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save identity" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("A group name is not valid.");
+  });
+
+  it("tells the admin to declare attributes when there are none", async () => {
+    api.getUserIdentity.mockResolvedValue({ ...IDENTITY, definitions: [] });
+    renderWithClient(<UsersTab />);
+    await screen.findByText("dev@example.com");
+    fireEvent.click(screen.getByRole("button", { name: "Identity for dev@example.com" }));
+    expect(await screen.findByText(/No attributes are declared yet/)).toBeInTheDocument();
+  });
+
+  it("opens one panel at a time and the toggle closes it", async () => {
+    await openIdentity();
+    api.getUserPermissions.mockResolvedValue(perms());
+    fireEvent.click(screen.getByRole("button", { name: "Permissions for dev@example.com" }));
+    expect(await screen.findByText("Delegate access in Spaces")).toBeInTheDocument();
+    expect(screen.queryByText("From sign-in")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Identity for dev@example.com" }));
+    expect(await screen.findByText("From sign-in")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Identity for dev@example.com" }));
+    expect(screen.queryByText("From sign-in")).toBeNull();
   });
 });

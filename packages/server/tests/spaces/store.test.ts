@@ -28,6 +28,7 @@ import {
   changeShares,
   consentHash,
   toolsHash,
+  spaceContractHash,
   updateSpaceMeta,
   upsertSpace,
   delegationSuspended,
@@ -491,5 +492,121 @@ describe("spaces/store", () => {
     expect(await getShares("keep")).toEqual(["dev@example.com"]);
     expect(await kvKeys("keep", "v1")).toEqual(["k"]);
     expect(Number((await db.get<{ n: number }>("SELECT COUNT(*) AS n FROM spaces"))!.n)).toBe(1);
+  });
+});
+
+describe("spaces/store: actions and the contract hash", () => {
+  const actions = {
+    list: { description: "List", steps: [{ tool: "a_tool", args: { q: "x" } }], scope: "all_viewers" },
+  } as unknown as NonNullable<Space["actions"]>;
+  const other = {
+    list: { description: "List more", steps: [{ tool: "a_tool", args: { q: "y" } }], scope: "all_viewers" },
+  } as unknown as NonNullable<Space["actions"]>;
+
+  it("a Space without actions hashes exactly as before (pinned literal)", () => {
+    // sha256 of '["acme_delete_item","acme_list_items"]': stored delegation pins and
+    // consents of existing Spaces must keep matching.
+    const literal = "63f32315e179d0ecb35e5d5b3c942eac57e622793bbbf4a0c1e7cdc39c90e013";
+    expect(toolsHash(["acme_list_items", "acme_delete_item", "acme_list_items"])).toBe(literal);
+    expect(spaceContractHash({ tools: ["acme_list_items", "acme_delete_item"], actions: null })).toBe(literal);
+  });
+
+  it("with actions the contract hash covers the actions and ignores key order", () => {
+    const tools = ["a_tool"];
+    const h = spaceContractHash({ tools, actions });
+    expect(h).not.toBe(toolsHash(tools));
+    expect(h).not.toBe(spaceContractHash({ tools, actions: other }));
+    const reordered = { list: { scope: "all_viewers", steps: [{ args: { q: "x" }, tool: "a_tool" }], description: "List" } } as never;
+    expect(spaceContractHash({ tools, actions: reordered })).toBe(h);
+  });
+
+  it("round-trips actions, and a fresh deploy without them stores NULL", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    expect((await getSpace("s1"))!.actions).toEqual(actions);
+    await upsertSpace({ name: "s2", ...base });
+    expect((await getSpace("s2"))!.actions).toBeNull();
+    const raw = await db.get<{ actions: string | null }>("SELECT actions FROM spaces WHERE name = 's2'");
+    expect(raw!.actions).toBeNull();
+  });
+
+  it("a stored actions column that does not parse, or is not an object, decodes to {} so the Space stays an actions Space", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    const good = spaceContractHash((await getSpace("s1"))!);
+    for (const junk of ["{not json", "[1,2]", "42", "\"text\"", "null", ""]) {
+      await db.run("UPDATE spaces SET actions = ? WHERE name = 's1'", [junk]);
+      const s = (await getSpace("s1"))!;
+      expect(s.actions).toEqual({});
+      expect(spaceContractHash(s)).not.toBe(good);
+      expect(spaceContractHash(s)).not.toBe(toolsHash(s.tools));
+    }
+    await db.run("UPDATE spaces SET actions = NULL WHERE name = 's1'");
+    expect((await getSpace("s1"))!.actions).toBeNull();
+  });
+
+  it("a redeploy without actions removes them and suspends delegation; the same contract does not", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    const cur = (await getSpace("s1"))!;
+    const on = await updateSpaceMeta("s1", "u1", { accessMode: "owner", confirmDelegation: true, expectedToolsHash: spaceContractHash(cur) });
+    expect(on).toMatchObject({ space: { accessMode: "owner" } });
+    expect(delegationSuspended((await getSpace("s1"))!)).toBe(false);
+    // Same tools and actions: still confirmed.
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    expect(delegationSuspended((await getSpace("s1"))!)).toBe(false);
+    // Changed actions: suspended.
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions: other });
+    expect(delegationSuspended((await getSpace("s1"))!)).toBe(true);
+    // Back to the confirmed contract: resumes (as for a tool list).
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    expect(delegationSuspended((await getSpace("s1"))!)).toBe(false);
+    // No actions at all: removed, so suspended.
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"] });
+    const after = (await getSpace("s1"))!;
+    expect(after.actions).toBeNull();
+    expect(delegationSuspended(after)).toBe(true);
+  });
+
+  it("updateSpaceMeta sets, keeps and removes actions, and bumps updatedAt only when the contract changes", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"] });
+    const t0 = (await getSpace("s1"))!.updatedAt;
+    const set = await meta(updateSpaceMeta("s1", "u1", { actions }));
+    expect(set!.space.actions).toEqual(actions);
+    expect(set!.space.updatedAt).toBeGreaterThanOrEqual(t0);
+    const keep = await meta(updateSpaceMeta("s1", "u1", { title: "New" }));
+    expect(keep!.space.actions).toEqual(actions);
+    expect(keep!.space.updatedAt).toBe(set!.space.updatedAt);
+    const gone = await meta(updateSpaceMeta("s1", "u1", { actions: null }));
+    expect(gone!.space.actions).toBeNull();
+    expect((await getSpace("s1"))!.actions).toBeNull();
+  });
+
+  it("a delegation confirm needs the contract hash, not the tool hash, when the Space has actions", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    const cur = (await getSpace("s1"))!;
+    expect(await updateSpaceMeta("s1", "u1", { accessMode: "owner", confirmDelegation: true, expectedToolsHash: toolsHash(cur.tools) })).toBe("tools_changed");
+    const ok = await updateSpaceMeta("s1", "u1", { accessMode: "owner", confirmDelegation: true, expectedToolsHash: spaceContractHash(cur) });
+    expect(ok).toMatchObject({ space: { delegatedToolsHash: spaceContractHash(cur) } });
+  });
+
+  it("the compare-and-set covers actions", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    const readRow = async () =>
+      (await db.get<SpaceMetaSnapshot>(
+        "SELECT title, description, tools, actions, visibility, access_mode, delegated_tools_hash FROM spaces WHERE name = ?",
+        ["s1"]
+      ))!;
+    const stale = await readRow();
+    const cur = (await getSpace("s1"))!;
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions: other }); // concurrent redeploy
+    expect(await writeSpaceMetaIfUnchanged({ ...cur, title: "x" }, stale)).toBe(false);
+    expect((await getSpace("s1"))!.actions).toEqual(other);
+    expect(await writeSpaceMetaIfUnchanged({ ...cur, actions: null }, await readRow())).toBe(true);
+    expect((await getSpace("s1"))!.actions).toBeNull();
+  });
+
+  it("the consent hash follows the contract", async () => {
+    await upsertSpace({ name: "s1", ...base, tools: ["a_tool"], actions });
+    const a = (await getSpace("s1"))!;
+    expect(consentHash(a, "u2")).not.toBe(consentHash({ ...a, actions: other }, "u2"));
+    expect(consentHash({ ...a, actions: null }, "u2")).toBe(consentHash({ ...a, actions: null }, "u2"));
   });
 });

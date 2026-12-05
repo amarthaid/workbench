@@ -145,6 +145,26 @@ describe("Space SDK", () => {
     expect(err).toMatchObject({ name: "WorkbenchError", code: "NOT_CONNECTED", message: "connect github", integration: "github", tool: "list_prs" });
   });
 
+  it("a WorkbenchError carries param and action when the error body has them as strings", async () => {
+    const { win, parent, dispatch } = load();
+    let n = 0;
+    const bodies = [
+      { code: "INVALID_PARAMS", message: "bad", param: "status", action: "list_orders", integration: "acme", tool: "t" },
+      { code: "INVALID_PARAMS", message: "bad", param: 5, action: { a: 1 } },
+      { code: "UPSTREAM_ERROR", message: "x" },
+    ];
+    const s = shell(() => ({ ok: false, error: bodies[n++] }));
+    dispatch(handshake(parent, s.port2));
+    const e1 = await win.workbench.action("list_orders", {}).catch((e: unknown) => e);
+    expect(e1).toMatchObject({ name: "WorkbenchError", code: "INVALID_PARAMS", param: "status", action: "list_orders" });
+    const e2: any = await win.workbench.action("list_orders", {}).catch((e: unknown) => e);
+    expect(e2.param).toBeUndefined();
+    expect(e2.action).toBeUndefined();
+    const e3: any = await win.workbench.call("acme", "t").catch((e: unknown) => e);
+    expect(e3.param).toBeUndefined();
+    expect("param" in e3).toBe(false);
+  });
+
   it("maps store calls onto kv.* requests", async () => {
     const { win, parent, dispatch } = load();
     const s = shell((m) => ({ ok: true, result: m.type === "kv.get" ? 42 : m.type === "kv.keys" ? ["a"] : null }));
@@ -524,5 +544,40 @@ describe("Space SDK", () => {
     expect(settled).toBe(false);
     vi.advanceTimersByTime(1);
     expect(await p).toMatchObject({ code: "TIMEOUT", integration: "acme", tool: "list_items" });
+  });
+});
+
+describe("Space SDK: actions", () => {
+  it("action sends exactly { name, params } and actions() sends an empty payload", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell((m) => ({ ok: true, result: { echo: m.payload } }));
+    dispatch(handshake(parent, s.port2));
+    const params = { status: "open" };
+    const p = win.workbench.action("my_orders", params);
+    params.status = "closed"; // mutated after the call: the copy was taken
+    expect(await p).toEqual({ echo: { name: "my_orders", params: { status: "open" } } });
+    expect(await win.workbench.action("ping")).toEqual({ echo: { name: "ping", params: {} } });
+    expect(await win.workbench.actions()).toEqual({ echo: {} });
+    expect(s.seen.map((m) => m.type)).toEqual(["action", "action", "actions"]);
+    expect(Object.keys(s.seen[0].payload).sort()).toEqual(["name", "params"]);
+    expect(Object.keys(s.seen[0]).sort()).toEqual(["__wb", "id", "payload", "type"]);
+  });
+
+  it("action rejects a bad name or non-plain params with INVALID_ARGS before sending", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell(() => ({ ok: true, result: null }));
+    dispatch(handshake(parent, s.port2));
+    for (const bad of [[""], [undefined], [42], ["a", []], ["a", null], ["a", "x"], ["a", new Date()], ["a", { f: () => 1 }]] as unknown[][]) {
+      await expect(win.workbench.action(...bad)).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    }
+    expect(s.seen).toHaveLength(0);
+  });
+
+  it("action queues before the port and surfaces a server error code", async () => {
+    const { win, parent, dispatch } = load();
+    const s = shell(() => ({ ok: false, error: { code: "ACTION_DENIED", message: "nope" } }));
+    const p = win.workbench.action("a", {});
+    dispatch(handshake(parent, s.port2));
+    await expect(p).rejects.toMatchObject({ code: "ACTION_DENIED", message: "nope" });
   });
 });

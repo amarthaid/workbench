@@ -14,7 +14,7 @@
  * pull request. Skipping silently would leave the backend this PR exists for
  * completely untested.
  */
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, beforeEach, onTestFinished, vi } from "vitest";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -457,6 +457,11 @@ for (const backend of backends) {
       // disabled_at is a nullable integer read raw, and the audit row is
       // written through the logger's database destination.
       it("delegationFor reads the owner row and permission; the change is audited", async () => {
+        // This Space has no actions; raw delegated calls are the legacy mode it exercises.
+        config.SPACES_DELEGATED_RAW_CALLS = true;
+        onTestFinished(() => {
+          config.SPACES_DELEGATED_RAW_CALLS = false;
+        });
         await db.run("DELETE FROM users WHERE id IN ('u1', 'u2')");
         await db.run("DELETE FROM user_permissions");
         await db.run("DELETE FROM audit_log");

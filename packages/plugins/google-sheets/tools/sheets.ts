@@ -25,6 +25,8 @@ export const writeSheet = {
     "OVERWRITE cell values in an exact range of a Google Sheet (PUT semantics — existing cells in the range are replaced). To add new rows to the end of a log/table WITHOUT touching existing data, use google_sheets_append instead. Returns { updatedRange, updatedCells }.",
   integration: "google-sheets",
   effect: "destructive",
+  // A viewer or param string written here is escaped by Space actions (formula).
+  textSink: "formula" as const,
   inputSchema: z.object({
     spreadsheetId: z.string(),
     range: z.string(),
@@ -50,6 +52,8 @@ export const appendSheet = {
     "Append rows to the end of a table/log in a Google Sheet — THIS is the tool for adding new rows (Sheets finds the table in `range`, e.g. \"Sheet1!A:C\", and inserts after the last row; existing data is never overwritten). Use google_sheets_write only when you want to OVERWRITE an exact range. Values are parsed as if typed by a user (USER_ENTERED: numbers, dates, formulas). Returns { updatedRange, updatedRows }.",
   integration: "google-sheets",
   effect: "write",
+  // A viewer or param string written here is escaped by Space actions (formula).
+  textSink: "formula" as const,
   inputSchema: z.object({
     spreadsheetId: z.string(),
     range: z.string(),

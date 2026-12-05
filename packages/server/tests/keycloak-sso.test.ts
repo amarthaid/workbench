@@ -203,3 +203,66 @@ describe("handleCallback", () => {
     expect(result.email).toBe("restarted@example.com");
   });
 });
+
+describe("handleCallback identity sync", () => {
+  async function signIn(sub: string, email: string, extra: Record<string, unknown>) {
+    const { state, nonce } = await getStateAndNonce();
+    vi.mocked(jwtVerify).mockResolvedValue({
+      payload: { sub, email, email_verified: true, nonce, ...extra },
+    } as any);
+    mockFetchRouting({ id_token: "id-123", access_token: "acc-456", expires_in: 3600 });
+    return handleCallback("code", state);
+  }
+  const readRows = async (userId: string) => ({
+    groups: await db.all("SELECT group_name, source FROM user_groups WHERE user_id = ? ORDER BY group_name", [userId]),
+    attrs: await db.all("SELECT key, value, source FROM user_attributes WHERE user_id = ? ORDER BY key, source", [userId]),
+    synced: (await db.get<{ identity_synced_at: number | null }>("SELECT identity_synced_at FROM users WHERE id = ?", [userId]))
+      ?.identity_synced_at,
+  });
+
+  beforeEach(async () => {
+    for (const t of ["identity_attributes", "user_groups", "user_attributes"]) await db.exec(`DELETE FROM ${t}`);
+  });
+
+  it("stores groups from the claim, with the leading slash stripped, and stamps the sync time", async () => {
+    const before = Date.now();
+    const { userId } = await signIn("kc-g1", "grp@example.com", { groups: ["/sales", "ops", 7] });
+    const rows = await readRows(userId);
+    expect(rows.groups).toEqual([
+      { group_name: "ops", source: "idp" },
+      { group_name: "sales", source: "idp" },
+    ]);
+    expect(Number(rows.synced)).toBeGreaterThanOrEqual(before);
+  });
+
+  it("syncs a declared attribute that has an idp_claim", async () => {
+    await db.run(
+      "INSERT INTO identity_attributes (key, label, type, idp_claim, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      ["department", "Department", "string", "department", "u-admin", 1]
+    );
+    const { userId } = await signIn("kc-a1", "attr@example.com", { department: "sales" });
+    expect((await readRows(userId)).attrs).toEqual([{ key: "department", value: '"sales"', source: "idp" }]);
+  });
+
+  it("each sign-in replaces provider rows (an absent claim removes) and keeps admin rows", async () => {
+    const { userId } = await signIn("kc-r1", "replace@example.com", { groups: ["a", "b"] });
+    await db.run("INSERT INTO user_groups (user_id, group_name, source) VALUES (?, ?, 'admin')", [userId, "pilot"]);
+    await signIn("kc-r1", "replace@example.com", { groups: ["b"] });
+    expect((await readRows(userId)).groups).toEqual([
+      { group_name: "b", source: "idp" },
+      { group_name: "pilot", source: "admin" },
+    ]);
+    await signIn("kc-r1", "replace@example.com", {});
+    expect((await readRows(userId)).groups).toEqual([{ group_name: "pilot", source: "admin" }]);
+  });
+
+  it("a refused sign-in syncs nothing (unverified email)", async () => {
+    const { state, nonce } = await getStateAndNonce();
+    vi.mocked(jwtVerify).mockResolvedValue({
+      payload: { sub: "kc-nv", email: "nv@example.com", email_verified: false, nonce, groups: ["x"] },
+    } as any);
+    mockFetchRouting({ id_token: "id-123", access_token: "acc-456", expires_in: 3600 });
+    await expect(handleCallback("code", state)).rejects.toThrow("Email not verified");
+    expect(await db.all("SELECT * FROM user_groups")).toEqual([]);
+  });
+});

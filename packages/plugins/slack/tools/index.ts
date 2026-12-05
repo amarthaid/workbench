@@ -19,6 +19,8 @@ export const sendMessage = {
     "Send a message to a Slack channel (pass threadTs to reply in a thread). Returns the Slack response including ts — keep that ts if you may later edit (slack_update_message) or delete (slack_delete_message) the message.",
   integration: "slack",
   effect: "destructive",
+  // A viewer or param string written here is escaped by Space actions (slack).
+  textSink: "slack" as const,
   inputSchema: z.object({
     channel: z.string(),
     text: z.string(),
@@ -46,6 +48,8 @@ export const updateMessage = {
     "Edit the text of an existing Slack message — useful for updating an in-progress status message instead of posting a new one. Needs the channel and the ts returned by slack_send_message (or found in channel history). Replaces the whole text. Returns { ok, ts } on success; on failure returns Slack's {ok:false, error} body.",
   integration: "slack",
   effect: "destructive",
+  // A viewer or param string written here is escaped by Space actions (slack).
+  textSink: "slack" as const,
   inputSchema: z.object({
     channel: z.string(),
     ts: z.string(),
@@ -240,6 +244,8 @@ export const sendDM = {
   description: "Send a direct message to a Slack user",
   integration: "slack",
   effect: "destructive",
+  // A viewer or param string written here is escaped by Space actions (slack).
+  textSink: "slack" as const,
   inputSchema: z.object({
     user: z.string(),
     text: z.string(),

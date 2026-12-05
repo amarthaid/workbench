@@ -79,6 +79,69 @@ The same, over the admin API (portal session of an admin only, like every `/api/
 
 An unknown capability is 400 `unknown_capability`, an unknown user 404 `user_not_found`. Each change is audited as `ADMIN_PERMISSION_SET` or `ADMIN_PERMISSION_CLEAR` with your account as the actor.
 
+## Identity: groups and attributes
+
+[Space actions](../integrations/spaces.md#space-actions) decide who may do what from the viewer's identity. Besides their `id`, `email` and `domain`, a viewer has **groups** and **attributes**. They come from the identity provider at sign-in and from admins, and every value is labelled with where it came from. The server builds the identity per call and never sends it to a Space page. Nothing here can be set by an agent: the admin routes accept the portal session only, like the rest of `/api/admin/*`, and every write is audited.
+
+### Declaring attributes
+
+An attribute must be declared before it can be set, synced or referenced by an action. Open **Admin > Identity** and choose **Add attribute**:
+
+| Field | Meaning |
+|---|---|
+| Key | `[a-z][a-z0-9_]{0,39}` |
+| Label | Shown in the admin page |
+| Type | `string` (Text) or `string[]` (List) |
+| Allowed values | Optional. A value outside the list is rejected when an admin sets it and dropped on sync |
+| Provider claim | Optional dot path into the ID token, for example `department` or `resource_access.app.roles`. When set, the attribute is synced at each Keycloak sign-in |
+
+Suggested keys follow OIDC and SCIM: `department`, `division`, `organization`, `cost_center`, `employee_number`, and per-integration ids such as `jira_account_id`, `slack_user_id` and `github_login`. An id attribute is what lets an action place "the viewer's own" account in a query, because a display name in a tool result is not an identity.
+
+Changing an attribute's type is refused (409 `ATTRIBUTE_TYPE_LOCKED`) while any user holds a value for it. Deleting one is refused (409 `ATTRIBUTE_IN_USE`, with the Spaces named) while any Space action references it; otherwise it also removes every stored value.
+
+### Provider sync from Keycloak
+
+At each Keycloak sign-in, in one transaction, the server replaces that user's provider rows from the verified ID token:
+
+- **Groups** come from the claim named by `KEYCLOAK_GROUPS_CLAIM` (default `groups`), a list of strings. A leading `/` is stripped (Keycloak group paths look like `/sales`), non-string entries are ignored, and a name must be 1 to 128 characters without control characters. A dot path reaches a nested claim.
+- **Attributes**: each declared attribute that has a provider claim and a present, well-typed value in the token is stored. A single string for a list attribute counts as a one-element list. A value that fails the attribute's rules is skipped.
+- An **absent claim means removed**: if the token no longer carries a group or attribute, it disappears at the next sign-in.
+- The user's `identity_synced_at` is set to now. A failed sync is logged and does not block the sign-in; the old rows and the old timestamp stay, so the freshness check still holds.
+
+**Google sign-in syncs nothing in this version.** A user who signs in with Google has no provider groups or attributes. Admins can still set values by hand (below).
+
+What a Keycloak admin must configure on the workbench client, so the claims reach the ID token:
+
+1. A **Group Membership** mapper (mapper type "Group Membership", token claim name equal to `KEYCLOAK_GROUPS_CLAIM`, "Add to ID token" on). Turn "Full group path" off if you want `sales` rather than `/sales`; both work, as the leading `/` is stripped.
+2. A **User Attribute** mapper for each attribute you declared with a provider claim: user attribute `department`, token claim name `department` (the same string as the attribute's provider claim), claim JSON type String, "Add to ID token" on. For a list attribute, turn "Multivalued" on.
+3. Check that the claim is in the **ID token**, not only the access token or the user info: the server reads the ID token. Keycloak's client scope evaluator (Client scopes, Evaluate) shows exactly what a token for a user will hold.
+
+See [Portal SSO](portal-sso.md) for the client itself.
+
+### Setting values by hand
+
+On **Admin > Users**, **Identity** on a user's row shows their groups and attributes with a source label. Provider values are read only. Admin values are editable: a list of groups and a value for each declared attribute. Saving replaces that user's admin-sourced groups and attributes.
+
+An admin value wins over a provider value for the same attribute. Groups never merge: a provider group is `idp:sales`, an admin group is `wb:sales`, and an action compares against the prefix it means. Admin values are read on every call, so a change or a removal applies on the person's next call, with no sign-in needed.
+
+### Freshness
+
+Provider-sourced values are as old as the person's last sign-in. When an action reads `groups` or any attribute, and the viewer has been synced, a sync older than `IDENTITY_MAX_AGE_HOURS` (default 24, the session lifetime) fails the call with `REAUTH_REQUIRED` (401), and the page should ask the person to sign in again. `0` turns the check off. A viewer who was never synced (no Keycloak sign-in) is not stale: only admin values exist, and those are always current. An action that reads only `id`, `email` or `domain` is never affected.
+
+### Admin API
+
+Portal session of an admin only.
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/admin/identity/attributes` | `{ attributes: [{ key, label, type, allowed_values, idp_claim, created_by, created_at }] }` |
+| `PUT /api/admin/identity/attributes/:key` | Declare or change one: `{ label, type, allowed_values?, idp_claim? }`. 400 `invalid_key`, `invalid_label`, `invalid_type`, `invalid_allowed_values` or `invalid_idp_claim`; 409 `ATTRIBUTE_TYPE_LOCKED`. Audited as `ADMIN_IDENTITY_ATTR_SET` |
+| `DELETE /api/admin/identity/attributes/:key` | Remove it and its values. 404 `attribute_not_found`; 409 `ATTRIBUTE_IN_USE` with `spaces`. Audited as `ADMIN_IDENTITY_ATTR_DELETE` |
+| `GET /api/admin/users/:id/identity` | `{ groups: [{ name, source }], attributes: [{ key, value, source }], definitions, synced_at }`; `source` is `idp` or `admin`, `synced_at` epoch milliseconds or `null` |
+| `PUT /api/admin/users/:id/identity` | Replace the user's admin groups and attributes: `{ groups?: string[], attributes?: { <key>: string \| string[] } }`. Nothing is written unless every entry is valid: 400 `invalid_body`, `invalid_group`, `unknown_attribute` or `invalid_attribute_value` (with `key`). An empty list clears a list attribute. Audited as `ADMIN_IDENTITY_SET` |
+
+An unknown user is 404 `user_not_found`.
+
 ## Approving new accounts
 
 By default anyone who can sign in gets an account at once. Set

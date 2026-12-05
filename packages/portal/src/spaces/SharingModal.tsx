@@ -8,6 +8,8 @@ import {
   SpaceApiError,
   fetchSpace,
   updateSpaceSharing,
+  type SpaceCanaryAction,
+  type SpaceCanaryResult,
   type SpaceDetail,
   type SpaceSharing,
   type SpaceSharingChange,
@@ -16,6 +18,9 @@ import {
 import { SpaceToolList } from "./ToolList";
 import { OpenRequests } from "./SpaceRequestList";
 import { RunsAsLines } from "./RunsAs";
+import { ActionList } from "./ActionList";
+import { ACTIONS_NEEDED, ActionReview } from "./ActionReview";
+import { describeUnchecked } from "./action-words";
 
 /** Tools a viewer's call would run without asking: delegable, not a read, set to Always allow. */
 function runsWithoutAsking(tools: SpaceDetail["tools"]): number {
@@ -43,6 +48,7 @@ export function splitEmails(text: string): string[] {
 }
 
 const LENT = "Viewers can call these with your access, with any input.";
+const LENT_ACTIONS = "Viewers can call these actions with your access, within the limits shown.";
 const WIDEN = "Everyone signed in will be able to use your access.";
 
 /** Copy for a refused save. TOOLS_CHANGED is handled by the caller. */
@@ -53,6 +59,7 @@ function saveErrorMessage(e: unknown, choice: SpaceVisibility): string {
       ? "Delegated access needs a Space shared with specific people or everyone signed in."
       : "An admin has not allowed you to delegate access. Ask an admin to allow it.";
   }
+  if (e.code === "ACTIONS_REQUIRED") return ACTIONS_NEEDED;
   if (e.code === "CONFLICT") return "This Space changed while you were editing. Try again.";
   return e.message;
 }
@@ -143,6 +150,12 @@ interface FormModel {
   setNotice: (v: string | null) => void;
   goTo: (tab: TabId) => void;
   confirmTools: () => void;
+  /** The Space declares actions: delegation is reviewed action by action. */
+  hasActions: boolean;
+  /** Delegation cannot be turned on: no actions (or the server said so). */
+  noActions: boolean;
+  /** The stored delegation is paused because the Space has no actions now. */
+  pausedForActions: boolean;
 }
 
 function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<SharingProps, "open" | "space"> & { space: SpaceDetail }) {
@@ -167,7 +180,14 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
   // The tool list the owner is reviewing: the Space as opened, or a fresh copy
   // after the server said the list changed (TOOLS_CHANGED).
   const [latest, setLatest] = useState<SpaceDetail>(space);
-  const [step, setStep] = useState<"edit" | "confirm">("edit");
+  const [step, setStep] = useState<"edit" | "confirm" | "done">("edit");
+  // CANARY_FAILED: actions whose query does not restrict rows to the viewer.
+  const [canaryFailures, setCanaryFailures] = useState<SpaceCanaryAction[] | null>(null);
+  // CANARY_UNCHECKED: actions the canary could not check. The owner may enable anyway.
+  const [canaryUnchecked, setCanaryUnchecked] = useState<SpaceCanaryAction[] | null>(null);
+  // What the canary checked, shown once delegation is on.
+  const [canaryResult, setCanaryResult] = useState<SpaceCanaryResult | null>(null);
+  const [serverNeedsActions, setServerNeedsActions] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<TabId>("access");
 
@@ -212,6 +232,12 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
   // Without the permission (the server says so with delegation_blocked, an
   // older one with can_delegate) there is no Access tab: the dialog is the
   // People content alone, plus a way to turn a stored "on" off.
+  const hasActions = latest.has_actions === true || (latest.actions?.length ?? 0) > 0;
+  // A Space known to have no actions cannot be delegated. One already on is
+  // left switchable so it can be turned off; an older server that sends no
+  // has_actions keeps the legacy behaviour.
+  const noActions = !hasActions && ((latest.has_actions === false && !wasOn) || serverNeedsActions);
+  const pausedForActions = wasOn && latest.delegation_off?.reason === "actions_required";
   const canDelegate = latest.can_delegate === true && latest.delegation_blocked !== "no_permission";
   const isPrivate = choice === "private";
   const suspended = wasOn && latest.delegation_suspended === true;
@@ -232,7 +258,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
     if (v === "private") setDelegate(false);
   };
 
-  const submit = async (confirmDelegation: boolean) => {
+  const submit = async (confirmDelegation: boolean, canaryAck?: string[]) => {
     if (confirmDelegation && !latest.tools_hash) {
       // Never confirm a list without its hash: the server would refuse it, and
       // an empty hash must not be what is sent.
@@ -248,7 +274,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
       ...(add_users.length ? { add_users } : {}),
       ...(remove_users.length ? { remove_users } : {}),
       ...(confirmDelegation
-        ? { delegate_access: true, tools_hash: latest.tools_hash }
+        ? { delegate_access: true, tools_hash: latest.tools_hash, ...(canaryAck ? { canary_ack: canaryAck } : {}) }
         : wasOn && !delegate
           ? { delegate_access: false }
           : {}),
@@ -256,12 +282,36 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
     setBusy(true);
     setSaveError(null);
     setSaveFix(null);
+    setCanaryFailures(null);
+    setCanaryUnchecked(null);
     try {
       const saved = await updateSpaceSharing(space.name, change);
       onSaved(saved);
-      onClose();
+      const canary = saved.canary;
+      if (confirmDelegation && canary && (canary.checked.length > 0 || canary.unchecked.length > 0)) {
+        // Say what the canary could and could not check before the dialog goes.
+        setCanaryResult(canary);
+        setStep("done");
+      } else {
+        onClose();
+      }
     } catch (e) {
-      if (e instanceof SpaceApiError && e.code === DELEGATION_ERROR_CODES.TOOLS_CHANGED) {
+      if (e instanceof SpaceApiError && e.code === "CANARY_FAILED") {
+        // Delegation stays off: show which actions leak rows, on their cards.
+        setCanaryFailures(e.actions ?? []);
+        setSaveError("Delegation was not turned on. Some actions return rows to people they should not.");
+        setStep("confirm");
+      } else if (e instanceof SpaceApiError && e.code === "CANARY_UNCHECKED") {
+        // Delegation stays off until the owner acknowledges each action that could not be checked.
+        setCanaryUnchecked(e.actions ?? []);
+        setSaveError("Delegation was not turned on. Some actions could not be checked.");
+        setStep("confirm");
+      } else if (e instanceof SpaceApiError && e.code === "ACTIONS_REQUIRED") {
+        setServerNeedsActions(true);
+        setDelegate(false);
+        setSaveError(ACTIONS_NEEDED);
+        setStep("edit");
+      } else if (e instanceof SpaceApiError && e.code === DELEGATION_ERROR_CODES.TOOLS_CHANGED) {
         // Show the list as it is now and ask again: never confirm a list the
         // owner has not seen.
         try {
@@ -303,6 +353,32 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
     await submit(false);
   };
 
+  if (step === "done" && canaryResult) {
+    return (
+      <Modal
+        open={open}
+        onClose={onClose}
+        title="Delegated access is on"
+        size="lg"
+        className="space-share-modal"
+        footer={<Button onClick={onClose}>Done</Button>}
+      >
+        <div className="space-delegate-confirm">
+          {canaryResult.checked.length > 0 && (
+            <p className="space-muted">Checked: {canaryResult.checked.join(", ")}</p>
+          )}
+          {canaryResult.unchecked.length > 0 && (
+            <ul className="space-review-flags" aria-label="Not checked">
+              {canaryResult.unchecked.map((u) => (
+                <li key={u.action}>Could not check: {u.action} ({describeUnchecked(u.reason)})</li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </Modal>
+    );
+  }
+
   if (step === "confirm") {
     const audience =
       choice === "org" ? (
@@ -313,6 +389,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
           run its tools as you, with your connected apps.
         </>
       );
+    const canarySummary = !!saveError && (canaryFailures !== null || canaryUnchecked !== null);
     return (
       <Modal
         open={open}
@@ -323,20 +400,36 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
         footer={
           <>
             <Button variant="outline" onClick={() => setStep("edit")} disabled={busy}>Back</Button>
-            <Button variant="danger" onClick={() => void submit(true)} disabled={busy}>
-              {busy ? "Saving..." : "Delegate access"}
+            <Button
+              variant="danger"
+              onClick={() => void submit(true, canaryUnchecked ? canaryUnchecked.map((u) => u.action) : undefined)}
+              disabled={busy}
+            >
+              {busy ? "Saving..." : canaryUnchecked ? "Enable anyway" : "Delegate access"}
             </Button>
           </>
         }
       >
         <div className="space-delegate-confirm">
           <p>{audience}</p>
-          <p className="space-warn-title">{LENT}</p>
-          <SpaceToolList tools={latest.tools} delegation />
+          <p className="space-warn-title">{hasActions ? LENT_ACTIONS : LENT}</p>
+          {canarySummary && (
+            <div className="ui-form-error" role="alert" data-testid="canary-summary">{saveError}</div>
+          )}
+          {hasActions ? (
+            <ActionReview
+              spaceName={space.name}
+              actions={latest.actions ?? []}
+              failures={canaryFailures ?? undefined}
+              unchecked={canaryUnchecked ?? undefined}
+            />
+          ) : (
+            <SpaceToolList tools={latest.tools} delegation />
+          )}
           <p className="space-muted">
-            Every call is logged under both names. Changing the tool list pauses delegation until you confirm again.
+            Every call is logged under both names. Changing the {hasActions ? "actions" : "tool list"} pauses delegation until you confirm again.
           </p>
-          {saveError && (
+          {saveError && !canarySummary && (
             <div className="ui-form-error">
               {saveError}
               {saveFix && (
@@ -360,6 +453,7 @@ function SharingForm({ space, onClose, onSaved, onRequestsDecided }: Omit<Sharin
       setSaveError(null);
       setStep("confirm");
     },
+    hasActions, noActions, pausedForActions,
   };
 
   const tabs: { id: TabId; label: string; badge: ReactNode }[] = [
@@ -487,6 +581,15 @@ function AccessTab({ m }: { m: FormModel }) {
       ? "Everyone signed in"
       : `${m.list.length} ${m.list.length === 1 ? "person" : "people"}`;
   const reviewing = delegate && !m.widenBlocked && (!wasOn || (widening && !suspended));
+  const { hasActions, noActions, pausedForActions } = m;
+  // With actions, the lists here are a summary; the full review, with
+  // previews, is the confirm step.
+  const lent = hasActions ? (
+    <ActionList actions={latest.actions ?? []} tools={latest.tools} hideConnection />
+  ) : (
+    <SpaceToolList tools={latest.tools} delegation />
+  );
+  const lentLine = hasActions ? LENT_ACTIONS : LENT;
 
   return (
     <>
@@ -498,7 +601,9 @@ function AccessTab({ m }: { m: FormModel }) {
           <span id="space-delegate-hint" className="space-muted">
             {isPrivate
               ? "Share with specific people or everyone signed in to delegate access."
-              : "People who open this Space use your connected apps, not theirs. Every call is logged under both names."}
+              : noActions
+                ? ACTIONS_NEEDED
+                : "People who open this Space use your connected apps, not theirs. Every call is logged under both names."}
           </span>
         </span>
         <Switch
@@ -507,7 +612,7 @@ function AccessTab({ m }: { m: FormModel }) {
             m.setDelegate(on);
             m.setNotice(null);
           }}
-          disabled={busy || isPrivate}
+          disabled={busy || isPrivate || noActions}
           aria-labelledby="space-delegate-label"
           aria-describedby="space-delegate-hint"
         />
@@ -525,12 +630,15 @@ function AccessTab({ m }: { m: FormModel }) {
         </div>
       )}
 
-      {!isPrivate && !delegate && (
+      {!isPrivate && !delegate && !noActions && (
         <div className="space-share-note is-dashed">
           <span className="space-share-choice-label">Viewers use their own access</span>
           <span className="space-muted">
-            Each person connects their own apps. Turning this on would lend {count} {count === 1 ? "tool" : "tools"}{" "}
-            across {apps} {apps === 1 ? "app" : "apps"}.
+            {hasActions
+              ? `Each person connects their own apps. Turning this on would lend ${latest.actions?.length ?? 0} ${
+                  latest.actions?.length === 1 ? "action" : "actions"
+                } across ${apps} ${apps === 1 ? "app" : "apps"}.`
+              : `Each person connects their own apps. Turning this on would lend ${count} ${count === 1 ? "tool" : "tools"} across ${apps} ${apps === 1 ? "app" : "apps"}.`}
           </span>
         </div>
       )}
@@ -549,14 +657,15 @@ function AccessTab({ m }: { m: FormModel }) {
             <span>{audience} will be able to use your access</span>
           </div>
           <div className="space-warn-box" role="note">
-            <p className="space-warn-title">{LENT}</p>
+            <p className="space-warn-title">{lentLine}</p>
             {widening && <p className="space-warn-text"><strong>{WIDEN}</strong></p>}
             {m.notice && <p className="space-warn-text"><strong>{m.notice}</strong></p>}
             <p className="space-warn-text">
-              This is every tool the Space declares, reads included. The Space's page does not limit what a viewer can
-              send. Save to review and confirm.
+              {hasActions
+                ? "Each action is listed in full on the next screen. Save to review and confirm."
+                : "This is every tool the Space declares, reads included. The Space's page does not limit what a viewer can send. Save to review and confirm."}
             </p>
-            <SpaceToolList tools={latest.tools} delegation />
+            {lent}
           </div>
         </>
       )}
@@ -570,9 +679,11 @@ function AccessTab({ m }: { m: FormModel }) {
           <RunsAsLines entries={latest.delegatedAs} />
           <div className="space-share-note">
             <span className="space-share-choice-label">
-              Lends {count} {count === 1 ? "tool" : "tools"} across {apps} {apps === 1 ? "app" : "apps"}, with any input
+              {hasActions
+                ? `Lends ${latest.actions?.length ?? 0} ${latest.actions?.length === 1 ? "action" : "actions"} across ${apps} ${apps === 1 ? "app" : "apps"}, within the limits of each`
+                : `Lends ${count} ${count === 1 ? "tool" : "tools"} across ${apps} ${apps === 1 ? "app" : "apps"}, with any input`}
             </span>
-            <SpaceToolList tools={latest.tools} delegation />
+            {lent}
           </div>
         </>
       )}
@@ -585,17 +696,26 @@ function AccessTab({ m }: { m: FormModel }) {
           </div>
           <div className="space-warn-box" role="note">
             <p className="space-warn-title">
-              {latest.delegation_off?.reason === "account_changed"
-                ? "The account this Space runs as changed. Review and confirm to resume."
-                : "The tool list changed. Review and confirm to resume."}
+              {pausedForActions
+                ? ACTIONS_NEEDED
+                : latest.delegation_off?.reason === "account_changed"
+                  ? "The account this Space runs as changed. Review and confirm to resume."
+                  : hasActions
+                    ? "The actions changed. Review and confirm to resume."
+                    : "The tool list changed. Review and confirm to resume."}
             </p>
             {m.notice && <p className="space-warn-text"><strong>{m.notice}</strong></p>}
-            <p className="space-warn-text">Delegation is paused. {LENT}</p>
+            <p className="space-warn-text">Delegation is paused. {lentLine}</p>
             {widening && <p className="space-warn-text"><strong>{WIDEN}</strong></p>}
-            <SpaceToolList tools={latest.tools} delegation />
+            {lent}
             <div className="space-warn-actions">
-              <Button variant="danger" size="sm" disabled={busy || isPrivate || !m.canDelegate} onClick={m.confirmTools}>
-                Confirm tools
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={busy || isPrivate || !m.canDelegate || pausedForActions}
+                onClick={m.confirmTools}
+              >
+                {hasActions ? "Confirm actions" : "Confirm tools"}
               </Button>
             </div>
           </div>

@@ -8,6 +8,13 @@ import { listUsers, disableUser, enableUser, revokeUserKey } from "../admin/user
 import { searchAdminSpaces, listAdminSpaces } from "../admin/spaces";
 import { getUserPermissions, grantPermission, resetPermission } from "../admin/permissions";
 import {
+  getUserIdentity,
+  listAttributes,
+  putAttribute,
+  putUserIdentity,
+  removeAttribute,
+} from "../admin/identity";
+import {
   getConfigView,
   setIntegrationEnabled,
   setBrowserBlockedDomains,
@@ -89,6 +96,35 @@ export async function registerAdminRoutes(app: FastifyInstance): Promise<void> {
         return { ok: true };
       }
     );
+    // Viewer identity: declared attributes, and per-user groups and values.
+    scope.get("/identity/attributes", async () => {
+      const result = await listAttributes();
+      return { attributes: result.attributes };
+    });
+    scope.put<{ Params: { key: string }; Body: unknown }>("/identity/attributes/:key", async (request, reply) => {
+      const result = await putAttribute(adminActor(request), request.params.key, request.body);
+      if (!result.ok) return reply.status(result.status).send({ error: result.error });
+      return { attribute: result.attribute };
+    });
+    scope.delete<{ Params: { key: string } }>("/identity/attributes/:key", async (request, reply) => {
+      const result = await removeAttribute(adminActor(request), request.params.key);
+      if (!result.ok) {
+        return reply.status(result.status).send({ error: result.error, ...(result.spaces ? { spaces: result.spaces } : {}) });
+      }
+      return { ok: true };
+    });
+    scope.get<{ Params: { id: string } }>("/users/:id/identity", async (request, reply) => {
+      const result = await getUserIdentity(request.params.id);
+      if (!result.ok) return reply.status(result.status).send({ error: result.error });
+      return result.view;
+    });
+    scope.put<{ Params: { id: string }; Body: unknown }>("/users/:id/identity", async (request, reply) => {
+      const result = await putUserIdentity(adminActor(request), request.params.id, request.body);
+      if (!result.ok) {
+        return reply.status(result.status).send({ error: result.error, ...(result.key ? { key: result.key } : {}) });
+      }
+      return { ok: true };
+    });
     scope.get("/config", async () => getConfigView());
     scope.put<{ Params: { name: string }; Body: unknown }>("/config/integrations/:name", async (request, reply) => {
       const result = await setIntegrationEnabled(adminActor(request), request.params.name, request.body);

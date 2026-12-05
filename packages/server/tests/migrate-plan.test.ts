@@ -179,10 +179,13 @@ describe("migrate/plan — TABLES", () => {
       [
         "audit_log",
         "connections",
+        "identity_attributes",
         "oauth_auth_codes",
         "oauth_clients",
         "oauth_refresh_tokens",
         "pending_auth",
+        "user_attributes",
+        "user_groups",
         "user_permissions",
         "user_vaults",
         "users",

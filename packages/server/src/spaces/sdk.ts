@@ -11,6 +11,11 @@
 // - Requests are { __wb: 1, id, type, payload }; replies are
 //   { __wb: 1, id, ok: true, result } or { __wb: 1, id, ok: false, error }.
 // - Each request rejects with TIMEOUT after 120 s.
+// - Space actions: workbench.action(name, params) sends type "action" with
+//   payload { name, params }; workbench.actions() sends type "actions" with an
+//   empty payload and resolves to [{ name, description, params, effect }].
+//   Both are answered by the shell, never by the page. See
+//   docs/internal/superpowers/specs/2026-12-05-space-actions-design.md.
 // - The SDK never sends a `confirmed` field: confirmation is the shell's
 //   decision alone.
 // - The shell also sends events, which are not replies and carry no id:
@@ -26,12 +31,15 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
   var TIMEOUT_MS = 120000;
 
   class WorkbenchError extends Error {
-    constructor(code, message, integration, tool) {
+    constructor(code, message, integration, tool, extra) {
       super(message || code);
       this.name = "WorkbenchError";
       this.code = code;
       this.integration = integration;
       this.tool = tool;
+      // INVALID_PARAMS names the parameter at fault; action errors name the action.
+      if (extra && typeof extra.param === "string") this.param = extra.param;
+      if (extra && typeof extra.action === "string") this.action = extra.action;
     }
   }
 
@@ -57,7 +65,8 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
         typeof e.code === "string" ? e.code : "UPSTREAM_ERROR",
         typeof e.message === "string" ? e.message : "",
         typeof e.integration === "string" ? e.integration : entry.integration,
-        typeof e.tool === "string" ? e.tool : entry.tool
+        typeof e.tool === "string" ? e.tool : entry.tool,
+        e
       )
     );
   }
@@ -150,6 +159,24 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     }
     // Exactly these three fields: never a confirmed flag.
     return request("call", { integration: integration, tool: tool, args: copy }, integration, tool);
+  }
+
+  // A named server-side action. The page sets only the declared params; the
+  // server decides every other argument. Exactly { name, params }: never a
+  // confirmed flag or an account.
+  function action(name, params) {
+    if (typeof name !== "string" || name === "") return invalid("name must be a non-empty string", undefined, name);
+    var isPlain =
+      params !== null && typeof params === "object" && !Array.isArray(params) &&
+      (Object.getPrototypeOf(params) === Object.prototype || Object.getPrototypeOf(params) === null);
+    if (params !== undefined && !isPlain) return invalid("params must be a plain object", undefined, name);
+    var copy;
+    try {
+      copy = params === undefined ? {} : snapshot(params);
+    } catch (err) {
+      return invalid("params could not be copied: " + (err && err.message), undefined, name);
+    }
+    return request("action", { name: name, params: copy }, undefined, name);
   }
 
   function key(k) {
@@ -332,6 +359,8 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
 
   var workbench = Object.freeze({
     call: call,
+    action: action,
+    actions: function () { return request("actions", {}); },
     me: function () { return request("me", {}); },
     store: store,
     video: video,

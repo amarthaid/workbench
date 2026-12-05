@@ -12,7 +12,17 @@
 import { runsAsText } from "./RunsAs";
 import { isAllowedEmbed, toEmbedUrl } from "./video";
 import { MAX_LINK_URL, classifyLink, cleanTitle, matchesOrigins, normalizeRoute, type LinkTarget } from "./links";
-import { SpaceApiError, type DelegationOff, type SpaceCallBody, type SpaceDetail, type SpaceErrorBody, type SpaceTool } from "../spaces-api";
+import {
+  SpaceApiError,
+  type DelegationOff,
+  type SpaceAction,
+  type SpaceActionCall,
+  type SpaceActionResult,
+  type SpaceCallBody,
+  type SpaceDetail,
+  type SpaceErrorBody,
+  type SpaceTool,
+} from "../spaces-api";
 
 export interface FrameLike {
   addEventListener(type: "load", listener: () => void): void;
@@ -28,6 +38,7 @@ function accountFor(space: SpaceDetail, integration: string): { account?: string
 
 export interface BridgeApi {
   call(body: SpaceCallBody): Promise<unknown>;
+  action(body: SpaceActionCall): Promise<SpaceActionResult>;
   kvKeys(): Promise<string[]>;
   kvGet(key: string): Promise<unknown>;
   kvSet(key: string, value: unknown): Promise<void>;
@@ -41,6 +52,10 @@ export interface ConfirmRequest {
   integrationName: string;
   description?: string;
   args: unknown;
+  /** Set when the Space asked for a named action: the modal leads with it and shows the tool beneath. */
+  action?: { name: string; description?: string };
+  /** The action's parameters as the page sent them (the same value as `args` for an action). */
+  params?: unknown;
   /** Set when the call runs with someone else's access: their email. */
   runAs?: string;
   /** Which account the call runs as, when there is a choice ("Runs as ..."). */
@@ -87,6 +102,8 @@ export interface BridgeOptions {
   onToolNotDelegable?(tool: string, message: string): void;
   /** ACCOUNT_REQUIRED: the person has several accounts and no default. The message names no account. */
   onAccountRequired?(integration: string, message: string): void;
+  /** REAUTH_REQUIRED: the sign-in is too old for an action that uses identity attributes. The bridge keeps running. */
+  onReauthRequired?(message: string): void;
   onConsentRequired?(): void;
   onPaused?(): void;
   onNavigatedAway?(): void;
@@ -226,13 +243,21 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     return result;
   }
 
-  async function confirmOrDeny(tool: SpaceTool, args: unknown) {
+  async function confirmOrDeny(
+    tool: Pick<SpaceTool, "name" | "integration" | "integrationName" | "description">,
+    args: unknown,
+    action?: { name: string; description?: string }
+  ) {
     const space = opts.getSpace();
     const allowed = await requestConfirm({
       tool: tool.name,
       integration: tool.integration,
       integrationName: tool.integrationName || tool.integration,
-      ...(tool.description ? { description: tool.description } : {}),
+      ...(action
+        ? { action, params: args, ...(action.description ? { description: action.description } : {}) }
+        : tool.description
+          ? { description: tool.description }
+          : {}),
       args,
       ...(runsAsOwner(space) ? { runAs: space.ownerEmail } : {}),
       ...accountFor(space, tool.integration),
@@ -285,6 +310,68 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
       if (!confirmed && e instanceof SpaceApiError && (e.status === 428 || e.code === "CONFIRMATION_REQUIRED")) {
         await confirmOrDeny(tool, args);
         return await opts.api.call(body(true));
+      }
+      throw e;
+    }
+  }
+
+  function actionsOf(space: SpaceDetail): SpaceAction[] {
+    return Array.isArray(space.actions) ? space.actions : [];
+  }
+
+  // What the page may know about the actions: names and shapes, never the
+  // tool behind them or how they are limited.
+  function runActions(): Array<{ name: string; description?: string; params?: SpaceAction["params"]; effect: SpaceAction["effect"] }> {
+    return actionsOf(opts.getSpace()).map((a) => ({
+      name: a.name,
+      ...(a.description ? { description: a.description } : {}),
+      ...(a.params ? { params: a.params } : {}),
+      effect: a.effect,
+    }));
+  }
+
+  async function runAction(payload: unknown): Promise<unknown> {
+    if (!isObject(payload) || typeof payload.name !== "string" || payload.name.length < 1) {
+      fail("INVALID_ARGS", "action needs { name, params? }");
+    }
+    if (payload.params !== undefined && !isObject(payload.params)) {
+      fail("INVALID_ARGS", "action params must be an object");
+    }
+    const name = payload.name;
+    const params = payload.params as Record<string, unknown> | undefined;
+    // The detail can be stale, so an action it does not list still goes to the
+    // server, which decides. The detail only says whether to ask first.
+    const known = actionsOf(opts.getSpace()).find((a) => a.name === name);
+    // Built from scratch: a Space-supplied `confirmed` never reaches the server.
+    const body = (confirmed: boolean): SpaceActionCall => ({
+      action: name,
+      ...(params !== undefined ? { params } : {}),
+      ...(confirmed ? { confirmed: true as const } : {}),
+    });
+    const ask = (from?: SpaceApiError) =>
+      confirmOrDeny(
+        known
+          ? { name: known.tool, integration: known.integration, integrationName: known.integrationName }
+          : {
+              name: from?.tool ?? name,
+              integration: from?.integration ?? "",
+              integrationName: from?.integration ?? "",
+            },
+        params ?? {},
+        { name, ...(known?.description ? { description: known.description } : {}) }
+      );
+
+    let confirmed = false;
+    if (known && (known.effect === "destructive" || known.approval === "ask")) {
+      await ask();
+      confirmed = true;
+    }
+    try {
+      return await opts.api.action(body(confirmed));
+    } catch (e) {
+      if (!confirmed && e instanceof SpaceApiError && (e.status === 428 || e.code === "CONFIRMATION_REQUIRED")) {
+        await ask(e);
+        return await opts.api.action(body(true));
       }
       throw e;
     }
@@ -376,6 +463,10 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     switch (type) {
       case "call":
         return runCall(payload);
+      case "action":
+        return runAction(payload);
+      case "actions":
+        return runActions();
       case "me":
         return opts.me();
       case "video.open":
@@ -421,7 +512,9 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     if (error.code === "DELEGATION_OFF") {
       dispose();
       opts.onDelegationOff?.(
-        error.reason === "tools_changed" || error.reason === "account_changed" ? error.reason : "turned_off",
+        error.reason === "tools_changed" || error.reason === "account_changed" || error.reason === "actions_required"
+          ? error.reason
+          : "turned_off",
         error.message
       );
       return;
@@ -433,18 +526,23 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
       opts.onDelegationOff?.("owner_not_connected", error.message);
       return;
     }
-    if (error.code === "TOOL_NOT_DELEGABLE" && type === "call") {
+    if (error.code === "REAUTH_REQUIRED") {
+      opts.onReauthRequired?.(error.message);
+      return;
+    }
+    const callish = type === "call" || type === "action";
+    if (error.code === "TOOL_NOT_DELEGABLE" && callish) {
       const tool = error.tool ?? (isObject(payload) && typeof payload.tool === "string" ? payload.tool : "");
       opts.onToolNotDelegable?.(tool, error.message);
       return;
     }
-    if (error.code === "ACCOUNT_REQUIRED" && type === "call") {
+    if (error.code === "ACCOUNT_REQUIRED" && callish) {
       const integration =
         error.integration ?? (isObject(payload) && typeof payload.integration === "string" ? payload.integration : "");
       if (integration) opts.onAccountRequired?.(integration, error.message);
       return;
     }
-    if (error.code === "NOT_CONNECTED" && type === "call") {
+    if (error.code === "NOT_CONNECTED" && callish) {
       const space = opts.getSpace();
       const integration =
         error.integration ?? (isObject(payload) && typeof payload.integration === "string" ? payload.integration : "");

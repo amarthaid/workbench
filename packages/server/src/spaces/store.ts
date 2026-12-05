@@ -7,6 +7,8 @@ import { closeOpenForSubject } from "../approvals/store";
 import { config } from "../config";
 import { isValidJotName } from "../jots/paths";
 import { spacesRoot } from "./dir";
+import { canonicalJson, contractHash } from "./actions/canonical";
+import type { Actions } from "./actions/types";
 
 // Space metadata lives in the database (spaces, space_shares, space_consents,
 // space_kv); the author's files live on disk under spacesRoot()/<name>/.
@@ -34,9 +36,12 @@ export interface Space {
   title: string;
   description: string | null;
   tools: string[];
+  // Named server-side wrappers around one tool call, or null (a Space without
+  // actions, which keeps the raw call route). `tools` is derived from them.
+  actions: Actions | null;
   visibility: Visibility;
   accessMode: AccessMode;
-  // toolsHash(tools) when the owner turned delegation on or last re-confirmed
+  // spaceContractHash(space) when the owner turned delegation on or last re-confirmed
   // it; null otherwise. A different current hash suspends delegation. A later
   // deploy that restores exactly the confirmed list resumes it without a new
   // confirm: that is the list the owner approved, so this is intended.
@@ -85,6 +90,7 @@ interface SpaceRow {
   title: string;
   description: string | null;
   tools: string;
+  actions?: string | null;
   visibility: string;
   access_mode: string | null;
   delegated_tools_hash: string | null;
@@ -118,6 +124,35 @@ export function toolsHash(tools: readonly string[]): string {
   return crypto.createHash("sha256").update(JSON.stringify(normalizeTools(tools))).digest("hex");
 }
 
+/**
+ * The hash the delegation pin and the consent hash use. A Space without
+ * actions hashes exactly as before (toolsHash), so nothing stored changes.
+ */
+export function spaceContractHash(space: Pick<Space, "tools" | "actions">): string {
+  return space.actions ? contractHash(space.tools, space.actions) : toolsHash(space.tools);
+}
+
+/** The stored form of actions: canonical JSON (stable key order) or null. */
+export function encodeActions(actions: Actions | null | undefined): string | null {
+  return actions ? canonicalJson(actions) : null;
+}
+
+/**
+ * NULL is a Space without actions. A stored value that does not parse, or is
+ * not a plain object, decodes to {} (an actions Space with no actions), never
+ * null: the Space must not fall back to raw calls, and its contract hash
+ * changes so delegation stays suspended.
+ */
+function decodeActions(raw: string | null | undefined): Actions | null {
+  if (raw === null || raw === undefined) return null;
+  try {
+    const v: unknown = JSON.parse(raw);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Actions) : {};
+  } catch {
+    return {};
+  }
+}
+
 function fromRow(r: SpaceRow): Space {
   let tools: string[] = [];
   try {
@@ -132,6 +167,7 @@ function fromRow(r: SpaceRow): Space {
     title: r.title,
     description: r.description ?? null,
     tools,
+    actions: decodeActions(r.actions),
     visibility: (VISIBILITIES as readonly string[]).includes(r.visibility) ? (r.visibility as Visibility) : "private",
     // Anything unrecognised fails closed to the viewer's own access.
     accessMode: r.access_mode === "owner" ? "owner" : "viewer",
@@ -144,13 +180,13 @@ function fromRow(r: SpaceRow): Space {
 }
 
 const COLUMNS =
-  "name, owner_id, title, description, tools, visibility, access_mode, delegated_tools_hash, created_at, updated_at";
+  "name, owner_id, title, description, tools, actions, visibility, access_mode, delegated_tools_hash, created_at, updated_at";
 // What a read selects: COLUMNS plus the pin, which is never part of an insert.
 const SELECT_COLUMNS = `${COLUMNS}, delegate_accounts, delegate_accounts_state`;
 
 /** Delegation is on but the tool list changed since the owner confirmed it. */
 export function delegationSuspended(s: Space): boolean {
-  return s.accessMode === "owner" && s.delegatedToolsHash !== toolsHash(s.tools);
+  return s.accessMode === "owner" && s.delegatedToolsHash !== spaceContractHash(s);
 }
 
 export async function getSpace(name: string): Promise<Space | null> {
@@ -181,6 +217,10 @@ export async function upsertSpace(input: {
   title: string;
   description?: string | null;
   tools: readonly string[];
+  // Redeploy semantics: the deploy replaces the whole contract. undefined or
+  // null stores NULL, so a redeploy without actions removes them (and, because
+  // the contract hash changes, suspends delegation).
+  actions?: Actions | null;
   visibility: Visibility;
   accessMode?: "viewer";
 }): Promise<{ result: "ok" | "taken"; modeReset: boolean }> {
@@ -193,11 +233,12 @@ export async function upsertSpace(input: {
       [input.name]
     );
     const row = await tx.get<{ access_mode: string }>(
-      `INSERT INTO spaces (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, 'viewer', NULL, ?, ?)
+      `INSERT INTO spaces (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'viewer', NULL, ?, ?)
        ON CONFLICT (name) DO UPDATE SET
          title = excluded.title,
          description = excluded.description,
          tools = excluded.tools,
+         actions = excluded.actions,
          visibility = excluded.visibility,
          access_mode = CASE WHEN ? = 1 THEN 'viewer' ELSE spaces.access_mode END,
          delegated_tools_hash = CASE WHEN ? = 1 THEN NULL ELSE spaces.delegated_tools_hash END,
@@ -213,6 +254,7 @@ export async function upsertSpace(input: {
         input.title,
         input.description ?? null,
         JSON.stringify(normalizeTools(input.tools)),
+        encodeActions(input.actions),
         input.visibility,
         t, // created_at
         t, // updated_at
@@ -234,13 +276,15 @@ export interface SpaceMetaPatch {
   title?: string;
   description?: string | null;
   tools?: readonly string[];
+  // undefined keeps the stored actions; null removes them.
+  actions?: Actions | null;
   visibility?: Visibility;
   accessMode?: AccessMode;
   // With accessMode "owner": record the tool list as the confirmed one (turn
   // delegation on, or re-confirm it after a tool change). Without it, "owner"
   // changes nothing.
   confirmDelegation?: boolean;
-  // Required with confirmDelegation: toolsHash of the list the owner reviewed.
+  // Required with confirmDelegation: spaceContractHash of the contract the owner reviewed.
   expectedToolsHash?: string;
   // With confirmDelegation: the owner accounts the Space is pinned to, written in
   // the same compare-and-set as the tool-list pin. Undefined keeps the stored pin.
@@ -252,7 +296,7 @@ export type SpaceMetaResult = { space: Space; modeReset: boolean } | "tools_chan
 /** The stored fields updateSpaceMeta read and may rewrite, as raw column values. */
 export type SpaceMetaSnapshot = Pick<
   SpaceRow,
-  "title" | "description" | "tools" | "visibility" | "access_mode" | "delegated_tools_hash"
+  "title" | "description" | "tools" | "actions" | "visibility" | "access_mode" | "delegated_tools_hash"
 > & { delegate_accounts?: string | null; delegate_accounts_state?: string | null };
 
 /**
@@ -284,15 +328,16 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
     title: patch.title ?? cur.title,
     description: patch.description === undefined ? cur.description : patch.description,
     tools: patch.tools ? normalizeTools(patch.tools) : cur.tools,
+    actions: patch.actions === undefined ? cur.actions : patch.actions,
     visibility: patch.visibility ?? cur.visibility,
     updatedAt: cur.updatedAt,
   };
   // updated_at is "the Space itself changed": a new tool list counts, a new
   // title, description or audience does not (see the note on OPENERS_FLOOR).
-  if (toolsHash(next.tools) !== toolsHash(cur.tools)) next.updatedAt = now();
+  if (spaceContractHash(next) !== spaceContractHash(cur)) next.updatedAt = now();
   if (patch.confirmDelegation) {
     const expected = patch.expectedToolsHash;
-    if (!expected || expected !== toolsHash(cur.tools) || expected !== toolsHash(next.tools)) return "tools_changed";
+    if (!expected || expected !== spaceContractHash(cur) || expected !== spaceContractHash(next)) return "tools_changed";
   }
   if (next.visibility === "private") {
     next.accessMode = "viewer";
@@ -301,7 +346,7 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
     next.delegateState = null;
   } else if (patch.accessMode === "owner" && patch.confirmDelegation) {
     next.accessMode = "owner";
-    next.delegatedToolsHash = toolsHash(next.tools);
+    next.delegatedToolsHash = spaceContractHash(next);
     // The owner's confirm re-pins and clears any pause.
     if (patch.delegateAccounts !== undefined) {
       next.delegateAccounts = patch.delegateAccounts;
@@ -330,10 +375,10 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
  */
 export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnapshot): Promise<boolean> {
   const { changes } = await db.run(
-    `UPDATE spaces SET title = ?, description = ?, tools = ?, visibility = ?, access_mode = ?, delegated_tools_hash = ?,
+    `UPDATE spaces SET title = ?, description = ?, tools = ?, actions = ?, visibility = ?, access_mode = ?, delegated_tools_hash = ?,
        delegate_accounts = ?, delegate_accounts_state = ?, updated_at = ?
      WHERE name = ? AND owner_id = ?
-       AND title = ? AND COALESCE(description, '') = ? AND tools = ? AND visibility = ?
+       AND title = ? AND COALESCE(description, '') = ? AND tools = ? AND COALESCE(actions, '') = ? AND visibility = ?
        AND access_mode = ? AND COALESCE(delegated_tools_hash, '') = ? AND COALESCE(delegate_accounts, '') = ?
        AND COALESCE(delegate_accounts_state, '') = ?`,
     [
@@ -341,6 +386,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       next.title,
       next.description,
       JSON.stringify(next.tools),
+      encodeActions(next.actions),
       next.visibility,
       next.accessMode,
       next.delegatedToolsHash,
@@ -353,6 +399,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       read.title,
       read.description ?? "",
       read.tools,
+      read.actions ?? "",
       read.visibility,
       read.access_mode ?? "viewer",
       read.delegated_tools_hash ?? "",
@@ -387,7 +434,7 @@ export async function countDelegatedSpaces(ownerId: string): Promise<number> {
 
 export async function listAllSpaces(): Promise<Array<Space & { ownerEmail: string | null }>> {
   const rows = await db.all<SpaceRow & { owner_email: string | null }>(
-    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.visibility, s.access_mode, s.delegated_tools_hash, s.delegate_accounts, s.delegate_accounts_state,
+    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.actions, s.visibility, s.access_mode, s.delegated_tools_hash, s.delegate_accounts, s.delegate_accounts_state,
             s.created_at, s.updated_at,
             u.email AS owner_email
        FROM spaces s LEFT JOIN users u ON u.id = s.owner_id
@@ -521,8 +568,8 @@ export async function isSharedWith(name: string, email: string): Promise<boolean
 export function consentHash(space: Space, viewerId: string): string {
   const parts =
     viewerId === space.ownerId
-      ? [toolsHash(space.tools), "owner-self"]
-      : [toolsHash(space.tools), space.accessMode, space.ownerId];
+      ? [spaceContractHash(space), "owner-self"]
+      : [spaceContractHash(space), space.accessMode, space.ownerId];
   return crypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 

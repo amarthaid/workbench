@@ -11,6 +11,7 @@ import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
 import { EditableDescription, EditableTitle, useDetailsSave, type DetailsSaved } from "./InlineDetails";
 import { ToolsAccordion } from "../components/ToolsAccordion";
 import { RunsAsLines } from "./RunsAs";
+import { SpaceCapabilities } from "./ActionList";
 
 interface Props {
   space: SpaceSummary;
@@ -32,6 +33,8 @@ export function SpaceDetailModal({ space, onClose, onToggleFavorite, onDetailsSa
   const details = useDetailsSave(space, (saved) => onDetailsSaved(space.name, saved));
   const detail = useQuery({ queryKey: ["space", space.name], queryFn: () => fetchSpace(space.name) });
   const allTools = detail.data?.tools ?? [];
+  // A Space with actions is described by them; the raw tools are what they run.
+  const hasActions = detail.data?.has_actions === true;
   const opened = space.mine && space.viewers_30d !== undefined ? space.viewers_30d : null;
 
   return (
@@ -122,9 +125,11 @@ export function SpaceDetailModal({ space, onClose, onToggleFavorite, onDetailsSa
           </p>
         )}
         <RunsAsLines entries={space.mine ? detail.data?.delegatedAs ?? detail.data?.runsAs : detail.data?.runsAs} />
-        <section className="space-detail-tools" aria-label="Tools">
-          <h3 className="space-detail-subhead">Tools</h3>
-          {detail.isLoading ? (
+        <section className="space-detail-tools" aria-label={hasActions ? "Actions" : "Tools"}>
+          <h3 className="space-detail-subhead">{hasActions ? "Actions" : "Tools"}</h3>
+          {hasActions ? (
+            <SpaceCapabilities tools={allTools} actions={detail.data?.actions} hasActions hideConnection />
+          ) : detail.isLoading ? (
             <p className="space-muted">Loading tools...</p>
           ) : detail.isError ? (
             <p className="space-muted">Could not load the tools.</p>

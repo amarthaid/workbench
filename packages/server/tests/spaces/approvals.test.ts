@@ -115,6 +115,7 @@ function space(over: Partial<Space> = {}): Space {
     title: "T",
     description: null,
     tools: [READ, WRITE, DESTRUCTIVE, NOT_DELEGABLE, GONE],
+    actions: null,
     visibility: "org",
     accessMode: "viewer",
     delegatedToolsHash: null,

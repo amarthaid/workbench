@@ -553,3 +553,188 @@ describe("SharingModal: open requests", () => {
     expect(screen.queryByText(/Requests to open this Space/)).not.toBeInTheDocument();
   });
 });
+
+describe("SharingModal: Spaces with actions", () => {
+  const ACTIONS: NonNullable<SpaceDetail["actions"]> = [
+    {
+      name: "my_orders",
+      description: "Orders that belong to you",
+      tool: "jira_search",
+      integration: "jira",
+      integrationName: "Jira",
+      effect: "read",
+      scope: "result",
+      approval: null,
+      flags: ["no_when"],
+      definition: {
+        steps: [{ tool: "jira_search", args: {} }],
+        scope: "result",
+        result: { select: ["key"], where: { left: { $field: "owner" }, op: "eq", right: { $viewer: "email" } } },
+      },
+    },
+    {
+      name: "add_order",
+      tool: "sheets_append_row",
+      integration: "sheets",
+      integrationName: "Google Sheets",
+      effect: "write",
+      approval: "auto",
+      flags: ["write_without_fail_if"],
+      definition: { steps: [{ tool: "sheets_append_row", args: {} }] },
+    },
+  ];
+  const withActions = (over: Partial<SpaceDetail> = {}) => space({ has_actions: true, actions: ACTIONS, ...over });
+  const NEEDS = "Delegated access needs actions. Ask your agent to redeploy this Space with actions.";
+
+  it("disables the switch with one line when the Space has no actions", async () => {
+    const dialog = await open(space({ has_actions: false }));
+    expect(theSwitch()).toBeDisabled();
+    expect(dialog).toHaveTextContent(NEEDS);
+    expect(within(dialog).getAllByText(NEEDS)).toHaveLength(1);
+  });
+
+  it("keeps the legacy behaviour when the server does not say", async () => {
+    await open(space());
+    expect(theSwitch()).toBeEnabled();
+  });
+
+  it("on turning it on, shows a summary here and the full review at the second step", async () => {
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    const warning = within(dialog).getByRole("note");
+    expect(warning).toHaveTextContent("Viewers can call these actions with your access, within the limits shown.");
+    expect(within(warning).getByText("my_orders")).toBeInTheDocument();
+    expect(warning).not.toHaveTextContent("with any input");
+    fireEvent.click(primary(dialog));
+    const confirm = screen.getByRole("dialog");
+    expect(within(confirm).getByRole("article", { name: "Action my_orders" })).toHaveTextContent("Any viewer");
+    expect(within(confirm).getByRole("article", { name: "Action my_orders" })).toHaveTextContent(
+      "Each viewer gets only rows where owner matches their email"
+    );
+    expect(within(confirm).getByRole("article", { name: "Action add_order" })).toHaveTextContent("No error check declared");
+    expect(confirm).toHaveTextContent("People who can edit the underlying data can change which rows belong to whom.");
+    expect(confirm).not.toHaveTextContent("Viewers can call these with your access, with any input.");
+  });
+
+  it("a legacy Space keeps the old copy at the second step", async () => {
+    const dialog = await open();
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    expect(screen.getByRole("dialog")).toHaveTextContent("Viewers can call these with your access, with any input.");
+  });
+
+  it("ACTIONS_REQUIRED: says so and keeps delegation off", async () => {
+    vi.mocked(updateSpaceSharing).mockRejectedValue(new SpaceApiError(409, { code: "ACTIONS_REQUIRED", message: "no actions" }));
+    const dialog = await open(space());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    await waitFor(() => expect(screen.getByRole("dialog")).toHaveTextContent(NEEDS));
+    expect(theSwitch()).toHaveAttribute("aria-checked", "false");
+    expect(theSwitch()).toBeDisabled();
+  });
+
+  it("CANARY_FAILED: marks the failing action, stays on the review and keeps delegation off", async () => {
+    vi.mocked(updateSpaceSharing).mockRejectedValue(
+      new SpaceApiError(409, { code: "CANARY_FAILED", message: "leak", actions: [{ action: "my_orders", rows: 4 }] })
+    );
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    const confirm = await screen.findByText(/Returned 4 rows for a viewer who does not exist/);
+    expect(confirm).toHaveTextContent("Its query does not restrict rows to the viewer.");
+    expect(screen.getByRole("article", { name: "Action add_order" })).not.toHaveTextContent("Returned");
+    const summary = screen.getByTestId("canary-summary");
+    expect(summary).toHaveTextContent("Delegation was not turned on");
+    const firstCard = screen.getAllByRole("article")[0];
+    expect(summary.compareDocumentPosition(firstCard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Delegate access" })).toBeInTheDocument();
+  });
+
+  it("CANARY_UNCHECKED: marks each action in words, offers Enable anyway, and resends with canary_ack", async () => {
+    vi.mocked(updateSpaceSharing)
+      .mockRejectedValueOnce(
+        new SpaceApiError(409, {
+          code: "CANARY_UNCHECKED",
+          message: "x",
+          actions: [{ action: "my_orders", reason: "TIMEOUT" }, { action: "add_order", reason: "TOO_MANY_VARIANTS" }],
+        })
+      )
+      .mockResolvedValue(saved({ canary: { checked: [], unchecked: [{ action: "my_orders", reason: "TIMEOUT" }] } }));
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    const orders = await screen.findByRole("article", { name: "Action my_orders" });
+    expect(orders).toHaveTextContent("Could not be checked (it timed out)");
+    expect(screen.getByRole("article", { name: "Action add_order" })).toHaveTextContent("Could not be checked (too many parameter combinations)");
+    expect(screen.queryByRole("button", { name: "Delegate access" })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Enable anyway" }));
+    await waitFor(() => expect(updateSpaceSharing).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(updateSpaceSharing).mock.calls[1][1]).toMatchObject({ delegate_access: true, canary_ack: ["my_orders", "add_order"] });
+    expect(vi.mocked(updateSpaceSharing).mock.calls[0][1]).not.toHaveProperty("canary_ack");
+  });
+
+  it("CANARY_FAILED has no override: the button stays Delegate access and no ack is sent", async () => {
+    vi.mocked(updateSpaceSharing).mockRejectedValue(
+      new SpaceApiError(409, { code: "CANARY_FAILED", message: "leak", actions: [{ action: "my_orders", rows: 1 }] })
+    );
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    await screen.findByText(/Returned 1 row for a viewer/);
+    expect(screen.queryByRole("button", { name: "Enable anyway" })).toBeNull();
+  });
+
+  it("success with a canary report shows what was checked and what could not be, then Done closes", async () => {
+    vi.mocked(updateSpaceSharing).mockResolvedValue(
+      saved({ canary: { checked: ["my_orders"], unchecked: [{ action: "my_issues", reason: "the tool returned an error" }] } })
+    );
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    const done = await screen.findByRole("dialog", { name: /Delegated access is on/ });
+    expect(onSaved).toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(done).toHaveTextContent("Checked: my_orders");
+    expect(done).toHaveTextContent("Could not check: my_issues (the tool returned an error)");
+    fireEvent.click(within(done).getByRole("button", { name: "Done" }));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it("success without a canary report closes at once", async () => {
+    const dialog = await open(withActions());
+    fireEvent.click(theSwitch());
+    fireEvent.click(primary(dialog));
+    fireEvent.click(screen.getByRole("button", { name: "Delegate access" }));
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+  });
+
+  it("delegation paused for actions_required says so and cannot be confirmed", async () => {
+    const dialog = await open(
+      space({
+        has_actions: false,
+        delegate_access: true,
+        delegation_suspended: true,
+        delegation_off: { reason: "actions_required", message: "Needs actions" },
+      })
+    );
+    expect(dialog).toHaveTextContent(NEEDS);
+    expect(within(dialog).getByRole("button", { name: "Confirm tools" })).toBeDisabled();
+    expect(theSwitch()).toBeEnabled();
+  });
+
+  it("paused with actions: asks to confirm the actions", async () => {
+    const dialog = await open(
+      withActions({ delegate_access: true, delegation_suspended: true, delegation_off: { reason: "tools_changed", message: "Changed" } })
+    );
+    expect(dialog).toHaveTextContent("The actions changed. Review and confirm to resume.");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm actions" }));
+    expect(within(screen.getByRole("dialog")).getByRole("article", { name: "Action my_orders" })).toBeInTheDocument();
+  });
+});

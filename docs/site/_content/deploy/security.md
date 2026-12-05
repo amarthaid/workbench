@@ -148,6 +148,32 @@ Space pages run in a sandboxed frame under a fixed Content-Security-Policy: `con
 
 Video and embeds never enter a Space's policy. A Space asks the portal to play a video, and the portal shows it in its own player outside the sandbox, only from hosts on the list, after the viewer presses Play. An allowed host can serve content to every viewer who loads or plays it and sees their IP address. It cannot receive data a Space chooses to send, because `connect-src` is never configurable and a fetch host would sidestep the bridge's per-call rules. Entries are validated on write and again on load, so a stored value cannot inject a header. Changes are audited, and removing a host takes effect on the next load. See [Spaces](../integrations/spaces.md) for the full list of rules.
 
+## Space actions: what is lent
+
+A Space that runs with its owner's access ([delegated access](../integrations/spaces.md#delegated-access)) lends what the owner declared. Before actions, that was every declared tool with any input: the call route checked only the tool's name, so a viewer could post any arguments to any declared tool, and an owner who shared "my orders" lent the whole sheet and every other sheet the account could read. A delegated Space must now use [actions](../integrations/spaces.md#space-actions), and a Space with actions refuses the raw call route for everyone.
+
+What an action Space lends is exactly its actions, with only their declared parameters. Two parties are untrusted: the Space page, and a viewer with a portal session who posts to the action route directly. The owner's agent is untrusted to widen what is lent: it writes the actions, but only the owner, in the portal, confirms them.
+
+**Held by construction:**
+
+- **No argument injection.** A viewer or param value fills a whole argument, or a template slot whose value passed a strict character-set check. Templates are resolved in one pass, and quoting is the only encoding, so there is no dialect-dependent escaping to get wrong.
+- **No raw output.** Only selected fields of filtered rows, or picked paths, reach the page. A result that cannot be shaped is an error. Error messages never contain row contents.
+- **Fail closed.** A missing viewer attribute, a stale identity, an upstream error, a truncated or oversized result and a header mismatch are all errors, never an unfiltered or silently partial answer. Action calls run with strict HTTP, so a non-2xx response from the integration is an error rather than an empty result.
+- **Deny by default.** A condition leaf with a missing or null operand is false, including under `ne` and `not`. A group the viewer does not hold and an action that does not exist give the same answer.
+- **Spreadsheet and chat syntax is neutralised.** Free text written by a viewer into a sheet cannot start a formula, and text sent to Slack cannot carry `<`, `>` or `&` markup, because the write tools declare a text-sink hint.
+- **Defaults cannot move.** Schema defaults are pinned into the stored arguments at deploy, so a plugin upgrade cannot change what an action sends.
+- **The owner confirms the exact contract.** One hash covers the tools and the actions, for the delegation pin and for each viewer's consent. Changing any action pauses delegation and asks everyone again.
+
+**Stated, not held:**
+
+- **Row ownership is only as strong as edit rights on the data.** An action that returns "rows whose owner is you" trusts the owner column. Anyone who can edit the spreadsheet can re-assign a row, and the enable dialog says so.
+- **A query-scoped action is not provable.** The server cannot prove that a SQL or JQL template restricts rows to the viewer. The canary, which runs the action as a viewer who does not exist and fails on any returned row, and the highlighted template in the review dialog are the checks.
+- **`fail_if` and `limit_arg` are author-declared.** A tool that reports an error inside a 200 response, or truncates without a limit argument, needs them. A forgotten one gives a partial answer, never an unfiltered one.
+- **Identity can be stale.** Provider-sourced groups and attributes are as old as the person's last sign-in, up to `IDENTITY_MAX_AGE_HOURS` (default 24) before an action that reads them fails with `REAUTH_REQUIRED`. Admin-set values are read on every call.
+- **Display names are not identity.** Ownership is compared only with the viewer's verified email or an id attribute an admin declared, never a display name.
+
+The identity values come from the identity provider and from admins; see [Identity: groups and attributes](admin.md#identity-groups-and-attributes). `SPACES_DELEGATED_RAW_CALLS=true` restores raw delegated calls for Spaces without actions and brings back the old exposure: leave it off.
+
 ## Logging
 
 Fastify's logger redacts `Authorization`, `x-workbench-api-key`, `?token=`, and

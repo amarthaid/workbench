@@ -31,6 +31,9 @@ export interface AuditRequestContext {
   // The person who triggered the call when it runs on someone else's access
   // (a delegated Space): the viewer, while the call's user is the owner.
   actor_user_id?: string;
+  // The Space action a request runs, copied onto the audit event the same way
+  // as actor_user_id unless the event sets it itself.
+  space_action?: string;
 }
 
 const USER_AGENT_MAX = 512;

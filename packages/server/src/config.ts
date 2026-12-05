@@ -70,6 +70,14 @@ export const configSchema = z.object({
   KEYCLOAK_ISSUER_URL: z.string().url().optional(),
   KEYCLOAK_CLIENT_ID: z.string().optional(),
   KEYCLOAK_CLIENT_SECRET: z.string().optional(),
+  // Name of the ID token claim whose list of strings becomes the user's
+  // provider groups ("idp:<name>") at each Keycloak sign-in. A leading "/" on an
+  // entry (Keycloak group paths) is stripped. Dot paths reach nested claims.
+  KEYCLOAK_GROUPS_CLAIM: z.string().min(1).default("groups"),
+  // How old provider-sourced groups and attributes may be before a Space action
+  // that reads them fails with REAUTH_REQUIRED. The default matches the session
+  // lifetime. 0 turns the check off. Admin-set values are never stale.
+  IDENTITY_MAX_AGE_HOURS: z.coerce.number().min(0).default(24),
   SERVER_PUBLIC_URL: z.string().url().default("http://localhost:3000"),
   SESSION_SECRET: z.string().min(32).default(
     process.env.NODE_ENV === "test"
@@ -210,6 +218,14 @@ export const configSchema = z.object({
   // cap so a Space can ship a short explainer video.
   SPACES_MAX_BYTES: z.coerce.number().int().positive().default(52_428_800),
   SPACES_MAX_FILES: z.coerce.number().int().positive().default(1000),
+  // true: a Space with delegated access and no actions keeps the raw call route
+  // (any declared tool, any input, with the owner's access). Default false: a
+  // delegated Space must use actions. A stopgap for deployments that need time
+  // to migrate.
+  SPACES_DELEGATED_RAW_CALLS: z
+    .enum(["true", "false", "1", "0"])
+    .default("false")
+    .transform((v) => v === "true" || v === "1"),
   // The agent file workspace. Its own mount, deliberately: RWX on a shared PVC
   // solves visibility between pods, not capacity, and a growing per-user tree
   // sharing a volume with tokens.db is
