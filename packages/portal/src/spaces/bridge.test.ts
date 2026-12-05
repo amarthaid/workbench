@@ -10,7 +10,7 @@ import {
   ROUTE_PUSH_LIMIT,
   ROUTE_PUSH_WINDOW_MS,
 } from "./bridge";
-import { SpaceApiError, type SpaceCallBody, type SpaceDetail } from "../spaces-api";
+import { SpaceApiError, type SpaceActionCall, type SpaceAction, type SpaceCallBody, type SpaceDetail } from "../spaces-api";
 
 const SPACE: SpaceDetail = {
   name: "pr-timeline",
@@ -58,6 +58,7 @@ function setup(overrides: Partial<BridgeOptions> = {}) {
   const f = fakeFrame();
   const api = {
     call: vi.fn(async (_body: SpaceCallBody) => ({ prs: [1, 2] }) as unknown),
+    action: vi.fn(async (_body: SpaceActionCall) => ({ rows: [{ id: 1 }] }) as unknown as { rows: unknown[] }),
     kvKeys: vi.fn(async () => ["a", "b"]),
     kvGet: vi.fn(async () => ({ saved: true }) as unknown),
     kvSet: vi.fn(async () => undefined),
@@ -838,5 +839,137 @@ describe("link.open", () => {
     expect(opts.confirm).not.toHaveBeenCalled();
     expect(opts.onPaused).not.toHaveBeenCalled();
     expect(opts.openLink).toHaveBeenCalledTimes(MAX_CONFIRMATIONS + 2);
+  });
+});
+
+const ACTIONS: SpaceAction[] = [
+  { name: "list_orders", description: "Open orders", params: { status: { type: "string" } }, tool: "github_list_prs", integration: "github", integrationName: "GitHub", effect: "read", approval: null, flags: [] },
+  { name: "refund", description: "Refund an order", tool: "github_merge_pr", integration: "github", integrationName: "GitHub", effect: "destructive", approval: "ask", flags: [] },
+  { name: "note", tool: "github_create_issue", integration: "github", integrationName: "GitHub", effect: "write", approval: "ask", flags: [] },
+  { name: "tag", tool: "github_create_issue", integration: "github", integrationName: "GitHub", effect: "write", approval: "auto", flags: [] },
+];
+const WITH_ACTIONS: SpaceDetail = { ...SPACE, has_actions: true, actions: ACTIONS };
+
+describe("actions", () => {
+  it("actions lists name, description, params and effect, without the tool", async () => {
+    const { space } = started({ getSpace: () => WITH_ACTIONS });
+    const r = await space.send("actions").reply;
+    expect(r.ok).toBe(true);
+    const list = r.result as Array<Record<string, unknown>>;
+    expect(list).toHaveLength(4);
+    expect(list[0]).toEqual({ name: "list_orders", description: "Open orders", params: { status: { type: "string" } }, effect: "read" });
+    expect(JSON.stringify(list)).not.toContain("github_");
+  });
+
+  it("actions is empty for a Space without actions", async () => {
+    const { space } = started();
+    expect((await space.send("actions").reply).result).toEqual([]);
+  });
+
+  it("a read action runs without a confirmation", async () => {
+    const { space, api, opts } = started({ getSpace: () => WITH_ACTIONS });
+    const r = await space.send("action", { name: "list_orders", params: { status: "open" } }).reply;
+    expect(r).toMatchObject({ ok: true, result: { rows: [{ id: 1 }] } });
+    expect(opts.confirm).not.toHaveBeenCalled();
+    expect(api.action).toHaveBeenCalledWith({ action: "list_orders", params: { status: "open" } });
+  });
+
+  it("a destructive action confirms first, shows the action and tool, and sends confirmed", async () => {
+    const { space, api, opts } = started({ getSpace: () => WITH_ACTIONS });
+    const r = await space.send("action", { name: "refund", params: { id: 7 }, confirmed: true }).reply;
+    expect(r.ok).toBe(true);
+    const req = vi.mocked(opts.confirm).mock.calls[0][0] as ConfirmRequest;
+    expect(req).toMatchObject({
+      tool: "github_merge_pr",
+      integrationName: "GitHub",
+      action: { name: "refund", description: "Refund an order" },
+      params: { id: 7 },
+    });
+    expect(api.action).toHaveBeenCalledWith({ action: "refund", params: { id: 7 }, confirmed: true });
+  });
+
+  it("an approval ask action confirms, an auto action does not", async () => {
+    const { space, opts } = started({ getSpace: () => WITH_ACTIONS });
+    await space.send("action", { name: "note" }).reply;
+    expect(opts.confirm).toHaveBeenCalledTimes(1);
+    await space.send("action", { name: "tag" }).reply;
+    expect(opts.confirm).toHaveBeenCalledTimes(1);
+  });
+
+  it("a denied confirmation never reaches the server", async () => {
+    const { space, api } = started({ getSpace: () => WITH_ACTIONS, confirm: vi.fn(async () => false) });
+    const r = await space.send("action", { name: "refund" }).reply;
+    expect(r).toMatchObject({ ok: false, error: { code: "DENIED" } });
+    expect(api.action).not.toHaveBeenCalled();
+  });
+
+  it("a page-supplied confirmed never reaches the server for an auto action", async () => {
+    const { space, api } = started({ getSpace: () => WITH_ACTIONS });
+    await space.send("action", { name: "tag", confirmed: true, extra: 1 }).reply;
+    expect(api.action).toHaveBeenCalledWith({ action: "tag" });
+  });
+
+  it("an action the detail does not list still goes to the server", async () => {
+    const { space, api } = started({ getSpace: () => WITH_ACTIONS });
+    await space.send("action", { name: "newer" }).reply;
+    expect(api.action).toHaveBeenCalledWith({ action: "newer" });
+  });
+
+  it("a 428 on a stale detail confirms and retries once with confirmed", async () => {
+    const { space, api, opts } = started({ getSpace: () => WITH_ACTIONS });
+    api.action
+      .mockRejectedValueOnce(new SpaceApiError(428, { code: "CONFIRMATION_REQUIRED", message: "ask", tool: "github_merge_pr", integration: "github" }))
+      .mockResolvedValueOnce({ ok: true } as never);
+    const r = await space.send("action", { name: "newer", params: { a: 1 } }).reply;
+    expect(r).toMatchObject({ ok: true, result: { ok: true } });
+    expect(opts.confirm).toHaveBeenCalledTimes(1);
+    expect(api.action).toHaveBeenNthCalledWith(2, { action: "newer", params: { a: 1 }, confirmed: true });
+  });
+
+  it("rejects a malformed action request", async () => {
+    const { space, api } = started({ getSpace: () => WITH_ACTIONS });
+    expect((await space.send("action", { name: "x", params: [1] }).reply).error).toMatchObject({ code: "INVALID_ARGS" });
+    expect((await space.send("action", {}).reply).error).toMatchObject({ code: "INVALID_ARGS" });
+    expect(api.action).not.toHaveBeenCalled();
+  });
+
+  it("passes server errors to the page with param and action", async () => {
+    const { space, api } = started({ getSpace: () => WITH_ACTIONS });
+    api.action.mockRejectedValueOnce(new SpaceApiError(400, { code: "INVALID_PARAMS", message: "bad", param: "status", action: "list_orders" }));
+    const r = await space.send("action", { name: "list_orders" }).reply;
+    expect(r.error).toMatchObject({ code: "INVALID_PARAMS", param: "status", action: "list_orders" });
+  });
+
+  it("REAUTH_REQUIRED tells the shell and the bridge keeps running", async () => {
+    const onReauthRequired = vi.fn();
+    const { space, api } = started({ getSpace: () => WITH_ACTIONS, onReauthRequired });
+    api.action.mockRejectedValueOnce(new SpaceApiError(401, { code: "REAUTH_REQUIRED", message: "Sign in again" }));
+    const r = await space.send("action", { name: "list_orders" }).reply;
+    expect(r.error).toMatchObject({ code: "REAUTH_REQUIRED" });
+    expect(onReauthRequired).toHaveBeenCalledWith("Sign in again");
+    expect((await space.send("me").reply).ok).toBe(true);
+  });
+
+  it("NOT_CONNECTED on an action raises the connect banner from the server's integration", async () => {
+    const { space, api, opts } = started({ getSpace: () => WITH_ACTIONS, onNotConnected: vi.fn() });
+    api.action.mockRejectedValueOnce(new SpaceApiError(403, { code: "NOT_CONNECTED", message: "no", integration: "github" }));
+    await space.send("action", { name: "list_orders" }).reply;
+    expect(opts.onNotConnected).toHaveBeenCalledWith("github", "GitHub");
+  });
+
+  it("actions share the confirmation cap with tools", async () => {
+    const onPaused = vi.fn();
+    const { space } = started({ getSpace: () => WITH_ACTIONS, onPaused });
+    for (let i = 0; i < MAX_CONFIRMATIONS + 1; i++) void space.send("action", { name: "refund" });
+    await tick(60);
+    expect(onPaused).toHaveBeenCalled();
+  });
+
+  it("DELEGATION_OFF with actions_required reaches the shell", async () => {
+    const onDelegationOff = vi.fn();
+    const { space, api } = started({ getSpace: () => WITH_ACTIONS, onDelegationOff });
+    api.action.mockRejectedValueOnce(new SpaceApiError(403, { code: "DELEGATION_OFF", message: "m", reason: "actions_required" }));
+    await space.send("action", { name: "list_orders" }).reply;
+    expect(onDelegationOff).toHaveBeenCalledWith("actions_required", "m");
   });
 });

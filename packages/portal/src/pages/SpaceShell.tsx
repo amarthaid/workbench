@@ -4,7 +4,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "../context/AuthContext";
 import {
   SpaceApiError,
+  callSpaceAction,
   callSpaceTool,
+  redirectToLogin,
   deleteSpaceKv,
   fetchSpace,
   fetchSpaceKv,
@@ -25,7 +27,7 @@ import { createSpaceBridge, runsAsOwner, type ConfirmRequest, type SpaceBridge }
 import { routeFromHash, routeToHash, type LinkTarget } from "../spaces/links";
 import { LinkPromptModal, type LinkPrompt } from "../spaces/LinkPromptModal";
 import { RunsAsLines } from "../spaces/RunsAs";
-import { SpaceToolList } from "../spaces/ToolList";
+import { SpaceCapabilities } from "../spaces/ActionList";
 import { VideoPlayerModal, type PlayerVideo } from "../spaces/VideoPlayerModal";
 import { ConfirmActionModal } from "../spaces/ConfirmActionModal";
 import { SharingModal } from "../spaces/SharingModal";
@@ -116,8 +118,10 @@ function ConsentScreen({
           </p>
         )}
         <RunsAsLines entries={space.runsAs} />
-        <SpaceToolList
+        <SpaceCapabilities
           tools={space.tools}
+          actions={space.actions}
+          hasActions={space.has_actions}
           connectHref={delegated ? undefined : (integration) => `/apps/${encodeURIComponent(integration)}`}
           hideConnection={delegated}
           approvals={delegated ? undefined : choices}
@@ -149,6 +153,8 @@ interface Banner {
   connect?: { integration: string; name: string };
   /** A link to where the person fixes it, e.g. choosing a default account. */
   fix?: { href: string; text: string };
+  /** A button that goes through sign-in again and returns to this Space. */
+  reauth?: boolean;
 }
 
 interface Pending {
@@ -268,6 +274,7 @@ function SpaceRunner({
       getSpace: () => spaceRef.current,
       api: {
         call: (body) => callSpaceTool(name, body),
+        action: (body) => callSpaceAction(name, body),
         kvKeys: () => fetchSpaceKvKeys(name),
         kvGet: (key) => fetchSpaceKv(name, key),
         kvSet: (key, value) => putSpaceKv(name, key, value),
@@ -339,6 +346,13 @@ function SpaceRunner({
           key: `account:${integration}`,
           text: message,
           fix: { href: `/apps/${encodeURIComponent(integration)}`, text: "Choose a default account" },
+        }),
+      // The session is valid but too old for this action: reload through sign-in, which returns here.
+      onReauthRequired: () =>
+        addBanner({
+          key: "reauth",
+          text: "Sign in again to refresh your access",
+          reauth: true,
         }),
       onDelegationOff: (reason, message) => callbacks.current.onDelegationOff({ reason, message }),
       onConsentRequired: () => callbacks.current.onConsentRequired(),
@@ -474,6 +488,11 @@ function SpaceRunner({
                   {b.fix.text}
                 </a>
               )}
+              {b.reauth && (
+                <button type="button" className="ui-button ui-button-outline ui-button-xs" onClick={redirectToLogin}>
+                  Sign in again
+                </button>
+              )}
               {b.connect && (
                 <a href={`/apps/${encodeURIComponent(b.connect.integration)}`} target="_blank" rel="noopener">
                   Connect {b.connect.name}
@@ -549,8 +568,10 @@ function SpaceRunner({
           </p>
         )}
         {approvalError && <p className="ui-form-error">{approvalError}</p>}
-        <SpaceToolList
+        <SpaceCapabilities
           tools={space.tools}
+          actions={space.actions}
+          hasActions={space.has_actions}
           hideConnection={runsAsOwner(space)}
           approvals={runsAsOwner(space) ? undefined : draft}
           onApprovalChange={runsAsOwner(space) ? undefined : (change) => setDraft((prev) => ({ ...prev, ...change }))}
@@ -672,7 +693,7 @@ export default function SpaceShell() {
     return (
       <CenterCard>
         <h1 className="space-card-title">
-          {off.reason === "tools_changed" || off.reason === "account_changed"
+          {off.reason === "tools_changed" || off.reason === "account_changed" || off.reason === "actions_required"
             ? "Space paused"
             : off.reason === "owner_not_connected"
               ? "Waiting for the owner"

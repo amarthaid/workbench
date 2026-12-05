@@ -7,7 +7,7 @@ import { Switch } from "../components/ui/Switch";
 type Mode = "auto" | "ask";
 
 // What the tool does, nothing about whether it asks first.
-export function effectLabel(tool: SpaceTool): { label: string; variant: "blue" | "orange" | "red" } {
+export function effectLabel(tool: { effect?: string }): { label: string; variant: "blue" | "orange" | "red" } {
   if (tool.effect === "read") return { label: "Reads", variant: "blue" };
   if (tool.effect === "write") return { label: "Writes", variant: "orange" };
   return { label: "Deletes or changes", variant: "red" };
@@ -19,7 +19,7 @@ export function defaultApproval(tool: SpaceTool): Mode {
 }
 
 // A tool whose mode this viewer may change: not a read, not missing, and the server says so.
-const isEditable = (t: SpaceTool) => t.effect !== "read" && !t.missing && t.approval !== undefined && t.approvalEditable !== false;
+export const isEditable = (t: SpaceTool) => t.effect !== "read" && !t.missing && t.approval !== undefined && t.approvalEditable !== false;
 
 interface Group {
   integration: string;

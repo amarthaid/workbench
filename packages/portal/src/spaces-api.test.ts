@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   SpaceApiError,
+  callSpaceAction,
   callSpaceTool,
+  previewSpaceAction,
   deleteSpaceKv,
   fetchSpace,
   fetchSpaceKv,
@@ -324,6 +326,57 @@ describe("spaces api", () => {
       fetchMock.mockResolvedValue(respond(413, { code: "TOO_LARGE", message: "too big" }));
       const err = (await putSpaceKv("s", "a", "x").catch((e) => e)) as SpaceApiError;
       expect(err.code).toBe("TOO_LARGE");
+    });
+  });
+
+  describe("actions", () => {
+    it("callSpaceAction posts to /action and returns the body", async () => {
+      fetchMock.mockResolvedValue(respond(200, { rows: [{ id: 1 }] }));
+      const out = await callSpaceAction("my space", { action: "list_orders", params: { status: "open" }, confirmed: true });
+      expect(out).toEqual({ rows: [{ id: 1 }] });
+      const { url, init } = lastCall();
+      expect(url).toBe("/api/spaces/my%20space/action");
+      expect(init.method).toBe("POST");
+      expect(JSON.parse(init.body as string)).toEqual({ action: "list_orders", params: { status: "open" }, confirmed: true });
+    });
+
+    it("keeps param and action on an action error", async () => {
+      fetchMock.mockResolvedValue(respond(400, { code: "INVALID_PARAMS", message: "bad", param: "status", action: "list_orders" }));
+      const err = (await callSpaceAction("s", { action: "list_orders" }).catch((e) => e)) as SpaceApiError;
+      expect(err.code).toBe("INVALID_PARAMS");
+      expect(err.param).toBe("status");
+      expect(err.action).toBe("list_orders");
+      expect(err.toBody()).toMatchObject({ param: "status", action: "list_orders" });
+    });
+
+    it("REAUTH_REQUIRED (401) does not redirect to login", async () => {
+      fetchMock.mockResolvedValue(respond(401, { code: "REAUTH_REQUIRED", message: "Sign in again to refresh your access." }));
+      const err = (await callSpaceAction("s", { action: "a" }).catch((e) => e)) as SpaceApiError;
+      expect(err.code).toBe("REAUTH_REQUIRED");
+      expect(err.status).toBe(401);
+      expect(localStorage.getItem("awb_token")).toBe("tok-abc");
+    });
+
+    it("previewSpaceAction posts to /actions/preview", async () => {
+      fetchMock.mockResolvedValue(respond(200, { outcome: { ok: true, body: { rows: [] } }, viewer: { email: "qa@example.com", groups: [], attrs: {} } }));
+      const out = await previewSpaceAction("s", { action: "a", as: "qa@example.com" });
+      expect(out.viewer.email).toBe("qa@example.com");
+      const { url, init } = lastCall();
+      expect(url).toBe("/api/spaces/s/actions/preview");
+      expect(JSON.parse(init.body as string)).toEqual({ action: "a", as: "qa@example.com" });
+    });
+
+    it("a CANARY_FAILED sharing error carries the failing actions", async () => {
+      fetchMock.mockResolvedValue(respond(409, { code: "CANARY_FAILED", message: "no", actions: [{ action: "a", rows: 3 }] }));
+      const err = (await updateSpaceSharing("s", { visibility: "org" }).catch((e) => e)) as SpaceApiError;
+      expect(err.code).toBe("CANARY_FAILED");
+      expect(err.actions).toEqual([{ action: "a", rows: 3 }]);
+    });
+
+    it("the sharing response may carry the canary result", async () => {
+      fetchMock.mockResolvedValue(respond(200, { visibility: "org", users: [], delegate_access: false, delegation_suspended: false, canary: { checked: ["a"], unchecked: [{ action: "b", reason: "no sample" }] } }));
+      const out = await updateSpaceSharing("s", { visibility: "org" });
+      expect(out.canary?.checked).toEqual(["a"]);
     });
   });
 });

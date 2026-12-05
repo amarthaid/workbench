@@ -33,7 +33,8 @@ export function ConfirmActionModal({
   onAllow: () => void;
   onDeny: () => void;
 }) {
-  const args = request?.args;
+  const action = request?.action;
+  const args = action ? (request?.params ?? request?.args) : request?.args;
   const entries =
     args && typeof args === "object" && !Array.isArray(args) ? Object.entries(args as Record<string, unknown>) : null;
 
@@ -41,7 +42,15 @@ export function ConfirmActionModal({
     <Modal
       open={request !== null}
       onClose={onDeny}
-      title={request?.runAs ? `Run ${request.tool} as ${request.runAs}?` : "Allow this action?"}
+      title={
+        action
+          ? request?.runAs
+            ? `Run ${action.name} as ${request.runAs}?`
+            : `Allow ${action.name}?`
+          : request?.runAs
+            ? `Run ${request.tool} as ${request.runAs}?`
+            : "Allow this action?"
+      }
       size="lg"
       footer={
         <>
@@ -52,7 +61,19 @@ export function ConfirmActionModal({
     >
       {request && (
         <div className="space-confirm">
-          {request.runAs ? (
+          {action ? (
+            request.runAs ? (
+              <p>
+                This Space wants to run <strong>{action.name}</strong> with {request.runAs}'s access, not yours. It can
+                change or delete data, and it is logged under both names.
+              </p>
+            ) : (
+              <p>
+                This Space wants to run <strong>{action.name}</strong> as you. It can change or delete data, or act on
+                your behalf.
+              </p>
+            )
+          ) : request.runAs ? (
             <p>
               This Space wants to run <span className="wb-mono">{request.tool}</span> on{" "}
               <strong>{request.integrationName}</strong> with {request.runAs}'s access, not yours. This action can change
@@ -67,6 +88,12 @@ export function ConfirmActionModal({
           )}
           {request.account && <p className="space-muted">Runs as {request.account}</p>}
           {request.description && <p className="space-muted">{request.description}</p>}
+          {action && request.tool && (
+            <p className="space-muted space-confirm-tool">
+              Runs <span className="wb-mono">{request.tool}</span>
+              {request.integrationName ? <> on {request.integrationName}</> : null}
+            </p>
+          )}
           {entries && entries.length > 0 ? (
             <dl className="space-confirm-args">
               {entries.map(([k, v]) => (

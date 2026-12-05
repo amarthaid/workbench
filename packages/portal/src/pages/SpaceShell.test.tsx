@@ -17,6 +17,7 @@ vi.mock("../spaces-api", async (importOriginal) => {
     grantSpaceConsent: vi.fn(async () => undefined),
     revokeSpaceConsent: vi.fn(async () => undefined),
     callSpaceTool: vi.fn(async () => ({ prs: ["#1"] })),
+    callSpaceAction: vi.fn(async () => ({ rows: [{ id: 1 }] })),
     fetchSpaceEmbedOrigins: vi.fn(async () => ({ origins: ["https://www.youtube-nocookie.com"], link_origins: ["https://docs.example.com"] })),
     fetchSpaceKvKeys: vi.fn(async () => []),
     fetchSpaceKv: vi.fn(async () => undefined),
@@ -37,6 +38,7 @@ import { ASKED_COPY } from "../spaces/AskAccess";
 
 import {
   SpaceApiError,
+  callSpaceAction,
   callSpaceTool,
   fetchSpace,
   fetchSpaceEmbedOrigins,
@@ -1417,5 +1419,62 @@ describe("SpaceShell link.open", () => {
     expect(await frame()).toBe(iframe);
     expect(post).toHaveBeenCalledTimes(1);
     window.history.replaceState(null, "", "/");
+  });
+});
+
+describe("SpaceShell actions", () => {
+  const ACTION = {
+    name: "refund",
+    description: "Refund an order",
+    tool: "github_merge_pr",
+    integration: "github",
+    integrationName: "GitHub",
+    effect: "destructive" as const,
+    approval: "ask" as const,
+    flags: [],
+  };
+  const READ_ACTION = { ...ACTION, name: "list_orders", description: "Open orders", tool: "github_list_prs", effect: "read" as const, approval: null };
+
+  beforeEach(() => {
+    vi.mocked(fetchSpace).mockResolvedValue(space({ has_actions: true, actions: [READ_ACTION, ACTION] }));
+  });
+
+  it("round-trips an action through callSpaceAction", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const reply = await send("action", { name: "list_orders", params: { status: "open" } });
+    expect(reply).toMatchObject({ ok: true, result: { rows: [{ id: 1 }] } });
+    expect(callSpaceAction).toHaveBeenCalledWith("pr-timeline", { action: "list_orders", params: { status: "open" } });
+  });
+
+  it("confirms a destructive action with its name, then sends confirmed", async () => {
+    renderShell();
+    const { send } = await handshake();
+    const reply = send("action", { name: "refund", params: { id: 7 } });
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByRole("heading", { name: "Allow refund?" })).toBeInTheDocument();
+    expect(within(dialog).getByText("github_merge_pr")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Allow" }));
+    expect(await reply).toMatchObject({ ok: true });
+    expect(callSpaceAction).toHaveBeenLastCalledWith("pr-timeline", { action: "refund", params: { id: 7 }, confirmed: true });
+  });
+
+  it("shows the sign-in banner on REAUTH_REQUIRED", async () => {
+    vi.mocked(callSpaceAction).mockRejectedValueOnce(new SpaceApiError(401, { code: "REAUTH_REQUIRED", message: "Sign in again to refresh your access." }));
+    renderShell();
+    const { send } = await handshake();
+    const reply = await send("action", { name: "list_orders" });
+    expect((reply.error as { code: string }).code).toBe("REAUTH_REQUIRED");
+    expect(await screen.findByText("Sign in again to refresh your access")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in again" })).toBeInTheDocument();
+  });
+
+  it("lists actions on the consent screen", async () => {
+    const base = connectedSpace();
+    vi.mocked(fetchSpace).mockResolvedValue({ ...base, has_actions: true, actions: [READ_ACTION, ACTION] });
+    renderShell();
+    expect(await screen.findByText("This Space can do the following")).toBeInTheDocument();
+    expect(screen.getByText("refund")).toBeInTheDocument();
+    expect(screen.getByText("Refund an order")).toBeInTheDocument();
   });
 });
