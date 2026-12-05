@@ -4,6 +4,7 @@ import { db } from "../db";
 import crypto from "crypto";
 import { createAuthState, verifyAuthState } from "./oauth";
 import { createUserForSignup, settleSignInStatus } from "../approvals/signup";
+import { syncIdpIdentity } from "../identity/sync";
 
 interface OidcDiscovery {
   authorization_endpoint: string;
@@ -84,7 +85,13 @@ async function exchangeCodeForTokens(code: string): Promise<KeycloakTokens> {
   return res.json();
 }
 
-async function verifyIdToken(idToken: string, expectedNonce?: string): Promise<KeycloakIdToken> {
+// The verified payload is kept whole so provider sync can read group and
+// attribute claims from it. It is only ever read after jwtVerify succeeded.
+interface VerifiedIdToken extends KeycloakIdToken {
+  claims: Record<string, unknown>;
+}
+
+async function verifyIdToken(idToken: string, expectedNonce?: string): Promise<VerifiedIdToken> {
   const d = await getDiscovery();
   const JWKS = createRemoteJWKSet(new URL(d.jwks_uri));
   const { payload } = await jwtVerify(idToken, JWKS, {
@@ -104,6 +111,7 @@ async function verifyIdToken(idToken: string, expectedNonce?: string): Promise<K
     email_verified: payload.email_verified as boolean | undefined,
     preferred_username: payload.preferred_username as string | undefined,
     name: payload.name as string | undefined,
+    claims: payload as Record<string, unknown>,
   };
 }
 
@@ -145,5 +153,14 @@ export async function handleCallback(
   // After account linking, so a disabled or pending account cannot be re-entered
   // by email. Throws AccountPendingError / Error("Account disabled").
   await settleSignInStatus(user);
+  // Groups and declared attributes from the verified token replace the
+  // provider rows, on every sign-in. Admin-set rows are untouched. A failed
+  // sync does not block the sign-in: the old rows and their old
+  // identity_synced_at stay, so the freshness check still holds.
+  try {
+    await syncIdpIdentity(user.id, kcUser.claims);
+  } catch (e) {
+    console.error(`[identity] provider sync failed for ${user.id}: ${e instanceof Error ? e.message : String(e)}`);
+  }
   return { userId: user.id, email: user.email, loginNonce: authState.config };
 }

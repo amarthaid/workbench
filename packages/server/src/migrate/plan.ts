@@ -25,6 +25,9 @@ export const TABLES = [
   "pending_auth",
   "user_vaults",
   "user_permissions",
+  "identity_attributes",
+  "user_groups",
+  "user_attributes",
 ] as const;
 
 /** Rows read from SQLite per round trip, and rows per INSERT sent to PostgreSQL. */

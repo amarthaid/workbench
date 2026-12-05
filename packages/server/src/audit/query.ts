@@ -13,6 +13,8 @@ export interface AuditEventRow {
   error: string | null;
   duration_ms: number | null;
   created_at: number;
+  /** The Space action an EXECUTE row ran; null otherwise. */
+  space_action: string | null;
 }
 
 /**
@@ -233,6 +235,7 @@ function normalize(r: Record<string, unknown>): AuditEventRow {
     error: (r.error as string | null) ?? null,
     duration_ms: r.duration_ms === null || r.duration_ms === undefined ? null : Number(r.duration_ms),
     created_at: Number(r.created_at),
+    space_action: (r.space_action as string | null) ?? null,
   };
 }
 
@@ -293,7 +296,7 @@ export async function listAuditEvents(o: ListAuditOptions): Promise<UserAuditEve
   // Both people by their current email, falling back to the one recorded
   // with the event when the user row is gone.
   const rows = await db.all<Record<string, unknown>>(
-    `SELECT a.id, a.integration, a.tool, a.action, a.success, a.error, a.duration_ms, a.created_at,
+    `SELECT a.id, a.integration, a.tool, a.action, a.success, a.error, a.duration_ms, a.created_at, a.space_action,
             a.user_id, a.actor_user_id, a.client_name, a.auth_method, a.source_ip, a.user_agent,
             COALESCE(ou.email, a.user_email) AS owner_email,
             COALESCE(au.email, a.actor_email) AS actor_email
@@ -475,7 +478,7 @@ export async function listAllAuditEvents(o: ListAllAuditOptions): Promise<AdminA
 
   const rows = await db.all<Record<string, unknown>>(
     `SELECT a.id, a.user_id, COALESCE(u.email, a.user_email) AS user_email, a.integration, a.tool, a.action,
-            a.success, a.error, a.duration_ms, a.created_at,
+            a.success, a.error, a.duration_ms, a.created_at, a.space_action,
             a.source_ip, a.user_agent, a.auth_method, a.client_id, a.client_name,
             a.actor_user_id, COALESCE(au.email, a.actor_email) AS actor_email,
             CASE WHEN p.audit_id IS NULL THEN 0 ELSE 1 END AS has_payload

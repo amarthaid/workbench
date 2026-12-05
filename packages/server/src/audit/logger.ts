@@ -57,6 +57,7 @@ export class AuditLogger {
       if (ctx.auth_method) fullEvent.auth_method = ctx.auth_method;
       if (ctx.client_id) fullEvent.client_id = ctx.client_id;
       Object.assign(fullEvent, await auditActorFields(ctx.actor_user_id));
+      if (ctx.space_action && !fullEvent.space_action) fullEvent.space_action = ctx.space_action;
       // An explicit name (a Space's "space:<name>") wins over the OAuth lookup.
       if (ctx.client_name) {
         fullEvent.client_name = ctx.client_name;

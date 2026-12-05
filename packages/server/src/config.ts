@@ -70,6 +70,14 @@ export const configSchema = z.object({
   KEYCLOAK_ISSUER_URL: z.string().url().optional(),
   KEYCLOAK_CLIENT_ID: z.string().optional(),
   KEYCLOAK_CLIENT_SECRET: z.string().optional(),
+  // Name of the ID token claim whose list of strings becomes the user's
+  // provider groups ("idp:<name>") at each Keycloak sign-in. A leading "/" on an
+  // entry (Keycloak group paths) is stripped. Dot paths reach nested claims.
+  KEYCLOAK_GROUPS_CLAIM: z.string().min(1).default("groups"),
+  // How old provider-sourced groups and attributes may be before a Space action
+  // that reads them fails with REAUTH_REQUIRED. The default matches the session
+  // lifetime. 0 turns the check off. Admin-set values are never stale.
+  IDENTITY_MAX_AGE_HOURS: z.coerce.number().min(0).default(24),
   SERVER_PUBLIC_URL: z.string().url().default("http://localhost:3000"),
   SESSION_SECRET: z.string().min(32).default(
     process.env.NODE_ENV === "test"
