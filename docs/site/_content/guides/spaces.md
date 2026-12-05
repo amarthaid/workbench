@@ -11,9 +11,9 @@ A Space is a static site with one extra: a small SDK that lets the page call wor
 - Get data with `await workbench.call(integration, tool, args)`. The page has no network access: `fetch`, XHR and WebSockets are blocked by `connect-src 'none'`.
 - Keep every screen in one page and use [`workbench.route`](../integrations/spaces.md#routing-and-shareable-links) for them: moving to another HTML file of the Space stops it. Open other pages with `workbench.openLink`, never by navigating the frame (`location.href`, or a link to another file or site; `#` links inside the page are fine).
 - Bundle or inline every asset. Scripts, styles, images and fonts load only from the Space itself (relative URLs like `./app.js` work) or inline; CDNs and web fonts are blocked. A short MP4 can ship in the bundle too (50 MiB in total by default): see [Videos and large files in a Space](../integrations/spaces.md#videos-and-large-files-in-a-space).
-- Declare every tool the page calls in `deploy_space`'s `tools`. Anything else is refused with `TOOL_NOT_DECLARED`.
+- Declare every tool the page calls in `deploy_space`'s `tools`. Anything else is refused with `TOOL_NOT_DECLARED`. A Space that declares [`actions`](#actions-what-a-shared-space-may-do) instead calls `workbench.action`, and its `tools` list is derived from them.
 - Expect the viewer to approve the tool list once, and to confirm every call whose tool is set to **Ask first**: `destructive` tools by default, any `write` tool if the viewer chooses. A denied call rejects with `DENIED`. See [Always allow and Ask first](#always-allow-and-ask-first).
-- Calls use the viewer's connections, unless you turn on [delegated access](../integrations/spaces.md#delegated-access) in the portal: then they use yours. Render `DELEGATION_OFF` and `TOOL_NOT_DELEGABLE` errors in the page like any other.
+- Calls use the viewer's connections, unless you turn on [delegated access](../integrations/spaces.md#delegated-access) in the portal: then they use yours, and the Space must use [actions](#actions-what-a-shared-space-may-do). Render `DELEGATION_OFF` and `TOOL_NOT_DELEGABLE` errors in the page like any other.
 
 ## The Space card and its detail
 
@@ -49,10 +49,150 @@ Changing a setting has two different effects:
 
 The Sharing dialog shows how many actions run without asking for viewers.
 
+In a Space that uses [actions](#actions-what-a-shared-space-may-do), the setting belongs to the tool under the action. An action whose tool is set to Ask first asks the viewer before it runs, and the confirmation names the action and its description, with the tool beneath.
+
+## Actions: what a shared Space may do
+
+A [delegated Space](../integrations/spaces.md#delegated-access) runs every call with your connections. With plain `workbench.call`, that lends everything: a viewer can post any input to any tool the Space declares, whatever the page's code does. If you share "my orders" from a spreadsheet that way, you lend the whole spreadsheet, and every other sheet your account can read.
+
+An **action** says exactly what is lent. It is a named, server-side wrapper around one tool call. The page calls `workbench.action(name, params)` and can set only the parameters the action declares. The server fixes every other argument, filters the rows to the viewer, and returns only the columns you chose. An action is JSON, never code, and your agent writes it. You read it in full and confirm it in the portal before it is lent to anyone.
+
+Rules to know first:
+
+- A delegated Space must use actions. A Space that has actions refuses `workbench.call` for everyone, you included (`ACTIONS_ONLY`).
+- Actions work over any registry tool. You do not change a plugin.
+- Changing the actions of a delegated Space pauses it until you confirm again, and asks every viewer to approve again.
+
+### Example: orders and issues
+
+A team sheet holds orders, one row per order, with the owner's email in a column. You want each person to see and add only their own rows, and to see their own open issues from Jira. The agent needs three actions.
+
+First, an admin declares the identity attributes the actions use (Admin, Identity, see [Identity: groups and attributes](../deploy/admin.md#identity-groups-and-attributes)): `region` and `jira_account_id`, both of type `string`. The group `idp:sales` comes from the identity provider. A viewer's email needs no declaration.
+
+Then the agent deploys the Space with `actions`:
+
+```json
+{
+  "my_orders": {
+    "description": "Orders that belong to you",
+    "params": { "status": { "type": "enum", "values": ["open", "closed"], "optional": true } },
+    "when": { "left": { "$viewer": "groups" }, "op": "contains", "right": "idp:sales" },
+    "steps": [
+      { "tool": "google_sheets_read", "args": { "spreadsheetId": "1AbC", "range": "Orders!A:F" } }
+    ],
+    "scope": "result",
+    "result": {
+      "rows": "values",
+      "header": ["order_id", { "name": "owner_email", "type": "email" }, "status", "total", "region", "created"],
+      "where": { "all": [
+        { "left": { "$field": "owner_email" }, "op": "eq", "right": { "$viewer": "email" } },
+        { "left": { "$field": "status" }, "op": "eq", "right": { "$param": "status" }, "optional": true }
+      ] },
+      "select": ["order_id", "status", "total"]
+    }
+  },
+  "add_order": {
+    "description": "Add an order in your name",
+    "params": { "total": { "type": "number", "min": 0, "max": 1000000 } },
+    "steps": [
+      { "tool": "google_sheets_append", "args": {
+        "spreadsheetId": "1AbC", "range": "Orders!A:F",
+        "values": [[ { "$gen": "uuid" }, { "$viewer": "email" }, "open", { "$param": "total" }, { "$viewer": "attrs.region" }, { "$gen": "now" } ]]
+      } }
+    ]
+  },
+  "my_issues": {
+    "description": "Your open issues",
+    "steps": [
+      { "tool": "jira_search_issues", "args": {
+        "jql": { "$template": "project = OPS AND assignee = {{who}} AND statusCategory != Done",
+                 "slots": { "who": { "from": { "$viewer": "attrs.jira_account_id" }, "quote": "double" } } },
+        "maxResults": 50
+      } }
+    ],
+    "scope": "query",
+    "result": { "rows": "issues", "fields": { "key": "key", "summary": "summary", "status": "status" },
+                "select": ["key", "summary", "status"], "limit_arg": "maxResults" }
+  }
+}
+```
+
+What each one does:
+
+- **`my_orders`** is open only to people in the provider group `sales` (`when`). It reads the sheet with a fixed range, treats the first row as the header (it must match exactly, in that order), keeps the rows whose `owner_email` equals the viewer's email, optionally narrows by `status`, and returns three columns. Everything else in the sheet never leaves the server. `scope: "result"` tells the validator the filter ties rows to the viewer, and it checks that.
+- **`add_order`** appends one row. The page supplies only `total`, a number from 0 to 1,000,000. The id and the timestamp are generated, the email and the region come from the viewer, and the status is fixed to `open`. A viewer cannot write a row in someone else's name.
+- **`my_issues`** searches Jira with a query the owner wrote. The only variable part is the viewer's own `jira_account_id`, placed in the query as a quoted slot. `scope: "query"` says the restriction is in the query itself, which the server cannot prove, so enabling delegation runs a [canary](#turn-delegation-on).
+
+The page:
+
+```html
+<script src="/s/_sdk/workbench.js"></script>
+<ul id="orders"></ul>
+<p id="msg"></p>
+<script>
+  const msg = (t) => { document.getElementById("msg").textContent = t; };
+
+  async function showOrders() {
+    try {
+      const { rows } = await workbench.action("my_orders", { status: "open" });
+      document.getElementById("orders").replaceChildren(...rows.map((r) => {
+        const li = document.createElement("li");
+        li.textContent = `${r.order_id}: ${r.total} (${r.status})`;
+        return li;
+      }));
+    } catch (e) {
+      msg(e.code === "ACTION_DENIED" ? "This is not available to you." : `${e.code}: ${e.message}`);
+    }
+  }
+
+  async function addOrder(total) {
+    try {
+      await workbench.action("add_order", { total });
+      await showOrders();
+    } catch (e) {
+      msg(e.code === "INVALID_PARAMS" ? e.message : `${e.code}: ${e.message}`);
+    }
+  }
+
+  workbench.actions().then((list) => console.log(list.map((a) => a.name)));
+  showOrders();
+</script>
+```
+
+`workbench.action` resolves to `{ rows: [...] }` for an action that returns rows, `{ result: {...} }` for one that picks an object, or `{ ok: true }` for one with no `result`. `workbench.actions()` resolves to `[{ name, description, params, effect }]`, so a page can build its form from the declared params instead of hard-coding them. Neither call can set an argument, an account or a confirmation: the shell adds `confirmed` after the person confirms.
+
+### Turn delegation on
+
+Only you can do this, and only in the portal (an agent cannot).
+
+1. Open the Space, **Menu > Sharing > Access**, and turn on **Delegate my access**.
+2. Read the review dialog. It lists every action: its name and description, the tool and its effect, the params, who may call it (`when`, in words), its scope, the full arguments with viewer values and template slots highlighted, and the columns it returns. It flags an action with no `when` (any viewer can call it), an `all_viewers` scope (everyone gets the same data), and a write with no `fail_if` check. It names the account each integration runs as. It also says that anyone who can edit the underlying data, here the spreadsheet, can re-assign a row to themselves.
+3. Confirm. For each `scope: "query"` read action, the server first runs it once as a viewer who does not exist, with random attribute values. If any row comes back, the query does not restrict rows to the viewer, and delegation stays off with `CANARY_FAILED` and the action's name. An action that errors during the check is reported as "could not be checked" and does not block.
+
+Before you confirm, use **Preview as** on a read action: pick a person (an email of an existing user) and run it with your own access and their identity. It shows what they would get, how many rows were scanned and kept, and, for a `result` scope, the first rows' compared values (the row's field next to the viewer's value). That makes a display name compared with an email obvious. Previews are audited.
+
+If you change the actions later, delegation pauses (viewers see **Shared access is off**) until you review and confirm again. A redeploy that restores the confirmed actions resumes it.
+
+### What viewers see
+
+A viewer approves the Space once, as for any Space, and the consent screen says the tools run with your access. After that:
+
+- Their calls to `workbench.action` run as you, but with their identity: only their rows, only the columns you chose.
+- An action they are not allowed to run, and an action that does not exist, give the same answer, `ACTION_DENIED`. A page cannot tell whether a group exists.
+- A viewer whose provider groups or attributes are older than `IDENTITY_MAX_AGE_HOURS` gets `REAUTH_REQUIRED` and must sign in again.
+- An action whose tool is set to Ask first asks them before it runs, naming the action.
+- A result that cannot be trusted is an error, never a partial answer: `RESULT_SHAPE`, `RESULT_TRUNCATED`, `RESULT_TOO_LARGE`, `UPSTREAM_ERROR`. Show them in the page.
+
+Existing delegated Spaces that have no actions pause when you upgrade: viewers get `DELEGATION_OFF` with reason `actions_required` until the agent redeploys the Space with actions and you confirm again. See [the migration note](../integrations/spaces.md#migrating-an-existing-delegated-space).
+
+The full format, limits and errors are in [Space actions](../integrations/spaces.md#space-actions).
+
 ## The SDK
 
 ```ts
 workbench.call(integration: string, tool: string, args?: object): Promise<unknown>
+workbench.action(name: string, params?: object): Promise<{ rows: object[] } | { result: object } | { ok: true }>
+workbench.actions(): Promise<{ name: string, description: string, params: object, effect: string }[]>
 workbench.me(): Promise<{ email: string }>
 workbench.store.get(key): Promise<unknown | undefined>
 workbench.store.set(key, value): Promise<void>
@@ -70,13 +210,15 @@ workbench.route.syncHash(): () => void
 
 `tool` is the fully-qualified name (`github_list_prs`) or its bare suffix (`list_prs`). The store is per viewer and per Space: at most 64 KiB per value and 256 KiB in total.
 
+`action(name, params)` runs a declared [action](#actions-what-a-shared-space-may-do). `params` must be a plain object; the server rejects any param the action did not declare. A Space that has actions refuses `call` with `ACTIONS_ONLY`. `actions()` lists what the Space declares so the page can build its UI.
+
 `video.open` asks the portal to play a video over the page (YouTube, Vimeo, Google Drive, Loom, or any https host an admin allowed for video and embeds); it rejects with `EMBED_NOT_ALLOWED` for a host that is not allowed. Use an image with a click handler as the thumbnail.
 
 `route` keeps the screen the viewer is on in the portal address (`/s/<name>#/report/42`), so the address can be shared and Back and Forward move between screens. A page that already uses a hash router only needs `workbench.route.syncHash()`. See [Routing and shareable links](../integrations/spaces.md#routing-and-shareable-links).
 
 `openLink` asks the portal to open another workbench page (same tab by default) or an outside https link (new tab, only for hosts an admin allowed for links, `LINK_NOT_ALLOWED` for any other). Allowed links open at once. Call it from a click handler: without a recent click the portal shows an **Open link** button instead, and the call resolves `{ opened: false }` if the viewer cancels it. See [Opening links](../integrations/spaces.md#opening-links).
 
-Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `LINK_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
+Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `LINK_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Actions add `ACTIONS_ONLY`, `ACTION_DENIED`, `INVALID_PARAMS` (the message names the param), `REAUTH_REQUIRED`, `RESULT_SHAPE`, `RESULT_TRUNCATED` and `RESULT_TOO_LARGE`. Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
 
 ## Example: a PR timeline
 

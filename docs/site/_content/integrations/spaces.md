@@ -22,16 +22,17 @@ Like `jots`, it is an internal plugin: server source rather than `PLUGINS_DIR`, 
 
 | Tool | Effect | Purpose |
 |---|---|---|
-| `deploy_space` | write | Create or replace a Space. Saves its metadata, returns an upload URL and a single-use token |
+| `deploy_space` | write | Create or replace a Space. Saves its metadata (and its [actions](#space-actions)), returns an upload URL and a single-use token |
 | `update_space` | write | Change title, description, tools, visibility or the share list at once (`add_users` / `remove_users` edit it, `users` replaces it); with `files: true` or `delete`, also mint a patch upload. `delegate_access: false` turns [delegated access](#delegated-access) off |
-| `list_spaces` | read | List your Spaces, with `delegate_access`, `delegation_active` and `delegation_suspended`. Admins can pass `all: true` to list every Space with its owner |
+| `list_spaces` | read | List your Spaces, with `has_actions`, `delegate_access`, `delegation_active` and `delegation_suspended`. Admins can pass `all: true` to list every Space with its owner |
 | `list_space_files` | read | List the files of a Space you own |
 | `delete_space` | destructive | Delete a Space, its shares, approvals, stored values and files. Owner or admin |
 
-`deploy_space` takes `{ name, title, description?, tools, visibility, users? }`:
+`deploy_space` takes `{ name, title, description?, tools, visibility, users?, actions? }`:
 
 - `name` follows the [jot rules](jots.md#names-ownership-and-access) (lowercase letters, digits and hyphens, at most 64) and may not be `_sdk` or `upload`. Names are global and creator-locked: another user's name returns `SPACE_NAME_TAKEN`.
 - `tools` is the list of fully-qualified registry tool names the page may call, such as `github_list_prs`. A tool from an internal plugin (`browser`, `jots`, `files`, `vault`, `spaces`), a custom-app tool or an unknown name returns `TOOL_NOT_ALLOWED`. The check is on the tool's integration, not on its name.
+- `actions` (optional) declares [Space actions](#space-actions). With it, `tools` is derived from the actions and can be omitted; a `tools` list that differs is refused with `TOOLS_DERIVED`. Redeploying without `actions` removes a Space's actions. `update_space` takes `actions` too, and `actions: null` removes them (then it needs `tools`). A list of problems comes back as `INVALID_ACTIONS` with `errors: [{ path, message }]`, the paths being JSON paths into your definition.
 - `visibility` is `private` (only you), `org` (any signed-in user of this deployment) or `users` (the emails in `users`, required in that case, compared case-insensitively).
 - The share list: `users` on `deploy_space` or `update_space` **replaces** it, so anyone left out loses access, and redeploying without `users` clears it. To grant or revoke one person, use `update_space` with `add_users` / `remove_users`, which leave everyone else on the list; they cannot be combined with `users` (`CONFLICTING_USERS`). Removing the last person from a `users` Space is refused (`USERS_REQUIRED`). `list_spaces` returns the current list as `users`.
 
@@ -115,7 +116,9 @@ By default a Space runs every call with the viewer's own connections. An owner c
 
 ### What it lends
 
-Everything the Space declares, with any input. A viewer holds a portal session and can call `POST /api/spaces/:name/call` directly, so the page's own code and its confirmation dialog do not limit what they send: arguments are free, and `confirmed` is a body field. The owner is shown every declared tool, reads included, before turning it on.
+With [actions](#space-actions): exactly the actions, with only their declared parameters. A Space that has actions refuses the raw call route for everyone (`ACTIONS_ONLY`), and a delegated Space must have them: see [Migrating an existing delegated Space](#migrating-an-existing-delegated-space).
+
+Without actions (only possible while `SPACES_DELEGATED_RAW_CALLS` is on): everything the Space declares, with any input. A viewer holds a portal session and can call `POST /api/spaces/:name/call` directly, so the page's own code and its confirmation dialog do not limit what they send: arguments are free, and `confirmed` is a body field. The owner is shown every declared tool, reads included, before turning it on.
 
 What it does not lend:
 
@@ -133,7 +136,7 @@ An agent cannot turn it on: `deploy_space` and `update_space` refuse `delegate_a
 
 ### Pinned to the reviewed tool list
 
-Turning it on records the hash of the tool list the owner saw (the portal sends it back as `tools_hash`; a stale one is 409 `TOOLS_CHANGED`). When the tool list changes afterwards, delegation **pauses**: viewers get `DELEGATION_OFF` with reason `tools_changed`, and the owner sees **The tool list changed. Review and confirm to resume.** in the Sharing dialog. A redeploy that restores the confirmed list resumes it. `deploy_space` and `update_space` answer `delegation_suspended: true` when their change paused it.
+Turning it on records the hash of the tool list the owner saw (the portal sends it back as `tools_hash`; a stale one is 409 `TOOLS_CHANGED`). For a Space with actions that hash covers the tools and the actions together (the [contract hash](#derived-tools-and-the-contract-hash)), so changing any action pauses delegation. When the tool list changes afterwards, delegation **pauses**: viewers get `DELEGATION_OFF` with reason `tools_changed`, and the owner sees **The tool list changed. Review and confirm to resume.** in the Sharing dialog. A redeploy that restores the confirmed list resumes it. `deploy_space` and `update_space` answer `delegation_suspended: true` when their change paused it.
 
 ### Consent
 
@@ -148,6 +151,323 @@ While delegation is in effect, the owner must have connected every integration t
 - Failures never fall back to the viewer's own access. When the owner's permission is removed, the owner is disabled or gone, or the Space is private, calls answer 403 `DELEGATION_OFF` (reason `turned_off`) and the viewer sees **Shared access is off**. When the owner is missing a connection for any integration the Space uses, every call answers 409 `OWNER_NOT_CONNECTED` (reason `owner_not_connected`) before anything runs, and the viewer sees **Waiting for the owner**. When the owner's connection turns out to be dead only during the call (an expired grant), it answers 409 `NOT_CONNECTED` with `delegated: true` and "<owner> needs to reconnect <app>.", with no connect action for the viewer.
 - Besides each viewer's 60 calls per minute, all viewers together share 300 calls per minute per Space against the owner's connections, so many viewers cannot exhaust the owner's upstream quota. Like the viewer limit, it is counted in each process.
 - The owner opening their own Space always runs as themselves.
+
+## Space actions
+
+An action is a named, server-side wrapper around one tool call. The page calls `workbench.action(name, params)` and sets only the parameters the action declares. Every other argument, and what comes back, is fixed by the definition. Actions are the way to [delegate access](#delegated-access) safely, and they also suit any Space that writes data or shows only the viewer's own rows. For a walkthrough, see [Building a Space](../guides/spaces.md#actions-what-a-shared-space-may-do).
+
+An action is JSON only. There is no code evaluation: literals, typed references to the viewer and to parameters, string templates with strictly typed slots, a small condition grammar, and result shaping. Actions work over any registry tool; the tool's input schema is the only contract, and a plugin needs no annotation.
+
+Each viewer has an [identity](../deploy/admin.md#identity-groups-and-attributes) the server builds per call and never sends to the page: `id`, `email`, `domain`, `groups` and the declared `attrs`.
+
+### The format
+
+`actions` is an object of action name to definition, stored with the Space:
+
+```json
+{
+  "my_orders": {
+    "description": "Orders that belong to you",
+    "params": { "status": { "type": "enum", "values": ["open", "closed"], "optional": true } },
+    "when": { "left": { "$viewer": "groups" }, "op": "contains", "right": "idp:sales" },
+    "steps": [
+      { "tool": "google_sheets_read", "args": { "spreadsheetId": "1AbC", "range": "Orders!A:F" } }
+    ],
+    "scope": "result",
+    "result": {
+      "rows": "values",
+      "header": ["order_id", { "name": "owner_email", "type": "email" }, "status", "total", "region", "created"],
+      "where": { "all": [
+        { "left": { "$field": "owner_email" }, "op": "eq", "right": { "$viewer": "email" } },
+        { "left": { "$field": "status" }, "op": "eq", "right": { "$param": "status" }, "optional": true }
+      ] },
+      "select": ["order_id", "status", "total"]
+    }
+  }
+}
+```
+
+An action has these keys, and no others:
+
+| Key | Meaning |
+|---|---|
+| `description` | Plain text, at most 200 characters, no control characters |
+| `params` | The inputs the page controls (below) |
+| `when` | A [condition](#conditions) over the viewer. False means `ACTION_DENIED` |
+| `steps` | Exactly one `{ tool, args }` in this version |
+| `scope` | How a read action that returns data is tied to the viewer (below). Required on such actions |
+| `result` | How the output is shaped. Omitted: the action returns `{ "ok": true }` and nothing else |
+
+### Limits
+
+| Limit | Value |
+|---|---|
+| Actions per Space | 32 |
+| Params per action | 16 |
+| The whole `actions` JSON | 64 KiB |
+| Action and param names | `[a-z][a-z0-9_]{0,39}` |
+| Steps per action | 1 |
+| Condition depth, leaves | 4 levels, 32 leaves |
+| Literal string in a condition | 256 characters |
+| Template text, slots | 2000 characters, 16 slots |
+| `fail_if` conditions | 16 |
+| Rows returned (`max_rows`) | default 500, at most 1000 |
+| Raw tool output, rows scanned | 5,000,000 bytes, 10,000 rows |
+
+### Params
+
+The only inputs the page controls. An unknown, missing or ill-typed param fails the call with `INVALID_PARAMS`, and the message names the param without echoing its value.
+
+| `type` | Constraints | Value after normalising |
+|---|---|---|
+| `string` | `maxLength` required, 1 to 2000 | A string. Whole-value arguments only: never in a template |
+| `integer` | optional `min`, `max` | A safe integer |
+| `number` | optional `min`, `max` | A finite number |
+| `boolean` | none | A boolean |
+| `enum` | `values`: 1 to 50 distinct non-empty strings | One of the values |
+| `uuid` | none | Lowercase canonical UUID |
+| `date` | none | `YYYY-MM-DD`, a real calendar date |
+| `datetime` | none | RFC 3339 with an offset or `Z` |
+| `id` | none | `[A-Za-z0-9_-]{1,64}` |
+| `email` | none | Trimmed, lowercased, NFC form of `[a-z0-9._+-]+@[a-z0-9.-]+` |
+
+`"optional": true` lets the param be absent. An absent optional param may be used only in an `optional` condition leaf, never in arguments.
+
+### Arguments and references
+
+`steps[0].args` holds the tool's top-level arguments. Every key must exist in the tool's input schema. Inside it, every value, at any depth, is one of:
+
+- a **literal**, pinned by the owner;
+- `{ "$viewer": "<path>" }`, where the path is `id`, `email`, `domain`, `groups` or `attrs.<declared key>`;
+- `{ "$param": "<name>" }`;
+- `{ "$gen": "uuid" }` or `{ "$gen": "now" }` (`now` is UTC, ISO 8601);
+- `{ "$template": "...", "slots": { ... } }`, only where a string is wanted.
+
+A reference always fills a whole value, so a viewer or param value can never be spliced into another value. A viewer attribute that is missing at call time is `ACTION_DENIED`. A `groups` or `string[]` attribute fills a list.
+
+Refused at deploy: a literal object with a key that starts with `$`, a string containing `{{vault:`, a top-level `account` argument (actions run as the pinned account), a key that is not in the tool's schema, and an optional param used outside an optional condition leaf.
+
+Number and boolean params are passed as their own types when the tool's schema takes them, and as plain decimals (no exponent) when the schema takes strings.
+
+### Templates
+
+For a string argument that holds a query language, such as a JQL or SQL string. The template text is a literal the owner pinned; `{{name}}` marks a slot. Every marker needs a slot and every slot needs a marker.
+
+```json
+{
+  "$template": "assignee = {{who}} AND created >= {{since}}",
+  "slots": {
+    "who":   { "from": { "$viewer": "attrs.jira_account_id" }, "quote": "double" },
+    "since": { "from": { "$param": "since" }, "quote": "double" }
+  }
+}
+```
+
+- `from` is a `$viewer` or a `$param` reference. A `string` param is refused at deploy, and so is a list (`groups`, a `string[]` attribute).
+- At call time the value is rendered to text and must match `^[A-Za-z0-9_.@+:-]{1,128}$`. Enum values, which the owner pins, may also contain spaces. A value that does not match fails: `ACTION_DENIED` for a viewer value, `INVALID_PARAMS` for a param. A rendered value therefore never contains a quote, backslash, brace, percent sign, parenthesis or whitespace that the owner did not write.
+- `quote` is `single`, `double` or `none`. Wrapping in quotes is the whole encoding: there is no escaping, because quote doubling depends on the dialect. `none` is allowed only for `integer`, `number` and `boolean` params and for enums with no value containing a space; it is refused for a viewer value.
+- Numbers render as plain decimals. A template is resolved in one pass: a rendered value is never scanned for markers again.
+
+### Text sinks
+
+Free text written into another system can carry that system's own syntax. Two encoders exist:
+
+| Encoder | Effect |
+|---|---|
+| `formula` | A string starting with `=`, `+`, `-`, `@`, a tab or a carriage return gets a leading `'`, so a spreadsheet stores it as text |
+| `slack` | `&`, `<` and `>` become `&amp;`, `&lt;` and `&gt;` |
+
+They apply to every viewer-derived or param-derived **string** in a step's arguments, either because the tool declares the optional hint `textSink: "formula" | "slack"` (set on `google_sheets_append`, `google_sheets_write` and the Slack message tools) or because the reference says `"escape": "formula"` or `"escape": "slack"`. Numbers and booleans are never escaped.
+
+### Conditions
+
+One grammar serves `when`, `where` and `fail_if`:
+
+```
+cond    = { "all": [cond, ...] } | { "any": [cond, ...] } | { "not": cond } | leaf
+leaf    = { "left": operand, "op": op, "right": operand, "optional"?: true }
+        | { "left": operand, "op": "exists" }
+operand = { "$viewer": path } | { "$param": name } | { "$field": name } | { "$result": path }
+        | string | number | boolean | [string, ...]
+op      = "eq" | "ne" | "in" | "contains" | "intersects" | "exists"
+```
+
+Where each operand is allowed:
+
+| Context | Allowed operands |
+|---|---|
+| `when` | `$viewer`, `$param`, literals |
+| `where` | `$viewer`, `$param`, `$field` (a column of the row), literals |
+| `fail_if` | `$viewer`, `$param`, `$result` (a dot path into the tool's raw result), literals |
+
+Operators:
+
+| `op` | Left | Right | True when |
+|---|---|---|---|
+| `eq`, `ne` | scalar | scalar | equal, or not equal |
+| `in` | scalar | list | the scalar is in the list |
+| `contains` | list | scalar | the list holds the scalar |
+| `intersects` | list | list | the lists share a value |
+| `exists` | any | none | the operand is present and not null or empty |
+
+Comparison rules:
+
+- An operand is typed `email` when it is `viewer.email`, an `email` param or an `email` field; both sides are then compared as normalised emails. A `number` field parses strictly (digits, optional sign and decimals, no separators), and a `boolean` field accepts `TRUE` and `FALSE` in any case. A value that does not parse makes the leaf false. Everything else compares as exact strings.
+- **A missing or null operand makes the leaf false, also under `ne` and under `not`.** Absence never turns into a match. `exists` is the one operator that asks about presence.
+- `optional: true` removes the leaf when its `$param` is absent. It is allowed only directly inside a top-level `all`, never under `any` or `not`, never on a leaf that references `$viewer`, and only for a param declared optional. A param declared optional must be used only in such a leaf.
+- A literal compared with `viewer.groups` must start with `idp:` or `wb:`.
+
+### Result shaping
+
+Only selected fields of filtered rows, or picked paths, ever reach the page. A result that cannot be shaped is an error.
+
+For rows:
+
+| Key | Meaning |
+|---|---|
+| `rows` | Dot path to the array in the tool's result (`""` for the root). Lookup uses own properties only. Not an array: `RESULT_SHAPE` |
+| `header` | Matrix mode: each row is an array. The first row must equal the listed names exactly, in order, with no extras and no duplicates, or `RESULT_SHAPE`. Short rows are padded with empty cells. An entry is a name or `{ "name", "type" }` |
+| `fields` | Object mode: output name to a dot path inside each row, or `{ "path", "type" }`. A missing path is a missing value |
+| `where` | A condition; rows that fail are dropped silently |
+| `select` | Required. The only columns returned. A selected value must be a string, number, boolean or null |
+| `limit_arg` | Names a top-level argument holding a literal positive integer. If the number of rows reaches it, the call fails with `RESULT_TRUNCATED` |
+| `fail_if` | A list of conditions over `$result`; if any is true the call fails with `UPSTREAM_ERROR` |
+| `max_rows` | At most 1000, default 500. More rows after filtering is `RESULT_TOO_LARGE`, never a cut |
+
+Give exactly one of `header` and `fields`. Column types are `string` (the default), `number`, `boolean` and `email`. Row paths and field paths have at most 10 segments and may not contain an empty segment, `__proto__`, `constructor` or `prototype`. The response is `{ "rows": [ { ... } ] }`.
+
+For one object instead of rows, use this as the `result`:
+
+```json
+{ "pick": { "ts": "ts" }, "fail_if": [ { "left": { "$result": "ok" }, "op": "eq", "right": false } ] }
+```
+
+It returns `{ "result": { "ts": ... } }`. `pick` maps an output name to a dot path whose value must be a scalar or null. A `result` with only `fail_if` returns `{ "ok": true }` unless a condition matches.
+
+Add `fail_if` when a tool reports an error inside a 200 body, and `limit_arg` when a tool truncates silently. Error messages never contain row contents.
+
+### Scope
+
+Every action that returns data from a `read` tool states how it is tied to the viewer. There is no default.
+
+| `scope` | Meaning | Checked by |
+|---|---|---|
+| `result` | The top-level `where` is a leaf, or an `all` that directly contains a leaf, comparing a `$field` with a `$viewer` reference using `eq`, `in`, `contains` or `intersects`, and not optional | The validator |
+| `query` | At least one argument is, or has a template slot from, a `$viewer` reference | The validator checks the reference exists; the [canary](#the-canary) checks it restricts |
+| `all_viewers` | Everyone who passes `when` gets the same answer | Highlighted in the owner's review dialog |
+
+`scope` applies only to an action whose result returns rows or a picked object.
+
+### Deploy-time validation
+
+`deploy_space` and `update_space` validate `actions` and answer `INVALID_ACTIONS` with a list of `{ path, message }`, written for the authoring agent. Beyond the format, it checks against the tool:
+
+- the tool exists, is not from an internal integration, and is not `delegable: false`;
+- the arguments, with each reference replaced by a sample value of its type, parse against the tool's input schema. A reference of the wrong type fails here;
+- **defaults are pinned.** Every key the parse adds (a schema default, such as a page size) is written into the stored arguments as a literal, so a plugin upgrade cannot move a default silently;
+- a write or destructive tool with no `fail_if`, an action with no `when`, an `all_viewers` scope and free-text params are accepted and flagged for the owner's review dialog.
+
+The viewer attributes an action references must already be declared by an admin.
+
+### Derived tools and the contract hash
+
+The Space's `tools` list is derived: the sorted, unique tools of its actions. A deploy that sends both `actions` and a different `tools` list is refused (`TOOLS_DERIVED`).
+
+The stored form has a fixed key order. One hash, `sha256` of the canonical `{ tools, actions }`, the **contract hash**, replaces the tools hash wherever the delegation pin and the viewers' consent hash use it, for Spaces with actions. Spaces without actions keep the tools hash, so nothing stored changes for them. Changing an action therefore asks every viewer to approve again and pauses [delegated access](#delegated-access) until the owner confirms.
+
+### The action route
+
+`POST /api/spaces/:name/action` with `{ action, params?, confirmed? }`, portal session only. In this order:
+
+1. Access to the Space (404).
+2. Consent to the current contract hash, access mode and owner (403 `CONSENT_REQUIRED`).
+3. The action exists, else 403 `ACTION_DENIED`. Its tool exists, else 404 `TOOL_UNAVAILABLE`.
+4. The viewer's rate limit, 60 calls per minute per viewer and Space, shared with `/call` and the store (429 `RATE_LIMITED`).
+5. Delegation, for a viewer who is not the owner: the same checks as `/call` (`DELEGATION_OFF`, `OWNER_NOT_CONNECTED`, `TOOL_NOT_DELEGABLE`). A delegated Space with no actions is off with reason `actions_required`.
+6. The viewer's identity. If the action reads `groups` or `attrs` and the provider-sourced identity is older than `IDENTITY_MAX_AGE_HOURS`: 401 `REAUTH_REQUIRED`.
+7. `when`, then params, then argument resolution. A false `when`, a missing viewer attribute or a viewer value a slot rejects: 403 `ACTION_DENIED`, the same code and message as an unknown action, so the answer does not reveal group membership. Bad params: 400 `INVALID_PARAMS`.
+8. Confirmation: the tool's approval mode decides, as on `/call`. A `destructive` tool always asks, whatever the stored mode (428 `CONFIRMATION_REQUIRED`).
+9. The owner's limit when delegated, 300 calls per minute per Space.
+10. Execute with strict HTTP, then shape the result. Runs as the pinned owner account when delegated, otherwise as the viewer.
+
+Strict HTTP makes the plugin context throw on any non-2xx upstream response, so an upstream error can never read as an empty result.
+
+| Code | Status | When |
+|---|---|---|
+| `ACTIONS_ONLY` | 403 | A raw call on a Space that has actions |
+| `ACTION_DENIED` | 403 | Unknown action, `when` false, or a missing or unusable viewer value |
+| `INVALID_PARAMS` | 400 | Params do not match the declaration (`param` names the field) |
+| `INVALID_ARGS` | 400 | `action` is not a string, or `confirmed` is not a boolean |
+| `REAUTH_REQUIRED` | 401 | Provider identity older than the maximum age |
+| `CONFIRMATION_REQUIRED` | 428 | The tool asks first |
+| `NOT_CONNECTED` | 409 | A connection is missing (`delegated: true` when it is the owner's) |
+| `UPSTREAM_ERROR` | 502 | Non-2xx from the integration, or a `fail_if` matched |
+| `RESULT_SHAPE` | 502 | The rows path, header or picked path did not match |
+| `RESULT_TRUNCATED` | 502 | The row count reached `limit_arg` |
+| `RESULT_TOO_LARGE` | 502 | Over a byte or row ceiling |
+
+The existing delegation, consent and rate-limit errors are unchanged. A refusal from step 5 on is audited for a delegated call, as on `/call`.
+
+### Actions only
+
+`POST /api/spaces/:name/call` answers `403 ACTIONS_ONLY` for any Space that has actions, for every caller including the owner. A raw call would lend any input to the tool.
+
+### Audit
+
+One `EXECUTE` row per call, as for any Space call (`user_id` the owner when delegated, the viewer as actor, `client_name = "space:<name>"`), plus the nullable `audit_log.space_action` column holding the action's name. With `AUDIT_PAYLOAD` on, the recorded arguments are the action's `params`, not the resolved arguments. Canary and preview calls carry `<name> (canary)` and `<name> (preview)`.
+
+### The canary
+
+When you turn delegation on, or confirm it again, the server runs every `scope: "query"` action on a `read` tool once, as a viewer who does not exist: an email `canary-<random>@canary.invalid`, a random id, no groups, and a random value for every attribute the action references. `when` is skipped. Params take a sample of their type (the first enum value, `min` or 0, today's date, `canary` for a string). Required params only.
+
+- Any row returned fails the enable: 409 `CANARY_FAILED` with `actions: [{ action, rows }]`. The query does not restrict rows to the viewer.
+- An action that errors, times out (20 seconds), needs an account choice, or returns one object instead of rows is reported as unchecked and does not block.
+- On success the answer of `PATCH /api/spaces/:name/sharing` carries `canary: { checked, unchecked: [{ action, reason }] }`.
+
+The canary catches a template that ignores its slot. It cannot prove that a query restricts rows, so the review dialog also highlights the template.
+
+### Preview as viewer
+
+`POST /api/spaces/:name/actions/preview` with `{ action, params?, as }`. Owner only, portal session only, `read` tools only. It runs the action with the owner's access and the identity of the existing user whose email is `as`, and answers:
+
+```json
+{
+  "outcome": { "ok": true, "body": { "rows": [ { "order_id": "o1", "status": "open", "total": "120" } ] } },
+  "stats": { "scanned": 240, "returned": 3 },
+  "compared": [ { "field": "owner_email", "row_value": "qa@example.com", "viewer_value": "dev@example.com" } ],
+  "viewer": { "email": "dev@example.com", "groups": ["idp:sales"], "attrs": { "region": "emea" } }
+}
+```
+
+`stats` counts rows before and after filtering. For `scope: "result"`, `compared` holds the compared values of the first rows (the row's field next to the viewer's value), so a display name compared with an email is visible. An action that fails comes back as `outcome: { ok: false, code, message, param? }`. Errors of the route itself: 403 `FORBIDDEN` (not the owner), 404 `ACTION_NOT_FOUND`, 404 `USER_NOT_FOUND`, 400 `PREVIEW_READ_ONLY`. Each preview is audited as `SPACE_ACTION_PREVIEW`.
+
+### Enabling delegation needs actions
+
+`PATCH /api/spaces/:name/sharing` with `delegate_access: true` is refused with 409 `ACTIONS_REQUIRED` for a Space with no actions (unless `SPACES_DELEGATED_RAW_CALLS` is on), and runs the canary before it writes. `tools_hash` in that request is the contract hash the detail returned.
+
+### In the detail
+
+`GET /api/spaces/:name` adds `has_actions` and `actions`, a list of `{ name, description, params, tool, integration, integrationName, effect, scope, approval, flags }`. `flags` holds any of `no_when`, `all_viewers`, `write_without_fail_if` and `free_text`. The owner also gets each action's full `definition`. For a Space with actions, the owner's `tools_hash` is the contract hash. The `list_spaces` tool carries `has_actions`.
+
+### Settings
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `KEYCLOAK_GROUPS_CLAIM` | `groups` | The ID token claim that holds the user's groups |
+| `IDENTITY_MAX_AGE_HOURS` | `24` | How old provider-sourced groups and attributes may be before an action that reads them fails with `REAUTH_REQUIRED`. `0` turns the check off |
+| `SPACES_DELEGATED_RAW_CALLS` | `false` | Keep raw calls with the owner's access for delegated Spaces that have no actions |
+
+See [Environment variables](../reference/environment.md#spaces) and [Identity: groups and attributes](../deploy/admin.md#identity-groups-and-attributes).
+
+### Migrating an existing delegated Space
+
+A delegated Space lends exactly its actions, so a delegated Space without actions can no longer run. On upgrade:
+
+- Such a Space pauses at once. Viewers get 403 `DELEGATION_OFF` with reason `actions_required`, and the Sharing dialog asks the owner to add actions. Nothing is lent in the meantime. The stored setting is not changed.
+- Ask your agent to redeploy the Space with `actions`, then confirm delegation again in **Menu > Sharing > Access**. The canary runs at that point.
+- To buy time, set `SPACES_DELEGATED_RAW_CALLS=true`. Delegated Spaces without actions then keep raw calls with the owner's access, as before. It is a stopgap: it lends every declared tool with any input.
+
+Ordinary Spaces without actions are unchanged.
 
 ## Serving and isolation
 
@@ -313,15 +633,17 @@ Used by the portal shell. Portal session JWT only (`Authorization: Bearer`); API
 |---|---|
 | `GET /api/spaces` | Spaces the viewer can open, with `delegate_access` and `delegation_suspended`, and the viewer's own `favorited` and `last_opened_at`, the people-count `favorite_count`, and for the owner `viewers_30d` (see [The gallery](#the-gallery)) |
 | `GET /api/spaces/embed-origins` | The origins an admin allowed: `{ origins: string[], link_origins: string[] }`, path prefixes included. `origins` has the video and embeds use, `link_origins` the links use. `Cache-Control: private, max-age=30`. |
-| `GET /api/spaces/:name` | Metadata, tools with `effect`, `connected`, `delegable`, `approval` (`"auto"` or `"ask"`, absent for read tools) and `approvalEditable`, `consented`, `reconsent_reason` (`"tools"`, `"approvals"` or `"page"`, only when the viewer had approved before and no longer satisfies consent), `consent_hash`, `appUrl`, `delegate_access`, `delegation_suspended`, `delegation_off`; the owner also gets `tools_hash` and `can_delegate`. For a viewer of a delegated Space whose owner is missing a connection, `delegation_off` is `{ reason: "owner_not_connected", message }` |
+| `GET /api/spaces/:name` | Metadata, tools with `effect`, `connected`, `delegable`, `approval` (`"auto"` or `"ask"`, absent for read tools) and `approvalEditable`, `has_actions`, `actions` (see [Space actions](#space-actions)), `consented`, `reconsent_reason` (`"tools"`, `"approvals"` or `"page"`, only when the viewer had approved before and no longer satisfies consent), `consent_hash`, `appUrl`, `delegate_access`, `delegation_suspended`, `delegation_off`; the owner also gets `tools_hash` and `can_delegate`. For a viewer of a delegated Space whose owner is missing a connection, `delegation_off` is `{ reason: "owner_not_connected", message }` |
 | `DELETE /api/spaces/:name` | Owner only: delete the Space with its shares, consents, approvals, per-person state, stored values, files and open access requests. 404 for a Space the caller cannot open, 403 `FORBIDDEN` for one they can open but do not own; answers `{ deleted: true }`. One audit row with action `SPACE_DELETE` (`integration` `spaces`, `tool` `space:<name>`) is written; a failed audit write is logged and the delete stands |
 | `PATCH /api/spaces/:name` | Owner only: change `title` and `description` (`{ title?, description? }`; an empty description clears it; 120 and 1000 characters at most). It does not change the tool list, so nobody is asked to approve again, and it does not count as the Space being updated. An agent's next `deploy_space` sets both again |
 | `PUT`, `DELETE /api/spaces/:name/favorite` | Mark or unmark the Space as the viewer's favorite; answers `{ favorited, favorite_count }`. Anyone who can open the Space may |
 | `POST /api/spaces/:name/open` | The shell reports that it mounted the Space. Recorded only for a viewer who has approved the tool list; answers `{ recorded }` |
-| `PATCH /api/spaces/:name/sharing` | Owner only: change `visibility`, add or remove people, and turn delegated access on or off (`{ visibility?, add_users?, remove_users?, delegate_access?, tools_hash? }`), same rules as `update_space`; answers `{ visibility, users, delegate_access, delegation_suspended }` |
+| `PATCH /api/spaces/:name/sharing` | Owner only: change `visibility`, add or remove people, and turn delegated access on or off (`{ visibility?, add_users?, remove_users?, delegate_access?, tools_hash? }`), same rules as `update_space`; answers `{ visibility, users, delegate_access, delegation_suspended }`, plus `canary` when delegation was turned on. 409 `ACTIONS_REQUIRED` and 409 `CANARY_FAILED` are described under [Space actions](#space-actions) |
 | `POST`, `DELETE /api/spaces/:name/consent` | Approve (`{ consent_hash }` from the detail) or revoke. A missing hash, or a Space that changed since it was shown, is 409 `CONSENT_CHANGED`. Approving is refused with 409 `INTEGRATION_NOT_CONNECTED` while the viewer has not connected an integration the Space uses. For a viewer of a delegated Space the viewer's connections are not checked; instead it is refused with 409 `OWNER_NOT_CONNECTED` (`{ code, message }`) while the owner has not connected one |
 | `PUT /api/spaces/:name/tool-approvals` | Set approval modes: `{ tools: { <tool>: "auto" \| "ask" } }`, one tool or all at once, in one transaction; answers `{ tools }` in the detail's shape. 400 `INVALID_APPROVAL` for a body that is not an object of `auto` or `ask`, a tool the Space did not declare, an unavailable tool, or a read tool; nothing is applied. 403 `APPROVAL_SET_BY_OWNER` for a viewer of a Space whose stored mode is `owner`, delegation in effect or not. No consent is needed, so the consent screen can save its choices just before approving |
-| `POST /api/spaces/:name/call` | Run a declared tool as the viewer (or as the owner, when delegated); a viewer of a delegated Space whose owner is missing a connection gets 409 `OWNER_NOT_CONNECTED` for every tool |
+| `POST /api/spaces/:name/call` | Run a declared tool as the viewer (or as the owner, when delegated); a viewer of a delegated Space whose owner is missing a connection gets 409 `OWNER_NOT_CONNECTED` for every tool. 403 `ACTIONS_ONLY` for a Space that has actions |
+| `POST /api/spaces/:name/action` | Run a named [action](#space-actions): `{ action, params?, confirmed? }` |
+| `POST /api/spaces/:name/actions/preview` | Owner only: run a read action with the owner's access and another user's identity (`{ action, params?, as }`); see [Preview as viewer](#preview-as-viewer) |
 | `GET /api/spaces/:name/kv`, `GET`, `PUT`, `DELETE /api/spaces/:name/kv/:key` | Per-viewer key-value store |
 
 For the owner, `delegate_access` is the stored setting; for anyone else it is whether delegation is in effect. A viewer sees whether it is paused (the tool list changed) or off, never the owner's permission or account state: a revoked permission, a disabled owner and a private Space all read the same "turned off". `connected` reports the owner's connections when delegation is in effect. `delegation_off` is `{ reason: "turned_off" | "tools_changed" | "owner_not_connected", message }` or `null`; `owner_not_connected` is only ever shown to viewers other than the owner, while delegation is otherwise in effect (so `delegate_access` stays `true`). Turning delegation on needs `tools_hash` (400 `INVALID_ARGS` without it), the admin permission and a shared audience (403 `DELEGATION_NOT_ALLOWED`), and the current tool list (409 `TOOLS_CHANGED`); a concurrent change is 409 `CONFLICT`.
@@ -342,5 +664,8 @@ The key-value store holds JSON values of at most 64 KiB each and 256 KiB per vie
 | `SPACES_MAX_BYTES` | `52428800` (50 MiB) | Per-file and total decompressed size cap on an upload and on a patch's merged tree |
 | `SPACES_MAX_FILES` | `1000` | Maximum files in a Space |
 | `JOTS_UPLOAD_TTL_SECONDS` | see [Jots](jots.md#limits) | Upload token lifetime, shared with jots |
+| `SPACES_DELEGATED_RAW_CALLS` | `false` | Let a delegated Space without actions keep raw calls with the owner's access, while you migrate. See [Migrating an existing delegated Space](#migrating-an-existing-delegated-space) |
+| `IDENTITY_MAX_AGE_HOURS` | `24` | Maximum age of provider-sourced groups and attributes for an action that reads them (`0` is off) |
+| `KEYCLOAK_GROUPS_CLAIM` | `groups` | The ID token claim that holds the user's groups |
 
 See [Building a Space](../guides/spaces.md) for a worked example.

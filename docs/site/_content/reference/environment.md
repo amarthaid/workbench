@@ -69,6 +69,7 @@ jots directory both default to siblings of its dirname.
 | `KEYCLOAK_ISSUER_URL` | URL | — | no | OIDC discovery base for Keycloak SSO |
 | `KEYCLOAK_CLIENT_ID` | string | — | no | Keycloak client, also the ID-token audience |
 | `KEYCLOAK_CLIENT_SECRET` | string | — | no | Keycloak is a confidential client — no PKCE on this flow |
+| `KEYCLOAK_GROUPS_CLAIM` | string, dot path | `groups` | no | The ID token claim holding the user's groups, a list of strings. Each becomes a provider group `idp:<name>` at Keycloak sign-in; a leading `/` is stripped. See [Identity: groups and attributes](../deploy/admin.md#identity-groups-and-attributes) |
 
 Keycloak counts as configured only when all three of its variables are set. The
 Google callback URL is `${SERVER_PUBLIC_URL}/api/auth/google/callback` and the
@@ -140,6 +141,8 @@ boot.
 | `SPACES_DIR` | string | `dirname(DATABASE_URL)/spaces` | no | Root for deployed Space files |
 | `SPACES_MAX_BYTES` | positive integer | `52428800` (50 MiB) | no | Per-file and total decompressed size cap on a Space upload, and on a patch's merged tree |
 | `SPACES_MAX_FILES` | positive integer | `1000` | no | Maximum files in one Space, enforced during extraction and after a patch |
+| `SPACES_DELEGATED_RAW_CALLS` | `true`, `false`, `1` or `0` | `false` | no | A delegated Space must use [actions](../integrations/spaces.md#space-actions). Set `true` to let a delegated Space without actions keep raw tool calls with the owner's access while you migrate. Without it such a Space pauses with reason `actions_required`. A stopgap: it lends every declared tool with any input |
+| `IDENTITY_MAX_AGE_HOURS` | number, at least 0 | `24` | no | How old provider-sourced groups and attributes may be before a Space action that reads them fails with `REAUTH_REQUIRED`. The default matches the session lifetime. `0` turns the check off. Admin-set values are never stale |
 
 Space uploads use `JOTS_UPLOAD_TTL_SECONDS` for their token lifetime.
 
