@@ -30,6 +30,8 @@ type PrecheckInput = {
   tool: ActionTool;
   now?: () => Date;
   uuid?: () => string;
+  /** Owner preview only: also return the compared values. Never set by the public route. */
+  explain?: boolean;
 };
 
 type Prechecked =
@@ -102,7 +104,7 @@ export async function runAction(def: ActionDef, input: PrecheckInput & { execute
   if (size > LIMITS.maxRawBytes) return err("RESULT_TOO_LARGE", "The result is too large.");
 
   if (!def.result) return { ok: true, body: { ok: true } };
-  const shaped = shapeResult(def.result, raw, { viewer, params: pvalues, paramDefs }, args);
+  const shaped = shapeResult(def.result, raw, { viewer, params: pvalues, paramDefs }, args, { explain: input.explain });
   if (!shaped.ok) return { ok: false, status: shaped.status, code: shaped.code, message: shaped.message };
-  return { ok: true, body: shaped.body, ...(shaped.stats ? { stats: shaped.stats } : {}) };
+  return { ok: true, body: shaped.body, ...(shaped.stats ? { stats: shaped.stats } : {}), ...(shaped.compared ? { compared: shaped.compared } : {}) };
 }

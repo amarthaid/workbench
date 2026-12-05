@@ -1,9 +1,37 @@
-import { evalCond, getPath, parseDotPath, type CondEnv } from "./conditions";
-import { LIMITS, type ColType, type PickResult, type ResultDef, type RowsResult, type CheckResult } from "./types";
+import { evalCond, getPath, parseDotPath, viewerValue, type CondEnv } from "./conditions";
+import { LIMITS, type Cond, type ColType, type PickResult, type ResultDef, type RowsResult, type CheckResult } from "./types";
 
 export type ShapeOutcome =
-  | { ok: true; body: { rows: Record<string, unknown>[] } | { result: Record<string, unknown> } | { ok: true }; stats?: { scanned: number; returned: number } }
+  | { ok: true; body: { rows: Record<string, unknown>[] } | { result: Record<string, unknown> } | { ok: true }; stats?: { scanned: number; returned: number }; compared?: Compared[] }
   | { ok: false; status: number; code: string; message: string };
+
+/** Debug output for the owner preview: one viewer comparison of one scanned row. */
+export interface Compared {
+  field: string;
+  row_value: string;
+  viewer_value: string;
+}
+const COMPARED_ROWS = 5;
+const COMPARED_CUT = 200;
+
+function cut(v: unknown): string {
+  const s = Array.isArray(v) ? v.join(", ") : v === null || v === undefined ? "" : typeof v === "object" ? "" : String(v);
+  return s.length > COMPARED_CUT ? s.slice(0, COMPARED_CUT) : s;
+}
+
+/** The leaves of a top-level where that compare a $field with a $viewer reference. */
+function viewerComparisons(where: Cond): { field: string; viewer: string }[] {
+  const leaves: Cond[] = "all" in where ? where.all : "any" in where ? where.any : [where];
+  const out: { field: string; viewer: string }[] = [];
+  for (const l of leaves) {
+    if (!("left" in l)) continue;
+    const sides = [l.left, l.right];
+    const f = sides.find((x) => x !== null && typeof x === "object" && !Array.isArray(x) && "$field" in x) as { $field: string } | undefined;
+    const v = sides.find((x) => x !== null && typeof x === "object" && !Array.isArray(x) && "$viewer" in x) as { $viewer: string } | undefined;
+    if (f && v) out.push({ field: f.$field, viewer: v.$viewer });
+  }
+  return out;
+}
 
 /** Fixed messages: nothing from the tool result is ever placed in one. */
 const fail = (code: string, message: string): ShapeOutcome => ({ ok: false, status: 502, code, message });
@@ -54,7 +82,8 @@ export function shapeResult(
   def: ResultDef,
   raw: unknown,
   env: ShapeEnv,
-  args: Record<string, unknown>
+  args: Record<string, unknown>,
+  opts: { explain?: boolean } = {}
 ): ShapeOutcome {
   if (failIfMatches(def, raw, env)) {
     return { ok: false, status: 502, code: "UPSTREAM_ERROR", message: "The integration returned an error." };
@@ -126,9 +155,18 @@ export function shapeResult(
 
   const maxRows = def.max_rows ?? LIMITS.maxRowsDefault;
   const out: Record<string, unknown>[] = [];
+  const compares = opts.explain && def.where ? viewerComparisons(def.where) : [];
+  const compared: Compared[] = [];
+  let seen = 0;
   for (const row of data) {
     const rec = toRecord(row);
     if (!rec) return SHAPE("The result did not have the expected shape.");
+    if (compares.length > 0 && seen < COMPARED_ROWS) {
+      for (const c of compares) {
+        compared.push({ field: c.field, row_value: cut(Object.hasOwn(rec, c.field) ? rec[c.field] : undefined), viewer_value: cut(viewerValue(env as CondEnv, c.viewer)) });
+      }
+    }
+    seen++;
     if (def.where) {
       const keep = evalCond(def.where, {
         ...env,
@@ -145,5 +183,5 @@ export function shapeResult(
     out.push(Object.fromEntries(sel));
     if (out.length > maxRows) return BIG("The result has too many rows.");
   }
-  return { ok: true, body: { rows: out }, stats: { scanned: data.length, returned: out.length } };
+  return { ok: true, body: { rows: out }, stats: { scanned: data.length, returned: out.length }, ...(opts.explain ? { compared } : {}) };
 }

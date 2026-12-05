@@ -639,7 +639,7 @@ describe("delegated access in the portal API", () => {
 
     const res = await enable();
     expect(res.statusCode).toBe(200);
-    expect(res.json()).toEqual({ visibility: "users", users: ["qa@example.com"], delegate_access: true, delegation_suspended: false });
+    expect(res.json()).toEqual({ visibility: "users", users: ["qa@example.com"], delegate_access: true, delegation_suspended: false, canary: { checked: [], unchecked: [] } });
     const s = (await getSpace("s1"))!;
     expect(s.accessMode).toBe("owner");
     expect(s.delegatedToolsHash).toBe(toolsHash(s.tools));

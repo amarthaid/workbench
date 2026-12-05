@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { effectOf } from "@a-workbench/shared";
 import { noteRequestAuth, currentAuditContext, runWithAuditContext } from "../audit/context";
 import { auditLogger } from "../audit/logger";
+import { db } from "../db";
 import { verifySession } from "../auth/session";
 import { getUserById } from "../auth/users";
 import { getToken } from "../auth/tokens";
@@ -27,6 +28,8 @@ import {
 import { executeDelegated, executeSingle } from "../mcp/meta-tools";
 import { buildViewerIdentity, identityStale } from "../identity/viewer";
 import { precheckAction, runAction } from "./actions/run";
+import { runCanary, type CanaryReport } from "./actions/canary";
+import { normaliseEmail } from "../identity/viewer";
 import { referencesIdentityAttributes } from "./actions/refs";
 import { validateSpaceActions } from "./actions/wiring";
 import type { ActionDef, Executor } from "./actions/types";
@@ -110,6 +113,8 @@ interface ErrorBody {
   // Space actions: the action asked for, and the parameter an INVALID_PARAMS names.
   action?: string;
   param?: string;
+  // CANARY_FAILED: the actions that returned rows for a viewer who does not exist.
+  actions?: Array<{ action: string; rows: number }>;
 }
 
 function fail(reply: FastifyReply, status: number, body: ErrorBody) {
@@ -810,6 +815,21 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           }
           pins = resolved.pins;
         }
+        // The canary: every query-scoped read action runs once as a viewer who
+        // does not exist, on the owner's own access. Rows mean the query does not
+        // restrict to the viewer. Runs after every other check and before the write.
+        let canary: Pick<CanaryReport, "checked" | "unchecked"> | undefined;
+        if (reconfirm) {
+          const report = await runCanary(space, viewer.userId);
+          if (report.failed.length > 0) {
+            return fail(reply, 409, {
+              code: "CANARY_FAILED",
+              message: `These actions returned rows for a viewer who does not exist: ${report.failed.map((f) => f.action).join(", ")}. Their query does not restrict rows to the viewer.`,
+              actions: report.failed,
+            });
+          }
+          canary = { checked: report.checked, unchecked: report.unchecked };
+        }
         if (visibility !== space.visibility || reconfirm || modeOff || forcedOff) {
           const updated = await updateSpaceMeta(space.name, viewer.userId, {
             visibility,
@@ -856,6 +876,8 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           ...(current.accessMode === "owner" && !(await can(viewer.userId, "spaces.delegate_access"))
             ? { delegation_blocked: "no_permission" as const }
             : {}),
+          // A double submit (nothing to confirm) runs no canary and answers the same shape.
+          ...(delegate === true ? { canary: canary ?? { checked: [], unchecked: [] } } : {}),
         };
       });
 
@@ -1233,6 +1255,77 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           tool: toolName,
           ...ctxExtra,
         });
+      });
+
+      // Owner-only preview: run a read action with the owner's own access and
+      // the identity of an existing user, and show what the viewer would get
+      // plus what the filter compared. Never returned by the public route.
+      scope.post<{ Params: { name: string } }>("/:name/actions/preview", async (request, reply) => {
+        const viewer = viewerOf(request);
+        const body = (request.body && typeof request.body === "object" && !Array.isArray(request.body) ? request.body : {}) as Record<string, unknown>;
+        const space = await openable(request.params.name, viewer);
+        if (!space) return notFound(reply);
+        if (space.ownerId !== viewer.userId) {
+          return fail(reply, 403, { code: "FORBIDDEN", message: "Only the owner can preview actions." });
+        }
+        if (typeof body.action !== "string" || typeof body.as !== "string" || (body.params !== undefined && (body.params === null || typeof body.params !== "object" || Array.isArray(body.params)))) {
+          return fail(reply, 400, { code: "INVALID_ARGS", message: "action and as must be strings, params an object." });
+        }
+        const actionName = body.action;
+        const email = normaliseEmail(body.as);
+        const target = email ? await db.get<{ id: string }>("SELECT id FROM users WHERE lower(trim(email)) = ?", [email]) : undefined;
+        if (!target) return fail(reply, 404, { code: "USER_NOT_FOUND", message: "No user has that email." });
+        const def: ActionDef | undefined =
+          space.actions && Object.prototype.hasOwnProperty.call(space.actions, actionName) ? space.actions[actionName] : undefined;
+        if (!def) return fail(reply, 404, { code: "ACTION_NOT_FOUND", message: "This Space has no action with that name.", action: actionName });
+        const toolName = def.steps[0].tool;
+        const tool = registry.getTool(toolName);
+        if (!tool || !registry.getIntegration(tool.integration) || isInternal(tool)) {
+          return fail(reply, 404, { code: "TOOL_UNAVAILABLE", message: `${toolName} is not available.`, tool: toolName, action: actionName });
+        }
+        if (effectOf(tool) !== "read") {
+          return fail(reply, 400, { code: "PREVIEW_READ_ONLY", message: "Preview runs read actions only.", action: actionName });
+        }
+        const limited = viewerRateRefusal(reply, viewer.userId, space, tool.integration, toolName, { action: actionName });
+        if (limited) return limited;
+        const identity = await buildViewerIdentity(target.id);
+        if (!identity) return fail(reply, 404, { code: "USER_NOT_FOUND", message: "No user has that email." });
+
+        const ownerAccount = await viewerAccountOrRefusal(reply, viewer.userId, tool.integration, toolName, { action: actionName });
+        if ("reply" in ownerAccount) return ownerAccount.reply;
+        const params = body.params === undefined ? {} : body.params;
+        const paramsForAudit = params as Record<string, unknown>;
+        const execute: Executor = (name, args) =>
+          runWithAuditContext(
+            { ...(currentAuditContext() ?? {}), client_name: `space:${space.name}`, space_action: `${actionName} (preview)` },
+            () =>
+              executeSingle(viewer.userId, name, args, new Map(), {
+                ...(ownerAccount.account !== undefined ? { account: ownerAccount.account } : {}),
+                strictHttp: true,
+                auditArgs: paramsForAudit,
+              })
+          );
+        const outcome = await runAction(def, { viewer: identity, params, tool, execute, explain: def.scope === "result" });
+        try {
+          await auditLogger.log({
+            user_id: viewer.userId,
+            integration: "spaces",
+            tool: `space.action.preview \u2192 ${space.name}/${actionName} as ${identity.email ?? target.id}`,
+            action: "SPACE_ACTION_PREVIEW",
+            success: outcome.ok,
+            ...(outcome.ok ? {} : { error: outcome.code }),
+          });
+        } catch (e) {
+          console.error(`[spaces] audit of preview failed: space=${space.name}: ` + (e instanceof Error ? e.message : String(e)));
+        }
+        return {
+          outcome: outcome.ok
+            ? { ok: true, body: outcome.body }
+            : { ok: false, code: outcome.code, message: outcome.message, ...(outcome.param !== undefined ? { param: outcome.param } : {}) },
+          ...(outcome.ok && outcome.stats ? { stats: outcome.stats } : {}),
+          ...(outcome.ok && outcome.compared ? { compared: outcome.compared } : {}),
+          viewer: { email: identity.email, groups: identity.groups, attrs: identity.attrs },
+        };
       });
 
       // ---- per-viewer KV: access and consent required ----

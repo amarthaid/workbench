@@ -54,7 +54,7 @@ export interface CondEnv {
 
 type Tri = boolean | null; // null: unknown (a missing or unusable operand)
 
-function viewerValue(env: CondEnv, path: string): unknown {
+export function viewerValue(env: CondEnv, path: string): unknown {
   switch (path) {
     case "id":
       return env.viewer.id;

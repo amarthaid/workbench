@@ -145,7 +145,7 @@ export type ActionBody =
   | { result: Record<string, unknown> }
   | { ok: true };
 export type ActionOutcome =
-  | { ok: true; body: ActionBody; stats?: { scanned: number; returned: number } }
+  | { ok: true; body: ActionBody; stats?: { scanned: number; returned: number }; compared?: { field: string; row_value: string; viewer_value: string }[] }
   | { ok: false; status: number; code: string; message: string; param?: string };
 
 // ---- limits ----
