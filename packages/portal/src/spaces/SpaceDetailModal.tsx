@@ -34,7 +34,8 @@ export function SpaceDetailModal({ space, onClose, onToggleFavorite, onDetailsSa
   const detail = useQuery({ queryKey: ["space", space.name], queryFn: () => fetchSpace(space.name) });
   const allTools = detail.data?.tools ?? [];
   // A Space with actions is described by them; the raw tools are what they run.
-  const hasActions = detail.data?.has_actions === true;
+  const isStatic = detail.data?.static === true;
+  const hasActions = !isStatic && detail.data?.has_actions === true;
   const opened = space.mine && space.viewers_30d !== undefined ? space.viewers_30d : null;
 
   return (
@@ -134,7 +135,7 @@ export function SpaceDetailModal({ space, onClose, onToggleFavorite, onDetailsSa
           ) : detail.isError ? (
             <p className="space-muted">Could not load the tools.</p>
           ) : allTools.length === 0 ? (
-            <p className="space-muted">This Space uses no tools.</p>
+            <p className="space-muted">{isStatic ? "No tools" : "This Space uses no tools."}</p>
           ) : (
             <ToolsAccordion tools={allTools} />
           )}

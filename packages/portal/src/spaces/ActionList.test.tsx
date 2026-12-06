@@ -62,4 +62,9 @@ describe("SpaceCapabilities", () => {
     render(<SpaceCapabilities tools={[]} actions={[]} hasActions />);
     expect(screen.getByText("This Space declares no actions.")).toBeInTheDocument();
   });
+
+  it("shows the static empty state", () => {
+    render(<SpaceCapabilities tools={[]} isStatic />);
+    expect(screen.getByText("This Space uses no tools. It cannot read or change anything in your apps.")).toBeInTheDocument();
+  });
 });

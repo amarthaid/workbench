@@ -290,3 +290,12 @@ describe("SpaceDetailModal actions", () => {
     expect(screen.queryByRole("region", { name: "Actions" })).toBeNull();
   });
 });
+
+describe("SpaceDetailModal static Space", () => {
+  it("says No tools in the tool list place", async () => {
+    vi.mocked(fetchSpace).mockResolvedValue({ tools: [], users: [], static: true, has_actions: true, actions: [] } as any);
+    open(space());
+    expect(await screen.findByText("No tools")).toBeInTheDocument();
+    expect(screen.queryByText("This Space declares no actions.")).toBeNull();
+  });
+});

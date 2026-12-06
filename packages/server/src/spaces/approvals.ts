@@ -4,7 +4,7 @@ import { auditLogger } from "../audit/logger";
 import { db } from "../db";
 import { registry, type PluginTool } from "../plugins/registry";
 import { isInternalIntegration } from "../plugins/internal-names";
-import { consentHash, getConsentRow, getSpace, type Space } from "./store";
+import { consentHash, getConsentRow, getSpace, isStaticSpace, type Space } from "./store";
 
 // Per-tool approval modes for Spaces. See
 // docs/internal/superpowers/specs/2026-11-27-space-tool-approvals-design.md.
@@ -242,8 +242,11 @@ export function isElevated(space: Space, viewerId: string, rows: ApprovalRows): 
  * loosening adds a tool and asks again. An elevated person (see isElevated)
  * must also have approved the Space as it is now: any change to the Space
  * (a page upload, a tool list change) since their approval asks again.
+ * A static Space (no tools, no actions) has nothing to approve: always consented,
+ * and no row is read or written.
  */
 export async function checkConsent(space: Space, viewerId: string, rows: ApprovalRows): Promise<ConsentCheck> {
+  if (isStaticSpace(space)) return { consented: true };
   const row = await getConsentRow(space.name, viewerId);
   if (!row) return { consented: false };
   if (row.hash !== consentHash(space, viewerId)) return { consented: false, reason: "tools" };

@@ -122,6 +122,8 @@ export interface SpaceDetail {
   tools: SpaceTool[];
   /** True when the page declares actions: it then reaches tools only through them. */
   has_actions?: boolean;
+  /** True for a Space with no tools and no actions: nothing to approve, so it opens without the approval screen. */
+  static?: boolean;
   actions?: SpaceAction[];
   consented: boolean;
   /** What approving this screen approves; sent back with the approval. */
