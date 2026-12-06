@@ -132,6 +132,15 @@ export function spaceContractHash(space: Pick<Space, "tools" | "actions">): stri
   return space.actions ? contractHash(space.tools, space.actions) : toolsHash(space.tools);
 }
 
+/**
+ * A static Space declares no tools and no actions: there is nothing for a
+ * viewer to approve, so it needs no consent. A Space whose actions column is
+ * corrupt (decoded to {}) is static only when its tool list is empty too.
+ */
+export function isStaticSpace(space: Pick<Space, "tools" | "actions">): boolean {
+  return space.tools.length === 0 && (!space.actions || Object.keys(space.actions).length === 0);
+}
+
 /** The stored form of actions: canonical JSON (stable key order) or null. */
 export function encodeActions(actions: Actions | null | undefined): string | null {
   return actions ? canonicalJson(actions) : null;

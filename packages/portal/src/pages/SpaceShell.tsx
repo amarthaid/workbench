@@ -460,18 +460,20 @@ function SpaceRunner({
                     Sharing
                   </button>
                 )}
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="space-menu-item"
-                  disabled={revoking}
-                  onClick={() => {
-                    setMenuOpen(false);
-                    onRevoke();
-                  }}
-                >
-                  Revoke access
-                </button>
+                {!space.static && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="space-menu-item"
+                    disabled={revoking}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onRevoke();
+                    }}
+                  >
+                    Revoke access
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -572,6 +574,7 @@ function SpaceRunner({
           tools={space.tools}
           actions={space.actions}
           hasActions={space.has_actions}
+          isStatic={space.static}
           hideConnection={runsAsOwner(space)}
           approvals={runsAsOwner(space) ? undefined : draft}
           onApprovalChange={runsAsOwner(space) ? undefined : (change) => setDraft((prev) => ({ ...prev, ...change }))}
@@ -611,7 +614,7 @@ export default function SpaceShell() {
 
   // On the consent page, coming back from connecting in another tab re-checks
   // which integrations are connected. The running Space does not need this.
-  const awaitingConsent = !!data && !data.consented;
+  const awaitingConsent = !!data && !data.consented && !data.static;
   useEffect(() => {
     if (!awaitingConsent) return;
     const onFocus = () => void refetch();
@@ -729,7 +732,7 @@ export default function SpaceShell() {
     );
   }
 
-  if (!data.consented) {
+  if (!data.consented && !data.static) {
     return (
       <ConsentScreen
         // A new consent_hash is a different screen: local choices made on the

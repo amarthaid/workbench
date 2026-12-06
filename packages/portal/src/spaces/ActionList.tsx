@@ -158,16 +158,22 @@ export function SpaceCapabilities({
   tools,
   actions,
   hasActions,
+  isStatic,
   ...rest
 }: {
   tools: SpaceTool[];
   actions?: SpaceAction[];
   hasActions?: boolean;
+  /** A static Space (no tools, no actions): there is nothing to list. */
+  isStatic?: boolean;
   connectHref?: (integration: string) => string;
   hideConnection?: boolean;
   approvals?: Record<string, Mode>;
   onApprovalChange?: (change: Record<string, Mode>) => void;
 }) {
+  if (isStatic) {
+    return <p className="space-muted">This Space uses no tools. It cannot read or change anything in your apps.</p>;
+  }
   if (!hasActions) return <SpaceToolList tools={tools} {...rest} />;
   const used = new Set((actions ?? []).map((a) => a.tool));
   const others = tools.filter((t) => !used.has(t.name));

@@ -58,6 +58,7 @@ import {
   recordOpen,
   revokeConsent,
   deleteSpace,
+  isStaticSpace,
   setFavorite,
   spaceContractHash,
   userSpaceStates,
@@ -587,6 +588,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           updatedAt: space.updatedAt,
           tools,
           has_actions: space.actions !== null,
+          static: isStaticSpace(space),
           actions,
           consented: consent.consented,
           ...(consent.reason ? { reconsent_reason: consent.reason } : {}),
@@ -968,6 +970,9 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const viewer = viewerOf(request);
         const space = await openable(request.params.name, viewer);
         if (!space) return notFound(reply);
+        // A static Space has nothing to approve: succeed without a row, and
+        // without checking the hash (the portal never sends one).
+        if (isStaticSpace(space)) return { ok: true };
         const shown = (request.body as { consent_hash?: unknown } | undefined)?.consent_hash;
         // One policy read: the set the shown hash is checked against is the
         // set that is granted, so a change after this read is never recorded

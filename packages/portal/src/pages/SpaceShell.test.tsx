@@ -921,6 +921,37 @@ describe("SpaceShell", () => {
       expect(within(dialog).getByText("github_merge_pr")).toBeInTheDocument();
     });
 
+    describe("static Space", () => {
+      const staticSpace = (over: Partial<SpaceDetail> = {}) =>
+        space({ static: true, tools: [], consent_hash: "h0", ...over });
+
+      it("mounts the frame directly, never shows the consent screen and never grants consent", async () => {
+        vi.mocked(fetchSpace).mockResolvedValue(staticSpace());
+        renderShell();
+        await frame();
+        expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+        expect(grantSpaceConsent).not.toHaveBeenCalled();
+      });
+
+      it("mounts the frame even if consented were false", async () => {
+        vi.mocked(fetchSpace).mockResolvedValue(staticSpace({ consented: false }));
+        renderShell();
+        await frame();
+        expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+      });
+
+      it("View tools shows the empty state and there is no Revoke access", async () => {
+        vi.mocked(fetchSpace).mockResolvedValue(staticSpace());
+        renderShell();
+        await frame();
+        fireEvent.click(screen.getByRole("button", { name: "Menu" }));
+        expect(screen.queryByRole("menuitem", { name: "Revoke access" })).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole("menuitem", { name: "View tools" }));
+        const dialog = await screen.findByRole("dialog");
+        expect(within(dialog).getByText("This Space uses no tools. It cannot read or change anything in your apps.")).toBeInTheDocument();
+      });
+    });
+
     it("Revoke access deletes consent and returns to the consent screen", async () => {
       renderShell();
       await frame();
