@@ -85,11 +85,18 @@ error, this one included, into **400** with the error message in the body.
 stays up for the session's other tabs, and the profile stays claimed. Nothing an agent
 can call ends the process.
 
-The release path is the idle reaper: after `BROWSER_SESSION_TTL_SECONDS` (default 300)
-with no activity, checked every 30 seconds, the process is killed and the claim drops.
-The profile survives. `POST /api/browser-session/reset` wipes the profile, but only once
-it is unclaimed — it returns **409** while a session is warm, so wait out the reaper
-first.
+The idle reaper checks the browser's last recorded activity every 30 seconds. After
+`BROWSER_SESSION_TTL_SECONDS` (default 300), it closes Chromium and releases the claim.
+The profile survives. `POST /api/browser-session/reset` wipes an unclaimed profile and
+returns **409** while a session is warm.
+
+The Live View event stream has its own keepalive. Its periodic comments keep the HTTP
+stream open. Chromium can still reach its idle timeout while the view is attached.
+When it does, open a fresh view to start Chromium with the saved profile.
+
+If a workflow also opens a hosted Chrome directly, check that runtime's status
+separately at the end of the job. A connected CDP or desktop client keeps a
+Cloudbrowser instance running between commands. [Cloudbrowser automatic pause](https://cloudbrowser.tv/docs/browsers#auto-pause)
 
 ## Cookie domain scoping
 
