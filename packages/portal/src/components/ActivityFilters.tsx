@@ -136,8 +136,8 @@ export interface ActivityFiltersProps {
   integrations: { name: string; label: string }[];
   /** The Space field, usually a SpaceCombobox. */
   spaceField: (slot: FieldSlot) => ReactNode;
-  /** The Person (personal page) or User (admin page) field. */
-  partyField: { kind: "person" | "user"; render: (slot: FieldSlot) => ReactNode };
+  /** The Person (personal page) or User (admin page) field. Omit it when the page is already about one person. */
+  partyField?: { kind: "person" | "user"; render: (slot: FieldSlot) => ReactNode };
   /** Clock for the range, injectable for tests. Unix seconds. */
   now?: () => number;
 }
@@ -162,7 +162,7 @@ export function ActivityFilters({ value, onChange, integrations, spaceField, par
   const firstRef = useRef<HTMLSelectElement>(null);
 
   const active = countActiveFilters(value);
-  const party = partyField.kind;
+  const party = partyField?.kind;
 
   function openPopover() {
     setDraft(toDraft(value));
@@ -330,10 +330,12 @@ export function ActivityFilters({ value, onChange, integrations, spaceField, par
                   <label className="af-lab" htmlFor={`${uid}-space`}>Space</label>
                   {spaceField(slot("space"))}
                 </div>
-                <div className="af-field">
-                  <label className="af-lab" htmlFor={`${uid}-${party}`}>{party === "person" ? "Person" : "User"}</label>
-                  {partyField.render(slot(party))}
-                </div>
+                {partyField && party && (
+                  <div className="af-field">
+                    <label className="af-lab" htmlFor={`${uid}-${party}`}>{party === "person" ? "Person" : "User"}</label>
+                    {partyField.render(slot(party))}
+                  </div>
+                )}
                 <div className="af-field">
                   <label className="af-lab" htmlFor={`${uid}-auth`}>Credential</label>
                   <Select id={`${uid}-auth`} value={draft.auth} onChange={(e) => setField("auth", e.target.value as ActivityAuth | "")}>

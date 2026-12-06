@@ -12,6 +12,7 @@ import { Box } from "../ui/Box";
 import { Button } from "../ui/Button";
 import { EmptyState } from "../ui/EmptyState";
 import { ADMIN_STALE_MS, CardBody } from "./CardBody";
+import { userPath } from "./user/tabs";
 
 export const APPROVALS_KEY = ["admin", "approvals"] as const;
 const PAGE = 25;
@@ -107,6 +108,7 @@ export default function ApprovalsTab() {
                 <ApprovalRow
                   key={item.id}
                   who={item.requester_email}
+                  whoHref={userPath(item.requester_id)}
                   createdAt={item.created_at}
                   message={item.message}
                   busy={decide.isPending}

@@ -14,6 +14,8 @@ export type ApprovalStatus = "pending" | "approved" | "rejected" | "cancelled";
 export interface AdminApproval {
   id: string;
   kind: "account.activate";
+  /** The user the request is for, so the row can link to their page. */
+  requester_id: string;
   requester_email: string;
   message: string | null;
   /** Unix seconds. */

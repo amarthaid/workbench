@@ -49,16 +49,36 @@ The **Overview** tab holds:
 
 ## Managing users
 
-The **Users** tab lists every user with their connection and custom-app counts, last activity, whether they have an API key, and whether they are disabled. The search box filters by email as you type (case-insensitive, matching anywhere in the address). The list is capped at 500 users, and search covers only those; the tab says so when the list was cut off.
+The **Users** tab lists every user with their connection and custom-app counts, last activity, whether they have an API key, and their status. The search box filters by email as you type (case-insensitive, matching anywhere in the address), and the view switch shows active and disabled users, pending sign-ups, or all. Both are kept in the address (`/admin/users?q=...&show=...`), so a link or a reload keeps them. The list is capped at 500 users, and search covers only those; the tab says so when the list was cut off.
 
+Click a row, or the email in it, to open that person's page at `/admin/users/<id>`. The **Users** link at the top of the page goes back to the list with the same search and view.
+
+### One user's page
+
+The header shows the email, the status, when they joined and when they were last active, and holds the account actions:
+
+- **Approve** (a pending sign-up) or **Enable** (a disabled user) activates the account, with no confirmation. Approving closes the open request in **Approvals**.
 - **Disable** signs the user out of the portal and stops every credential: their API key, OAuth logins and refresh tokens, and new SSO sign-ins. Their connections, vault and files are kept, so **Enable** restores the account. Disabling asks for confirmation.
-- **Revoke key** clears the user's API key; agents using it stop working until they create a new one.
+- **Revoke API key** clears the user's API key; agents using it stop working until they create a new one. It asks for confirmation and is offered only when the user has a key.
 - You cannot disable yourself or any email on `ADMIN_EMAILS`. Admins are managed by that variable, not here, and this also stops an admin locking everyone out.
 - Every action is written to the audit log with your account as the actor.
 
+Six sub-tabs sit under the header, each with its own address:
+
+| Tab | Shows |
+|---|---|
+| **Overview** | Counts (connections, custom apps, Spaces owned, delegated Spaces, API key) and the account: id, email, sign-in provider (Google or Keycloak, when known), joined, last active and the last identity sync |
+| **Permissions** | The per-capability choices described [below](#per-user-permissions) |
+| **Identity** | Their groups and attributes, described under [Identity: groups and attributes](#identity-groups-and-attributes) |
+| **Activity** | The tool calls made by this user, with the same filters as the instance Activity tab except the user filter. The second column is **Origin** (where the request came from) in place of the user |
+| **Connections** | One row per connection with its app, **Connected** or **Needs reconnect**, and the date. It never shows the remote account's name, label or id, and nothing from the tokens or cookies. Custom apps that connect with OAuth show a **Custom app** chip |
+| **Spaces** | The Spaces they own, newest first, with who can open each one and whether delegated access is on or paused. A title opens the Space. The list stops at 200 and says so |
+
+A tab that cannot be loaded shows an error with **Try again**, never an empty list. "Needs reconnect" uses the same rule as the Connections overview card: the access token has expired and there is no refresh token to renew it.
+
 ### Per-user permissions
 
-**Permissions** on a user's row opens their per-user permissions. Each capability shows its default and offers two choices: the opposite of the default (**Allow** for a capability that is off by default) or **Default**. When an admin set it, the row says who and when ("Granted by admin@example.com, 26 Nov").
+The **Permissions** tab on a user's page holds their per-user permissions. Each capability shows its default and offers two choices: the opposite of the default (**Allow** for a capability that is off by default) or **Default**. When an admin set it, the row says who and when ("Granted by admin@example.com, 26 Nov").
 
 | Capability | Default | What it allows |
 |---|---|---|
@@ -78,6 +98,16 @@ The same, over the admin API (portal session of an admin only, like every `/api/
 | `DELETE /api/admin/users/:id/permissions/:capability` | Back to the default |
 
 An unknown capability is 400 `unknown_capability`, an unknown user 404 `user_not_found`. Each change is audited as `ADMIN_PERMISSION_SET` or `ADMIN_PERMISSION_CLEAR` with your account as the actor.
+
+The per-user page reads three more routes (portal session of an admin only; read-only, nothing is audited; an unknown user is 404 `user_not_found`):
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/admin/users/:id` | The same fields as a row of `GET /api/admin/users` (`id`, `email`, `created_at`, `disabled_at`, `status`, `has_api_key`, `connection_count`, `custom_app_count`, `last_activity`) plus `spaces_owned`, `delegated_spaces` (Spaces with delegated access on, paused ones included), `provider` (`google`, `keycloak` or `null`; Keycloak wins when both are linked, and the subject id is never returned) and `identity_synced_at` (epoch milliseconds or `null`) |
+| `GET /api/admin/users/:id/connections` | `{ connections: [{ integration, integration_name, kind, status, connected_at }] }`; `kind` is `integration` or `custom_app`, `status` is `connected` or `needs_reconnect`, `connected_at` Unix seconds, sorted by app name. One row per stored connection (several for one app with multiple accounts); no labels, remote ids, scopes, expiry or custom-app URLs. Custom apps that connect with OAuth are listed (`integration` is `custom:<id>`); a custom app that uses static headers keeps its key on the app and has no connection, so it is only in `custom_app_count` |
+| `GET /api/admin/users/:id/spaces` | `{ spaces: [{ name, title, visibility, delegate_access, delegation_suspended, updated_at }], truncated }` for the Spaces the user owns, newest first, at most 200 (`truncated` is true when there are more); `delegate_access` is the stored setting, `delegation_suspended` true when delegated access is on but not in effect now (owner disabled, permission not granted, no actions, tools or actions changed since confirmation, or a pinned account changed), `updated_at` epoch milliseconds |
+
+On the Approvals list, `GET /api/admin/approvals` items now carry `requester_id`, so a row can link to the user's page.
 
 ## Identity: groups and attributes
 
@@ -120,7 +150,7 @@ See [Portal SSO](portal-sso.md) for the client itself.
 
 ### Setting values by hand
 
-On **Admin > Users**, **Identity** on a user's row shows their groups and attributes with a source label. Provider values are read only. Admin values are editable: a list of groups and a value for each declared attribute. Saving replaces that user's admin-sourced groups and attributes.
+On **Admin > Users**, the **Identity** tab of a user's page shows their groups and attributes with a source label. Provider values are read only. Admin values are editable: a list of groups and a value for each declared attribute. Saving replaces that user's admin-sourced groups and attributes.
 
 An admin value wins over a provider value for the same attribute. Groups never merge: a provider group is `idp:sales`, an admin group is `wb:sales`, and an action compares against the prefix it means. Admin values are read on every call, so a change or a removal applies on the person's next call, with no sign-in needed.
 
@@ -153,8 +183,9 @@ the portal, an API key, an agent connection or any OAuth grant.
 Pending accounts appear under **Admin, Approvals** with a count. **Approve**
 activates the account; **Reject** keeps it blocked and can carry a note. A
 rejected person can ask again 24 hours after their last request. **Disable** on
-the Users tab is the permanent no. Approving from the Users tab (the **Approve**
-button on a pending row) does the same thing.
+the Users tab is the permanent no. Approving from the user's page (the **Approve**
+button in its header, reached from the Users tab or by clicking the email in
+**Approvals**) does the same thing.
 
 Admins (anyone on `ADMIN_EMAILS`) are never held, so there is always someone who
 can approve. Turning the setting on does not change existing accounts.

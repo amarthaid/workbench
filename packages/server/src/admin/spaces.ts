@@ -1,5 +1,6 @@
 import { db } from "../db";
-import { favoriteCounts, openersOf } from "../spaces/store";
+import { favoriteCounts, listOwnedSpaces, openersOf, type Visibility } from "../spaces/store";
+import { delegationFor } from "../spaces/delegation";
 
 export const SPACE_SEARCH_MAX = 20;
 export const SPACE_SEARCH_Q_MIN = 2;
@@ -189,4 +190,41 @@ export async function listAdminSpaces(
   });
   const last = spaces[spaces.length - 1];
   return { ok: true, spaces, has_more: hasMore, next_cursor: hasMore && last ? encodeCursor(last.updated_at, last.name) : null };
+}
+
+export const USER_SPACES_MAX = 200;
+
+export interface UserSpaceRow {
+  name: string;
+  title: string;
+  visibility: Visibility;
+  /** The stored mode: the owner turned delegated access on. */
+  delegate_access: boolean;
+  delegation_suspended: boolean;
+  /** Epoch ms. */
+  updated_at: number;
+}
+
+/**
+ * The Spaces a user owns, newest first, capped. `delegation_suspended` is true
+ * for a Space with delegated access on that is not in effect now, for any
+ * reason delegationFor knows (owner disabled, permission revoked, no actions,
+ * tools or actions changed since confirmation, pinned account changed). A
+ * Space without delegated access is always false.
+ */
+export async function listUserSpaces(ownerId: string): Promise<{ spaces: UserSpaceRow[]; truncated: boolean }> {
+  const owned = await listOwnedSpaces(ownerId);
+  const page = owned.slice(0, USER_SPACES_MAX);
+  const spaces: UserSpaceRow[] = [];
+  for (const s of page) {
+    spaces.push({
+      name: s.name,
+      title: s.title,
+      visibility: s.visibility,
+      delegate_access: s.accessMode === "owner",
+      delegation_suspended: s.accessMode === "owner" && (await delegationFor(s)).mode !== "owner",
+      updated_at: s.updatedAt,
+    });
+  }
+  return { spaces, truncated: owned.length > USER_SPACES_MAX };
 }

@@ -98,7 +98,7 @@ function AttributeEditor({
 export function IdentityPanel({ user, label }: { user: AdminUser; label: string }) {
   const qc = useQueryClient();
   const queryKey = ["admin", "users", user.id, "identity"];
-  const { data, isLoading, isError } = useQuery({ queryKey, queryFn: () => getUserIdentity(user.id) });
+  const { data, isLoading, isError, refetch } = useQuery({ queryKey, queryFn: () => getUserIdentity(user.id) });
   const [draft, setDraft] = useState<Draft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
@@ -143,7 +143,7 @@ export function IdentityPanel({ user, label }: { user: AdminUser; label: string 
   return (
     <div className="wb-identity-panel" id={`identity-${user.id}`}>
       <Box title="From sign-in" action={data ? syncedLabel(data.synced_at) : undefined}>
-        <CardBody isLoading={isLoading} isError={isError} label="identity">
+        <CardBody isLoading={isLoading} isError={isError} label="identity" skeleton onRetry={() => void refetch()}>
           <div className="wb-identity-block">
             <span className="wb-identity-sub">Groups</span>
             {providerGroups.length === 0 ? (
