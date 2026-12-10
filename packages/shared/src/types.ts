@@ -252,6 +252,8 @@ export interface Connection {
 }
 
 export interface AuditEvent {
+  /** Unique per event, set by the audit logger. What a consumer de-duplicates on. */
+  event_id?: string;
   user_id: string;
   integration?: string;
   tool?: string;

@@ -24,6 +24,7 @@ import { registerVaultRoutes } from "./vault/routes";
 import { startRecentReaper } from "./vault/recent";
 import { startAppScheduler, startSchedulerWatch } from "./scheduler";
 import type { Scheduler } from "./scheduler/runner";
+import type { AuditConsumer } from "./audit/consumer";
 import { loadPlugins } from "./plugins/loader";
 import { registry } from "./plugins/registry";
 import { isIntegrationDisabled, loadSettings, startSettingsPoll } from "./settings/instance-settings";
@@ -40,7 +41,7 @@ import "./telemetry/tracing";
 import { recordHttpRequest } from "./telemetry/http-metrics";
 import { browserHostLeaseFailures } from "./telemetry/metrics";
 import { registerMetricsRoute, startMetricsListener } from "./telemetry/metrics-route";
-import { flushAuditDestinations } from "./audit/destinations";
+import { flushAuditDestinations, startConfiguredAuditConsumer } from "./audit/destinations";
 import { flushNotifications, logNotificationsStatusOnce } from "./notifications";
 import { installAuditContext } from "./audit/context";
 import { trustProxyOption } from "./trust-proxy";
@@ -51,6 +52,7 @@ import type { FastifyInstance } from "fastify";
 // has no HTTP to drain.
 let liveApp: FastifyInstance | null = null;
 let appScheduler: Scheduler | null = null;
+let auditConsumer: AuditConsumer | null = null;
 // This process's liveness lease on the shared profiles volume. Other hosts
 // read it to tell a live chromium lock from a dead one; see
 // auth/profile-lease.ts.
@@ -150,6 +152,8 @@ async function main() {
   // one only complains if nobody does.
   if (config.SCHEDULER_MODE === "inline") appScheduler = startAppScheduler();
   else startSchedulerWatch();
+  // The audit writer, when it was asked to run here and not in the worker.
+  if (config.AUDIT_CONSUMER_MODE === "inline") auditConsumer = startConfiguredAuditConsumer();
 
   registerRobots(app);
 
@@ -221,6 +225,7 @@ function registerShutdown() {
       console.log(`[shutdown] ${signal} received, draining (deadline ${budget}ms)`);
       stopReleaseWatcher();
       void appScheduler?.stop();
+      void auditConsumer?.stop();
       void runShutdown(
         buildShutdownSteps(
           {

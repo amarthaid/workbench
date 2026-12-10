@@ -12,6 +12,7 @@ const info = {
   cluster_enabled: false,
   audit_log_dest: "db",
   audit_stored: true,
+  audit_writer: "inline",
   user_count: 3,
   admin_count: 1,
   scheduler_mode: "worker",
@@ -33,6 +34,12 @@ describe("InstanceCard", () => {
     expect(rows).toEqual(
       expect.arrayContaining(["Version0.30.0", "Databasepostgres", "ClusterOff", "Audit logdb", "Users3", "Allowlisted admins1"])
     );
+  });
+
+  it("says when the audit log is written by the Kafka consumer", async () => {
+    api.fetchAdminInstance.mockResolvedValue({ ...info, audit_log_dest: "db,kafka", audit_writer: "consumer" });
+    renderWithClient(<InstanceCard />);
+    expect(await screen.findByText("db,kafka (written by the Kafka consumer)")).toBeInTheDocument();
   });
 
   it("says when audit events are not stored in the database", async () => {

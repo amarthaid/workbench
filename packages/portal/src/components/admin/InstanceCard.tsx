@@ -13,6 +13,12 @@ function schedulerLabel(mode: "worker" | "inline", age: number | null): string {
   return `${where}, running`;
 }
 
+function auditLabel(d: { audit_stored: boolean; audit_log_dest: string; audit_writer: "inline" | "consumer" }): string {
+  if (!d.audit_stored) return `${d.audit_log_dest} (not in database)`;
+  // Through Kafka, rows appear once the consumer has stored them.
+  return d.audit_writer === "consumer" ? `${d.audit_log_dest} (written by the Kafka consumer)` : d.audit_log_dest;
+}
+
 export default function InstanceCard() {
   const { data, isLoading, isError } = useQuery({
     queryKey: ["admin", "instance"],
@@ -25,7 +31,7 @@ export default function InstanceCard() {
         ["Database", data.db_backend],
         ["Cluster", data.cluster_enabled ? "On" : "Off"],
         ["Scheduler", schedulerLabel(data.scheduler_mode, data.scheduler_last_run_seconds)],
-        ["Audit log", data.audit_stored ? data.audit_log_dest : `${data.audit_log_dest} (not in database)`],
+        ["Audit log", auditLabel(data)],
         ["Users", data.user_count],
         // The allowlist's length, not a count of users who have admin sessions.
         ["Allowlisted admins", data.admin_count],

@@ -69,7 +69,16 @@ export const configSchema = z.object({
   // default 1 MB message limit (message.max.bytes).
   AUDIT_PAYLOAD_ARGS_MAX_BYTES: z.coerce.number().int().min(256).max(262_144).default(8192),
   AUDIT_PAYLOAD_RESULT_MAX_BYTES: z.coerce.number().int().min(256).max(262_144).default(8192),
-  // Kafka copy of the audit log (only read when AUDIT_LOG_DEST lists kafka).
+  // The audit log through Kafka (only read when AUDIT_LOG_DEST lists kafka):
+  // the server publishes and waits for the broker, a consumer writes the
+  // database (src/audit/kafka.ts, src/audit/consumer.ts).
+  // Where that consumer runs. `worker`: in the worker process. `inline`: in
+  // the server processes. Any number may run; they share one consumer group.
+  AUDIT_CONSUMER_MODE: z.enum(["worker", "inline"]).default("worker"),
+  AUDIT_LOG_KAFKA_GROUP_ID: z.string().min(1).default("workbench-audit-writer"),
+  // How long a tool call waits for the broker to acknowledge its event before
+  // the event is written to the database directly instead.
+  AUDIT_LOG_KAFKA_PUBLISH_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).default(2000),
   AUDIT_LOG_KAFKA_BROKERS: z.string().optional(), // comma-separated host:port
   AUDIT_LOG_KAFKA_TOPIC: z.string().default("audit-log"),
   AUDIT_LOG_KAFKA_CLIENT_ID: z.string().default("workbench"),
@@ -88,9 +97,6 @@ export const configSchema = z.object({
   AUDIT_LOG_KAFKA_SASL_MECHANISM: z.enum(["plain", "scram-sha-256", "scram-sha-512"]).optional(),
   AUDIT_LOG_KAFKA_SASL_USERNAME: z.string().optional(),
   AUDIT_LOG_KAFKA_SASL_PASSWORD: z.string().optional(),
-  // Events waiting for Kafka, held in memory. Past it new events are dropped
-  // from the Kafka copy (the database still has them).
-  AUDIT_LOG_KAFKA_QUEUE_MAX: z.coerce.number().int().positive().default(10000),
   GOOGLE_CLIENT_ID: z.string().optional(),
   GOOGLE_CLIENT_SECRET: z.string().optional(),
   KEYCLOAK_ISSUER_URL: z.string().url().optional(),

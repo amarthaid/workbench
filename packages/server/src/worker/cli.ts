@@ -5,11 +5,14 @@
 //   node --import tsx server/worker/cli.js        (in the image)
 //
 // Same image and same environment as the server, no HTTP port of its own.
-// Today it runs the scheduler. It is safe to run more than one: each job is
-// claimed in the database, so it still fires once per interval.
+// It runs the scheduler and, when the audit log goes through Kafka, the
+// consumer that writes it to the database. It is safe to run more than one:
+// each scheduler job is claimed in the database, and the consumers share one
+// group.
 import { config } from "../config";
 import { db, initDb } from "../db";
 import { startAppScheduler } from "../scheduler";
+import { startConfiguredAuditConsumer } from "../audit/destinations";
 import { startMetricsListener } from "../telemetry/metrics-route";
 
 const STOP_TIMEOUT_MS = 20_000;
@@ -19,9 +22,16 @@ export async function runWorker(): Promise<() => Promise<void>> {
   // its tables.
   await initDb();
   const scheduler = startAppScheduler();
+  // With the audit log going through Kafka, this is what writes it to the
+  // database, unless the server processes were told to (AUDIT_CONSUMER_MODE).
+  const audit = config.AUDIT_CONSUMER_MODE === "worker" ? startConfiguredAuditConsumer() : null;
   const metrics = await startMetricsListener();
-  console.log(`[worker] started (pid ${process.pid}): scheduler${config.SCHEDULER_DISK_SWEEPS ? " with disk sweeps" : ""}`);
+  console.log(
+    `[worker] started (pid ${process.pid}): scheduler${config.SCHEDULER_DISK_SWEEPS ? " with disk sweeps" : ""}${audit ? ", audit consumer" : ""}`
+  );
   return async () => {
+    // The consumer first: it commits what it stored, then leaves the group.
+    await audit?.stop();
     await scheduler.stop();
     await metrics?.close().catch(() => undefined);
     await db.close();

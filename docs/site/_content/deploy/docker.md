@@ -263,7 +263,9 @@ node --import tsx server/worker/cli.js       # in the image
 npm run worker -w @a-workbench/server        # from a checkout
 ```
 
-Today it runs the **scheduler**: periodic sweeps of rows that have expired.
+It runs two things: the **scheduler** (periodic sweeps of rows that have expired) and,
+when the audit log goes [through Kafka](observability.md#audit-log-through-kafka),
+the **consumer** that writes it to the database.
 
 | Job | Every | Removes |
 |-----|-------|---------|

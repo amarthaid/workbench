@@ -886,6 +886,7 @@ export interface AdminInstance {
   cluster_enabled: boolean;
   audit_log_dest: string;
   audit_stored: boolean;
+  audit_writer: "inline" | "consumer";
   user_count: number;
   admin_count: number;
   scheduler_mode: "worker" | "inline";

@@ -1,7 +1,7 @@
 import { config } from "../config";
 import { db } from "../db";
 import { auditStored } from "../audit/query";
-import { parseAuditDest } from "../audit/destinations";
+import { auditThroughKafka, parseAuditDest } from "../audit/destinations";
 import { readVersion } from "../version";
 import { secondsSinceLastRun } from "../scheduler/runner";
 
@@ -12,6 +12,8 @@ export interface InstanceInfo {
   /** Normalised AUDIT_LOG_DEST, e.g. "db" or "db,kafka". */
   audit_log_dest: string;
   audit_stored: boolean;
+  /** Who writes audit_log: this server as part of the call, or the Kafka consumer. */
+  audit_writer: "inline" | "consumer";
   user_count: number;
   admin_count: number;
   /** Where expiry sweeps run, and how long ago any job last started (null: never). */
@@ -29,6 +31,7 @@ export async function getInstanceInfo(): Promise<InstanceInfo> {
     cluster_enabled: !!config.CLUSTER_ENABLED,
     audit_log_dest: parseAuditDest(config.AUDIT_LOG_DEST).join(","),
     audit_stored: auditStored(),
+    audit_writer: auditThroughKafka() ? "consumer" : "inline",
     user_count: Number(row?.n ?? 0),
     // A count, not the list: the allowlist is not for display.
     admin_count: (config.ADMIN_EMAILS ?? []).length,

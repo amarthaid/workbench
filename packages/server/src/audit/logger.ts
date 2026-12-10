@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { AuditEvent } from "@a-workbench/shared";
 import { AuditDestination, createDestination } from "./destinations";
 import { captureValue, payloadLimits, payloadMode, redactInlineSecrets } from "./payload";
@@ -13,6 +14,7 @@ import { oauthClientName } from "./client-name";
 export type AuditInput = Omit<
   AuditEvent,
   // Filled in here, never by callers.
+  | "event_id"
   | "timestamp"
   | "user_email"
   | "source_ip"
@@ -46,6 +48,8 @@ export class AuditLogger {
       ...event,
       // Error text can quote a connection string or a request URL.
       ...(event.error ? { error: redactInlineSecrets(event.error) } : {}),
+      // What every writer of this event de-duplicates on (src/audit/store.ts).
+      event_id: randomUUID(),
       user_email: await auditUserEmail(event.user_id),
       timestamp: new Date().toISOString(),
     };
