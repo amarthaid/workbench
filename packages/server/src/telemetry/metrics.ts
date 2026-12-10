@@ -59,6 +59,20 @@ export const auditKafkaQueueDepth = new Gauge({
   registers: [metricsRegistry],
 });
 
+// Notifications (src/notifications). Zero unless SLACK_NOTIFY_BOT_TOKEN is set.
+export const notificationsTotal = new Counter({
+  name: "workbench_notifications_total",
+  help: "Notification deliveries by channel, event and result (sent, skipped, failed, dropped)",
+  labelNames: ["channel", "event", "result"] as const,
+  registers: [metricsRegistry],
+});
+
+export const notificationsQueueDepth = new Gauge({
+  name: "workbench_notifications_queue_depth",
+  help: "Notifications waiting to be sent",
+  registers: [metricsRegistry],
+});
+
 // Host lease on the shared browser profiles volume (src/auth/profile-lease.ts).
 export const browserHostLeaseFailures = new Gauge({
   name: "workbench_browser_host_lease_refresh_failures",

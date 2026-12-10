@@ -126,8 +126,12 @@ export const SPACE_ACCESS_MAX_PER_SPACE_DAY = 3;
 /** Per requester, in 24 hours, over every Space. */
 export const SPACE_ACCESS_MAX_PER_DAY = 20;
 
-/** The Space this request was made for, as it is now. Null when it is gone or is a different Space under a reused name. */
-async function liveSpace(request: ApprovalRequest) {
+/**
+ * The Space this request was made for, as it is now. Null when it is gone, is
+ * a different Space under a reused name, or the request carries no pin (fails
+ * closed). Also used by notifications/recipients.ts.
+ */
+export async function liveSpace(request: ApprovalRequest) {
   const space = await getSpace(request.subject);
   if (!space) return null;
   const pinned = Number(request.payload?.space_created_at);

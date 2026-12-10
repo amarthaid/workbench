@@ -190,6 +190,90 @@ button in its header, reached from the Users tab or by clicking the email in
 Admins (anyone on `ADMIN_EMAILS`) are never held, so there is always someone who
 can approve. Turning the setting on does not change existing accounts.
 
+## Slack notifications
+
+Workbench can tell people in Slack when an approval needs them or when one they
+asked for is settled. One Slack bot, installed once for the whole instance, sends
+direct messages and, if you set one, posts to an admin channel. Each message
+carries a button that opens the right page of the portal, where the decision is
+made; nothing is approved from Slack.
+
+| Event | Who gets a message |
+|---|---|
+| A new sign-up is waiting for approval | Every admin on `ADMIN_EMAILS` (direct message), plus the admin channel when set. Links to **Admin, Approvals** |
+| Someone asks for access to a Space | The Space's owner (direct message). Links to Spaces |
+| An account is approved (under **Admin, Approvals**, or by enabling a pending user on the **Users** tab) | The new user (direct message), with a sign-in link |
+| An account is rejected | Nobody |
+| Space access is granted or declined | The person who asked (direct message), with a link |
+| A request is cancelled, closed automatically or no longer needed | Nobody |
+
+The person who made a decision is never sent a message about it, and disabled or
+pending accounts get no direct messages, with two exceptions: the new user of an
+approved account (active by then), and an admin on `ADMIN_EMAILS` whose own
+account is still pending (released at their next sign-in), who is still told
+about new sign-ups. A request that was decided or cancelled before its
+notification went out sends nothing.
+
+### Setting it up
+
+1. Create a Slack app in your workspace (api.slack.com, **Create New App**, from
+   scratch).
+2. Under **OAuth & Permissions**, add these **Bot Token Scopes**: `chat:write`,
+   `users:read` and `users:read.email`.
+3. Install the app to the workspace and copy the **Bot User OAuth Token**, which
+   starts with `xoxb-`. Set it as `SLACK_NOTIFY_BOT_TOKEN`.
+4. Optional: to also post new sign-ups to a channel, invite the bot to that
+   channel (`/invite @<app name>`) and set `SLACK_NOTIFY_ADMIN_CHANNEL` to the
+   channel id (such as `C0123ABCD`, shown at the bottom of the channel's details).
+   A channel the bot is not in gets nothing.
+5. Restart. Links in the messages use `PORTAL_URL`, so make sure it is the address
+   people open the portal at.
+
+Without a token the feature is off. Each server process logs whether
+notifications are on once at boot, so with `CLUSTER_ENABLED` there is one such
+line per worker. There is no admin page setting, test button or per-event
+switch.
+
+### Who is found in Slack
+
+Recipients are matched by their Workbench email against the email on Slack
+accounts in the workspace. Someone with no Slack account under that email (a
+different address, or not in the workspace) is skipped, and a lookup that finds
+nobody is not retried for an hour. Found accounts are remembered for an hour
+too. This lookup cache is per process, so each worker or pod looks a person up
+on its own.
+
+### What is never sent
+
+- The message a person adds to a request. It is typed
+  by the requester and could carry mentions or disguised links, so the
+  notification only links to the portal, where it can be read.
+- Notes an approver adds to a decision.
+- Anything to a person whose sign-up was rejected: the bot never confirms to a
+  stranger that they were reviewed.
+
+The bot token is never logged; errors from Slack are logged by their error code
+only.
+
+### Delivery is best effort
+
+Notifications wait in an in-memory queue in each server process and are sent in
+the background, so a request never waits on Slack. Sends go out one at a time,
+so a burst (many sign-ups at once) can take a while to drain. A Slack rate limit
+is waited out once per message; temporary Slack errors are retried up to three
+times; permanent ones (a revoked token, a channel the bot is not in) are not. A restart loses whatever is still queued, and past
+`NOTIFY_QUEUE_MAX` new notifications are dropped. Only the ping is lost: the
+request itself is stored and always shows in the portal, so check **Admin,
+Approvals** (or the Space) rather than relying on Slack alone.
+
+`workbench_notifications_total{channel,event,result}` counts, per channel:
+`sent` and `skipped` (no Slack account for that email, or no admin channel set)
+once per recipient; `failed` once per recipient whose message could not be
+sent, and once per event whose recipients could not be worked out; `dropped`
+once per event refused because the queue was full. What is still queued at
+shutdown is not counted; the server logs how many were left. Next to it,
+`workbench_notifications_queue_depth` is the number of events waiting.
+
 ## Instance config
 
 The **Config** tab holds four instance-wide settings:
