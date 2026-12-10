@@ -60,6 +60,13 @@ export const auditKafkaQueueDepth = new Gauge({
 });
 
 // Notifications (src/notifications). Zero unless SLACK_NOTIFY_BOT_TOKEN is set.
+export const schedulerJobRuns = new Counter({
+  name: "workbench_scheduler_job_runs_total",
+  help: "Scheduler jobs this process claimed and ran, by job and result",
+  labelNames: ["job", "result"] as const,
+  registers: [metricsRegistry],
+});
+
 export const notificationsTotal = new Counter({
   name: "workbench_notifications_total",
   help: "Notification deliveries by channel, event and result (sent, skipped, failed, dropped)",

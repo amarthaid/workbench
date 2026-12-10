@@ -24,6 +24,8 @@ services:
       - DATABASE_URL=postgres://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
       - WORKSPACE_DIR=/data/workspace
       - DATA_DIR=/data
+      # One process in development: the server runs the expiry sweeps itself.
+      - SCHEDULER_MODE=inline
       # Both on the portal's origin, pinned rather than `${VAR:-…}`. Vite
       # proxies every server path, so one origin serves the SPA and the API,
       # and the Google/Keycloak redirect URI registered for the production

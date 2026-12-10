@@ -21,7 +21,6 @@ import { config } from "../../src/config";
 import { db } from "../../src/db";
 import { installAuditContext } from "../../src/audit/context";
 import { registerApiRoutes } from "../../src/api/routes";
-import { stopReaper } from "../../src/auth/connections";
 import { buildAuthUrl as googleAuthUrl } from "../../src/auth/google";
 import { buildAuthUrl as keycloakAuthUrl } from "../../src/auth/keycloak";
 import { decide } from "../../src/approvals/engine";
@@ -123,7 +122,6 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  stopReaper();
   await app.close();
   Object.assign(config, {
     GOOGLE_CLIENT_ID: saved.gid,

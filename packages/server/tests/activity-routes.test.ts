@@ -37,7 +37,6 @@ vi.mock("../src/auth/users", () => ({
 }));
 
 import { registerApiRoutes } from "../src/api/routes";
-import { stopReaper } from "../src/auth/connections";
 import { config } from "../src/config";
 import { db } from "../src/db";
 
@@ -76,7 +75,6 @@ beforeEach(async () => {
   vi.clearAllMocks();
 });
 
-afterAll(() => stopReaper());
 
 describe("GET /api/activity", () => {
   it("401s without a session", async () => {

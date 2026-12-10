@@ -70,7 +70,7 @@ that or a plain TCP check on the listen port for orchestrator liveness probes. S
 
 ## Compose services
 
-`docker-compose.yml` defines three services.
+`docker-compose.yml` defines four services.
 
 **`workbench`** — `build: .`, published on `3000:3000`.
 
@@ -89,6 +89,10 @@ that or a plain TCP check on the listen port for orchestrator liveness probes. S
   is not in it.
 - `depends_on` waits for `postgres` to report healthy. No healthcheck of its own
   and no restart policy.
+
+**`worker`**: the same image started as [the worker](#the-worker), which runs the
+scheduler. Same `env_file` and database as `workbench`, no published port. The
+`./data:/data` volume is only read with `SCHEDULER_DISK_SWEEPS=true`.
 
 **`postgres`**: `postgres:16`, not published on the host.
 
@@ -248,14 +252,54 @@ Keeping the mount inside the repository directory means the file works for anyon
 who clones it. If you set `PLUGINS_DIR` to a directory that does not exist, the
 loader returns quietly and only the built-ins are registered.
 
+## The worker
+
+Background work that does not belong to a request runs in a second process, the
+worker. It uses the same image and the same environment as the server and has no
+HTTP port.
+
+```bash
+node --import tsx server/worker/cli.js       # in the image
+npm run worker -w @a-workbench/server        # from a checkout
+```
+
+Today it runs the **scheduler**: periodic sweeps of rows that have expired.
+
+| Job | Every | Removes |
+|-----|-------|---------|
+| `pending-auth` | 1 min | Expired handshake rows: OAuth state, connect links, jot and Space upload tokens, one-time vault links, presigned workspace URLs |
+| `oauth-auth-codes` | 5 min | Expired authorization codes |
+| `oauth-refresh-tokens` | 1 h | Expired refresh tokens |
+| `workspace-files` | 1 h | Only with `SCHEDULER_DISK_SWEEPS=true`. Same sweep as `npm run reap -- --files` |
+| `browser-profiles` | 6 h | Only with `SCHEDULER_DISK_SWEEPS=true`. Same sweep as `npm run reap -- --profiles` |
+
+Lookups already ignore an expired row, so a late sweep is never a correctness
+problem. Without any sweep the tables only grow.
+
+Each job is claimed in the `scheduler_jobs` table with one conditional upsert, so
+it fires **once per interval for the whole deployment** however many processes
+run the scheduler. You can run two workers for availability. A worker that dies
+mid-job holds nothing: the job is claimed again at the next interval.
+
+**Running without a worker.** Set `SCHEDULER_MODE=inline` on the server and its
+own processes run the scheduler, with the same once-per-interval guarantee. This
+is what `docker-compose.dev.yml` does.
+
+**Knowing it runs.** In the default mode a server logs a warning, and repeats it
+hourly, when no job has started for ten minutes. **Admin > Overview** shows the
+same on the Instance card. The worker exports
+`workbench_scheduler_job_runs_total{job,result}` when `METRICS_PORT` is set.
+
+The worker stops on `SIGTERM` after the job in flight finishes (20 s at most).
+
 ## Reclaiming disk
 
 Two trees grow on their own and nothing inside the server reclaims them: the
 per-user browser profiles, and the [agent file workspace](../integrations/files.md).
 
-Sweeping them is a **scheduled job**, not a timer inside the server. That is not
-a style preference — a timer runs in every replica, so N pods would sweep the
-same shared volume concurrently.
+Sweeping them is a **scheduled job**, not a timer inside the server. Either let
+[the worker](#the-worker) do it (`SCHEDULER_DISK_SWEEPS=true`, with both volumes
+mounted there), or run the command below from one place.
 
 ```bash
 npm run reap -w @a-workbench/server            # both trees

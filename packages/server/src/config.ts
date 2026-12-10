@@ -36,6 +36,17 @@ export const configSchema = z.object({
   // override (BROWSER_PROFILES_DIR, JOTS_DIR, SPACES_DIR); this is their parent.
   DATA_DIR: z.string().default("./data"),
   PLUGINS_DIR: z.string().default("./plugins"),
+  // Where the scheduler (expiry sweeps, src/scheduler) runs. `worker`: only in
+  // the worker process (`npm run worker`), the web processes run none.
+  // `inline`: in the web processes too, for a deployment without a worker.
+  // Either way a job fires once per interval for the whole deployment.
+  SCHEDULER_MODE: z.enum(["worker", "inline"]).default("worker"),
+  // Also sweep the file workspace and the browser profiles from the scheduler.
+  // Off by default: the process running it must have those volumes mounted.
+  SCHEDULER_DISK_SWEEPS: z
+    .enum(["true", "false", "1", "0"])
+    .default("false")
+    .transform((v) => v === "true" || v === "1"),
   // Where audit events go: a comma-separated list of `db` (the DATABASE_URL
   // database), `stdout` and `kafka`.
   // `kafka` is always a copy: listing it also writes the database

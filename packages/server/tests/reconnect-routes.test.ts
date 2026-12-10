@@ -23,7 +23,6 @@ import { captureLiveCookies } from "../src/auth/browser-session";
 import { verifySession } from "../src/auth/session";
 import { verifyApiKey } from "../src/auth/users";
 import { reconnectSession } from "../src/auth/reconnect/runner";
-import { stopReaper } from "../src/auth/connections";
 import { registry } from "../src/plugins/registry";
 import { storeCookies } from "../src/auth/cookie";
 import { putSecret } from "../src/vault/store";
@@ -65,7 +64,6 @@ beforeEach(async () => {
   await registerApiRoutes(app);
   await app.ready();
 });
-afterAll(() => stopReaper());
 
 const put = (bindings: unknown, headers: Record<string, string> = auth, integration = "acme") =>
   app.inject({ method: "PUT", url: `/api/connections/${integration}/reconnect`, headers, payload: { bindings } as any });

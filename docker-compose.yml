@@ -45,6 +45,26 @@ services:
     # browsers. See docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
     stop_grace_period: 30s
 
+  # Background work that does not belong to a request: today the scheduler
+  # (expiry sweeps). Same image and environment as the server, no port.
+  # Without it, set SCHEDULER_MODE=inline on the server instead.
+  worker:
+    build: .
+    command: ["node", "--import", "tsx", "server/worker/cli.js"]
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - DATABASE_URL=postgres://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
+      - WORKSPACE_DIR=/data/workspace
+      - DATA_DIR=/data
+    volumes:
+      # Only read when SCHEDULER_DISK_SWEEPS=true.
+      - ./data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
   postgres:
     image: postgres:16
     environment:

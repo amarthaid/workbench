@@ -9,7 +9,8 @@
     "test:coverage": "NODE_ENV=test vitest run --coverage",
     "typecheck:tests": "tsc -p tsconfig.test.json",
     "gap": "tsx src/gap/cli.ts",
-    "reap": "tsx src/reap/cli.ts"
+    "reap": "tsx src/reap/cli.ts",
+    "worker": "tsx --env-file=../../.env src/worker/cli.ts"
   },
   "dependencies": {
     "@a-workbench/shared": "*",

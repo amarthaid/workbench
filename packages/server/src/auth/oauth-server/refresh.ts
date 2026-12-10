@@ -24,7 +24,6 @@ export async function issueRefreshToken(
     "INSERT INTO oauth_refresh_tokens (token_hash, client_id, user_id, scope, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
     [hash(token), input.clientId, input.userId, input.scope, now + REFRESH_TTL_SECONDS, input.createdAt ?? now]
   );
-  await executor.run("DELETE FROM oauth_refresh_tokens WHERE expires_at < ?", [now]);
   return token;
 }
 

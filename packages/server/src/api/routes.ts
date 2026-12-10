@@ -81,7 +81,7 @@ import { invalidateIndex, ensureIndex } from "../custom-apps/index";
 import { can } from "../permissions/store";
 import { evictSession } from "../custom-apps/client";
 import { pauseSpacesPinnedTo } from "../spaces/pins";
-import { markConnected, startReaper, redeemPending, getPending, createPending } from "../auth/connections";
+import { markConnected, redeemPending, getPending, createPending } from "../auth/connections";
 import { resumeAuthorize } from "../auth/oauth-server/resume";
 import { AccountPendingError, isRecentlyDeclined } from "../approvals/signup";
 import { getUserStatus } from "../auth/user-status";
@@ -386,8 +386,6 @@ function pendingRedirect(reply: FastifyReply, err: AccountPendingError, provider
 }
 
 export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
-  startReaper();
-
   // --- Auth routes ---
   app.get("/api/auth/providers", async () => {
     const providers: string[] = [];

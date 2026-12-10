@@ -239,7 +239,8 @@ describe("canary at enable", () => {
     const res = await enable();
     expect(res.statusCode).toBe(200);
     expect(res.json().canary).toEqual({ checked: [], unchecked: [] });
-    expect(calls).toHaveLength(0);
+    // A slow call abandoned by the deadline test above can still land here.
+    expect(calls.filter((c) => c.tool !== "cn_slow")).toHaveLength(0);
   });
 
   it("also runs when the owner confirms again after a contract change", async () => {

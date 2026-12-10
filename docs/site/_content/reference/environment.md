@@ -38,6 +38,8 @@ values so the suite runs without setup.
 | `PORTAL_DIST_DIR` | string | `./portal` | no | First candidate path for the built portal SPA |
 | `INSTANCE_SETTINGS_POLL_SECONDS` | positive integer | `5` | no | How often each process re-reads the admin-set instance settings (disabled integrations, custom-app policy). A change made through one process applies there at once; other workers and pods pick it up within this many seconds |
 | `PLUGINS_DIR` | string | `./plugins` | no | External plugin directory. Always resolved to an absolute path before import |
+| `SCHEDULER_MODE` | `worker` \| `inline` | `worker` | no | Where expiry sweeps run. `worker`: only in the [worker process](../deploy/docker.md#the-worker). `inline`: in the server processes too. Each sweep fires once per interval for the whole deployment in both modes |
+| `SCHEDULER_DISK_SWEEPS` | boolean | `false` | no | Also sweep the file workspace and the browser profiles from the scheduler. The process running it must have those volumes mounted |
 | `SHUTDOWN_TIMEOUT_MS` | positive integer | `25000` | no | Upper bound on graceful shutdown after `SIGTERM`/`SIGINT`: stop taking requests, close every Chromium the process owns, flush audit, close the database. The process exits when it runs out even if a step hangs. Keep it below `terminationGracePeriodSeconds` minus the `preStop` sleep (Kubernetes) or `stop_grace_period` (Compose, whose default is 10 s). See [graceful shutdown](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md) |
 
 > [!WARNING] The default `PORTAL_URL` does not match the dev portal

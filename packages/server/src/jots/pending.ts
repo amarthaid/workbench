@@ -129,19 +129,3 @@ export async function reapExpired(): Promise<void> {
     Math.floor(now() / 1000),
   ]);
 }
-
-// Periodic cleanup of abandoned tokens. Mirrors auth/connections reaper.
-let timer: ReturnType<typeof setInterval> | null = null;
-export function startUploadReaper(intervalMs = 60_000): void {
-  if (timer) return;
-  timer = setInterval(() => {
-    // A sweep failure is not worth crashing the process: the rows are already
-    // dead to `consume`, and the next tick tries again.
-    void reapExpired().catch((e) => console.warn("[jots] upload reaper failed:", e));
-  }, intervalMs);
-  timer.unref?.();
-}
-export function stopUploadReaper(): void {
-  if (timer) clearInterval(timer);
-  timer = null;
-}

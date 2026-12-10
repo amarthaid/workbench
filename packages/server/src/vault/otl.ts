@@ -138,18 +138,3 @@ export async function reapExpiredOtl(): Promise<void> {
     Math.floor(now() / 1000),
   ]);
 }
-
-// In-process, like jots' upload reaper: these are DB rows, not a shared disk,
-// so N pods sweeping is harmless, and the reap CLI must stay free of ../config.
-let timer: NodeJS.Timeout | null = null;
-export function startVaultReaper(intervalMs = 60_000): void {
-  if (timer) return;
-  timer = setInterval(() => {
-    void reapExpiredOtl().catch((e) => console.warn("[vault] otl reaper failed:", e));
-  }, intervalMs);
-  timer.unref?.();
-}
-export function stopVaultReaper(): void {
-  if (timer) clearInterval(timer);
-  timer = null;
-}

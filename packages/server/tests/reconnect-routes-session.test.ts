@@ -3,7 +3,6 @@ import Fastify from "fastify";
 
 // Real verifySession here (no mock): disabled users must be refused.
 import { registerApiRoutes } from "../src/api/routes";
-import { stopReaper } from "../src/auth/connections";
 import { registry } from "../src/plugins/registry";
 import { storeCookies } from "../src/auth/cookie";
 import { createUser } from "../src/auth/users";
@@ -30,7 +29,6 @@ beforeEach(async () => {
   vi.spyOn(registry, "getIntegration").mockImplementation((n: string) => (n === "acme" ? acme : undefined));
   vi.spyOn(registry, "listIntegrations").mockReturnValue([acme]);
 });
-afterAll(() => stopReaper());
 
 describe("PUT /api/connections/:integration/reconnect session checks", () => {
   it("accepts a real session, then 401s once the user is disabled, and rejects a garbage token", async () => {

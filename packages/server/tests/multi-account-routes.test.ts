@@ -39,7 +39,7 @@ import { freshSchemaDb } from "./helpers/pg";
 import { config } from "../src/config";
 import { registerApiRoutes } from "../src/api/routes";
 import { registry } from "../src/plugins/registry";
-import { stopReaper, createPending, getPending } from "../src/auth/connections";
+import { createPending, getPending } from "../src/auth/connections";
 import { storeToken, listAccounts, getToken } from "../src/auth/tokens";
 import { upsertSpace, updateSpaceMeta, getSpace, toolsHash } from "../src/spaces/store";
 import { signAccessToken } from "../src/auth/oauth-server/tokens";
@@ -84,7 +84,6 @@ afterEach(() => {
   flag.MULTI_ACCOUNT_ENABLED = false;
 });
 afterAll(async () => {
-  stopReaper();
   target.current = null;
   await adapter.close();
   fs.rmSync(dir, { recursive: true, force: true });
