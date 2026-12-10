@@ -190,31 +190,55 @@ also carries `user_email`.
   lives in the same database as the stored credentials; size its storage, or prune
   `audit_payload` yourself.
 
-### Kafka copy
+### Audit log through Kafka
 
 Set `AUDIT_LOG_DEST=db,kafka` and `AUDIT_LOG_KAFKA_BROKERS`; the other
 `AUDIT_LOG_KAFKA_*` settings are in the [environment reference](../reference/environment.md#audit-and-telemetry).
 The server refuses to start when `kafka` is listed and no broker is set.
 
-- **Tool calls never wait on Kafka.** An event is written to the database as
-  before and appended to an in-memory queue; one background producer drains the
-  queue in order, in batches of up to 500, with `acks=all`. A broker outage
-  retries with backoff (0.5 s doubling to 30 s) and does not affect tool calls.
-- **The copy is bounded.** Past `AUDIT_LOG_KAFKA_QUEUE_MAX` (default 10000)
-  queued events, new events are dropped from the Kafka copy, never from the
-  database. Events still queued when the process exits are lost from the copy;
-  on `SIGTERM`/`SIGINT` the server spends up to 5 s sending what remains.
-- **At-least-once.** A send that timed out after the broker wrote it is
-  retried, so a consumer can see an event twice. Each message carries an
-  `event_id` to de-duplicate on.
+With `kafka` listed the server no longer writes `audit_log` as part of the tool
+call. It **publishes** each event and waits for the broker, and a **consumer**
+writes the database.
+
+- **Publish.** One message per event, `acks=all`, awaited. A tool call pays one
+  round trip to the broker instead of the insert.
+- **When the broker does not answer.** After `AUDIT_LOG_KAFKA_PUBLISH_TIMEOUT_MS`
+  (default 2 s), or on an error, the event is written straight to the database
+  and the broker is not tried again for 10 s, so an outage costs one timeout and
+  not one per call. If the database write fails as well, the whole event is
+  printed to stdout as one JSON line with `"audit_unstored": true`. A tool call
+  never fails because of its audit event.
+- **The consumer.** Group `AUDIT_LOG_KAFKA_GROUP_ID` (default
+  `workbench-audit-writer`). It runs in [the worker](docker.md#the-worker) by
+  default; `AUDIT_CONSUMER_MODE=inline` runs it in the server processes for a
+  deployment without a worker. Run as many as you like: the group gives each
+  partition to one of them. It stores up to 200 events per transaction and
+  commits offsets only after the rows are committed. A broker that is down at
+  boot does not stop the process; the consumer keeps trying.
+- **Exactly one row per event.** Delivery is at-least-once (a publish that timed
+  out may still have been written, a crash replays a batch), so every event
+  carries an `event_id` and `audit_log.event_id` is unique: a second write is a
+  no-op. Resetting the group's offsets to the beginning is safe for the same
+  reason.
+- **Activity lags by the consumer.** Rows appear when the consumer has stored
+  them, normally well under a second. With no consumer running, Activity shows
+  nothing new and the events wait in the topic. **Admin > Overview** says when the
+  audit log is written by the consumer; watch `workbench_audit_consumer_lag`.
 - **Message shape.** Key: `user_id` (one user's events stay ordered within a
   partition). Value: the event as JSON, the same as the `stdout` line (including
   `user_email`, the request origin fields, and, with `AUDIT_PAYLOAD`, the captured
-  arguments and result), plus
-  `event_id`. The topic is not auto-created; create it first.
+  arguments and result), plus `event_id` and `"persist": true`. The consumer
+  stores only messages with that mark, so messages written by an earlier version
+  (which inserted the row itself) are not stored twice. The topic is not
+  auto-created; create it first. Other consumers can read the same topic.
 - **Metrics:** `workbench_audit_kafka_sent_total`,
-  `workbench_audit_kafka_dropped_total`, `workbench_audit_kafka_send_errors_total`
-  and the `workbench_audit_kafka_queue_depth` gauge. Alert on dropped > 0.
+  `workbench_audit_kafka_send_errors_total`,
+  `workbench_audit_kafka_fallback_total{to}` (`db` or `stdout`),
+  `workbench_audit_consumer_events_total{result}` (`inserted`, `duplicate`,
+  `skipped`, `invalid`) and `workbench_audit_consumer_lag{partition}`. Alert on
+  fallback to `stdout` > 0 and on lag that keeps growing.
+- **Shutdown.** Nothing is queued in memory, so nothing is lost on exit: each
+  event is acknowledged or stored before its request returns.
 
 For shipping to a log aggregator, `stdout` is the destination to use. Note that
 Fastify's own request log redacts `Authorization`, `x-workbench-api-key`,

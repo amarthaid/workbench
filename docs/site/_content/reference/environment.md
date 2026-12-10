@@ -173,24 +173,26 @@ error** that crashes the boot, not a falsy value.
 
 | Variable | Type / validation | Default | Required | Purpose |
 |---|---|---|---|---|
-| `AUDIT_LOG_DEST` | comma-separated `db` \| `stdout` \| `kafka` | `db` | no | Where audit events go. `kafka` is a copy and always implies `db` |
+| `AUDIT_LOG_DEST` | comma-separated `db` \| `stdout` \| `kafka` | `db` | no | Where audit events go. With `kafka` the server publishes and a consumer writes the database, so it always implies `db` |
 | `TRUST_PROXY` | `true` \| hop count \| comma-separated IPs / CIDRs | unset (trust none) | no | Proxies whose `X-Forwarded-For` is believed, so the audit log's `source_ip` and the request log's `remoteAddress` are the client, not the load balancer (the request log keeps the proxy as `peerAddress`). Use `true` only when nothing can reach the server except through your proxy |
 | `CLIENT_IP_HEADER` | header name, e.g. `cf-connecting-ip` | unset | no | A single-value header your CDN sets to the client address (`cf-connecting-ip` for Cloudflare, `true-client-ip`, `x-real-ip`). Used for the audit log's `source_ip` and the request log's `remoteAddress`. Believed only when the connection comes from a peer `TRUST_PROXY` trusts and the value is a valid IP; otherwise `X-Forwarded-For` / the socket address is used. Ignored (with a startup warning) without `TRUST_PROXY` |
 | `AUDIT_PAYLOAD` | `off` \| `args` \| `full` | `off` | no | Record tool-call arguments (`args`) or arguments and result (`full`) in the audit log |
 | `AUDIT_PAYLOAD_ARGS_MAX_BYTES` | integer 256–262144 | `8192` | no | Cap on recorded arguments (UTF-8 bytes of JSON); longer values are cut and flagged `args_truncated` |
 | `AUDIT_PAYLOAD_RESULT_MAX_BYTES` | integer 256–262144 | `8192` | no | Cap on recorded results; longer values are cut and flagged `result_truncated` |
 | `AUDIT_LOG_KAFKA_BROKERS` | comma-separated `host:port` | — | when `kafka` is listed | Kafka bootstrap brokers |
-| `AUDIT_LOG_KAFKA_TOPIC` | string | `audit-log` | no | Topic for the copy; must already exist |
+| `AUDIT_LOG_KAFKA_TOPIC` | string | `audit-log` | no | Topic for audit events; must already exist |
 | `AUDIT_LOG_KAFKA_CLIENT_ID` | string | `workbench` | no | Kafka client id |
 | `AUDIT_LOG_KAFKA_SSL` | `true` \| `false` \| `1` \| `0` | `false` | no | TLS to the brokers |
 | `AUDIT_LOG_KAFKA_SASL_MECHANISM` | `plain` \| `scram-sha-256` \| `scram-sha-512` | — | no | SASL; needs the two below |
 | `AUDIT_LOG_KAFKA_SASL_USERNAME` | string | — | with SASL | SASL user |
 | `AUDIT_LOG_KAFKA_SASL_PASSWORD` | string | — | with SASL | SASL password |
-| `AUDIT_LOG_KAFKA_QUEUE_MAX` | positive integer | `10000` | no | Events held in memory for Kafka; past it, new events skip the copy |
+| `AUDIT_LOG_KAFKA_GROUP_ID` | string | `workbench-audit-writer` | no | Consumer group of the audit writer |
+| `AUDIT_LOG_KAFKA_PUBLISH_TIMEOUT_MS` | integer 100 to 30000 | `2000` | no | How long a tool call waits for the broker to acknowledge its event before the event is written to the database directly |
+| `AUDIT_CONSUMER_MODE` | `worker` \| `inline` | `worker` | no | Where the consumer that writes `audit_log` runs: the [worker process](../deploy/docker.md#the-worker), or the server processes |
 
 `db` writes to the PostgreSQL database `DATABASE_URL` points at. The old alias
 `sqlite` is no longer accepted: replace it with `db`. See [Audit log](../deploy/observability.md#audit-log) for how
-the Kafka copy behaves.
+the audit log through Kafka behaves.
 
 There is no variable for tracing. OpenTelemetry instrumentation is registered but
 starts with no exporter configured, so spans are produced and nothing exports them by

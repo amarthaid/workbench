@@ -34,32 +34,41 @@ export const toolExecutionDuration = new Histogram({
   registers: [metricsRegistry],
 });
 
-// Kafka copy of the audit log (src/audit/kafka.ts). Zero unless AUDIT_LOG_DEST lists kafka.
+// The audit log through Kafka (src/audit/kafka.ts, src/audit/consumer.ts).
+// Zero unless AUDIT_LOG_DEST lists kafka.
 export const auditKafkaSent = new Counter({
   name: "workbench_audit_kafka_sent_total",
-  help: "Audit events delivered to Kafka",
-  registers: [metricsRegistry],
-});
-
-export const auditKafkaDropped = new Counter({
-  name: "workbench_audit_kafka_dropped_total",
-  help: "Audit events dropped from the Kafka copy because the queue was full (still in the database)",
+  help: "Audit events acknowledged by Kafka",
   registers: [metricsRegistry],
 });
 
 export const auditKafkaErrors = new Counter({
   name: "workbench_audit_kafka_send_errors_total",
-  help: "Failed Kafka batch sends (each is retried)",
+  help: "Audit events Kafka did not acknowledge in time (each is written to the database directly)",
   registers: [metricsRegistry],
 });
 
-export const auditKafkaQueueDepth = new Gauge({
-  name: "workbench_audit_kafka_queue_depth",
-  help: "Audit events waiting to be sent to Kafka",
+export const auditKafkaFallback = new Counter({
+  name: "workbench_audit_kafka_fallback_total",
+  help: "Audit events written without Kafka: to the database (db), or to stdout when that failed too",
+  labelNames: ["to"] as const,
   registers: [metricsRegistry],
 });
 
-// Notifications (src/notifications). Zero unless SLACK_NOTIFY_BOT_TOKEN is set.
+export const auditConsumerEvents = new Counter({
+  name: "workbench_audit_consumer_events_total",
+  help: "Messages the audit consumer handled: inserted, duplicate, skipped (not marked for storing), invalid",
+  labelNames: ["result"] as const,
+  registers: [metricsRegistry],
+});
+
+export const auditConsumerLag = new Gauge({
+  name: "workbench_audit_consumer_lag",
+  help: "Messages behind the end of the partition after the consumer's last stored batch",
+  labelNames: ["partition"] as const,
+  registers: [metricsRegistry],
+});
+
 export const schedulerJobRuns = new Counter({
   name: "workbench_scheduler_job_runs_total",
   help: "Scheduler jobs this process claimed and ran, by job and result",

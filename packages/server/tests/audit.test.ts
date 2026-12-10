@@ -3,10 +3,12 @@ import {
   DbDestination,
   StdoutDestination,
   FanOutDestination,
+  auditThroughKafka,
   createDestination,
   parseAuditDest,
+  startConfiguredAuditConsumer,
 } from "../src/audit/destinations";
-import { KafkaCopy, kafkaSettingsFromConfig, type KafkaMessage, type KafkaSender } from "../src/audit/kafka";
+import { KafkaPublisher, kafkaSettingsFromConfig, type KafkaMessage, type KafkaSender } from "../src/audit/kafka";
 import { auditStored } from "../src/audit/query";
 import { config } from "../src/config";
 import { db } from "../src/db";
@@ -66,7 +68,7 @@ describe("AUDIT_LOG_DEST parsing", () => {
     ["", ["db"]],
     ["db", ["db"]],
     ["stdout", ["stdout"]],
-    ["kafka", ["db", "kafka"]], // kafka is only ever a copy
+    ["kafka", ["db", "kafka"]], // kafka always ends in the database
     ["stdout,kafka", ["db", "stdout", "kafka"]],
     [" kafka , db ", ["db", "kafka"]],
     ["db,stdout", ["db", "stdout"]],
@@ -99,11 +101,23 @@ describe("AUDIT_LOG_DEST parsing", () => {
       expect(auditStored()).toBe(false);
     });
 
-    it("kafka keeps the database: stored, and fans out", () => {
+    it("kafka publishes and leaves the database to the consumer: still stored", () => {
       config.AUDIT_LOG_DEST = "kafka";
       config.AUDIT_LOG_KAFKA_BROKERS = "broker-1.example.com:9092";
-      expect(createDestination()).toBeInstanceOf(FanOutDestination);
+      expect(createDestination()).toBeInstanceOf(KafkaPublisher);
       expect(auditStored()).toBe(true);
+      expect(auditThroughKafka()).toBe(true);
+    });
+
+    it("stdout with kafka fans out to both", () => {
+      config.AUDIT_LOG_DEST = "stdout,kafka";
+      config.AUDIT_LOG_KAFKA_BROKERS = "broker-1.example.com:9092";
+      expect(createDestination()).toBeInstanceOf(FanOutDestination);
+    });
+
+    it("without kafka the consumer is not started", () => {
+      expect(auditThroughKafka()).toBe(false);
+      expect(startConfiguredAuditConsumer()).toBeNull();
     });
 
     it("kafka without brokers fails at startup with a clear message", () => {
@@ -127,6 +141,8 @@ describe("kafkaSettingsFromConfig", () => {
     expect(s.brokers).toEqual(["a.example.com:9092", "b.example.com:9093"]);
     expect(s.ssl).toBe(true);
     expect(s.sasl).toEqual({ mechanism: "scram-sha-512", username: "svc", password: "pw-fake" });
+    expect(s.groupId).toBe("workbench-audit-writer");
+    expect(s.publishTimeoutMs).toBe(2000);
   });
   it("a SASL mechanism without credentials is refused", () => {
     expect(() =>
@@ -150,107 +166,129 @@ function fakeSender() {
 }
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-describe("KafkaCopy", () => {
-  const noSleep = () => Promise.resolve();
-
-  it("log() returns at once and never waits on the broker", () => {
-    const f = fakeSender();
-    const copy = new KafkaCopy({ topic: "audit-log", queueMax: 10, sender: f.sender, sleep: noSleep });
-    expect(copy.log(ev())).toBeUndefined();
-    expect(copy.pending).toBe(1);
-  });
-
-  it("sends events in order, keyed by user, with a unique event_id", async () => {
-    const f = fakeSender();
-    const copy = new KafkaCopy({ topic: "audit-log", queueMax: 10, sender: f.sender, sleep: noSleep });
-    copy.log(ev("alice"));
-    await tick();
-    copy.log(ev("bob"));
-    copy.log(ev("carol"));
-    f.calls[0].resolve();
-    await tick();
-    expect(f.calls[1].messages.map((m) => m.key)).toEqual(["bob", "carol"]);
-    f.calls[1].resolve();
-    await tick();
-    expect(copy.pending).toBe(0);
-    expect(f.calls[0].topic).toBe("audit-log");
-    const ids = [...f.calls[0].messages, ...f.calls[1].messages].map((m) => JSON.parse(m.value).event_id);
-    expect(new Set(ids).size).toBe(3);
-    expect(JSON.parse(f.calls[0].messages[0].value)).toMatchObject({ user_id: "alice", action: "EXECUTE" });
-  });
-
-  it("a failed batch is retried whole, before anything newer", async () => {
-    const f = fakeSender();
-    const sleeps: number[] = [];
-    const copy = new KafkaCopy({
-      topic: "t",
-      queueMax: 10,
+describe("KafkaPublisher", () => {
+  const dbFallback = () => {
+    const seen: AuditEvent[] = [];
+    return { seen, dest: { log: async (e: AuditEvent) => void seen.push(e) } };
+  };
+  const make = (f: ReturnType<typeof fakeSender>, over: Partial<ConstructorParameters<typeof KafkaPublisher>[0]> = {}) => {
+    const fb = dbFallback();
+    const warnings: string[] = [];
+    const lines: string[] = [];
+    const pub = new KafkaPublisher({
+      topic: "audit-log",
       sender: f.sender,
-      sleep: async (ms) => void sleeps.push(ms),
-      warn: () => {},
+      fallback: fb.dest,
+      publishTimeoutMs: 1000,
+      warn: (m) => void warnings.push(m),
+      stdout: (l) => void lines.push(l),
+      ...over,
     });
-    copy.log(ev("alice"));
+    return { pub, fb, warnings, lines };
+  };
+
+  it("waits for the broker's acknowledgement and writes nothing else", async () => {
+    const f = fakeSender();
+    const { pub, fb } = make(f);
+    let done = false;
+    const p = pub.log(ev("alice", { event_id: "e-1" })).then(() => (done = true));
     await tick();
-    copy.log(ev("bob"));
+    expect(done).toBe(false);
+    f.calls[0].resolve();
+    await p;
+    expect(fb.seen).toHaveLength(0);
+    expect(f.calls[0].topic).toBe("audit-log");
+    expect(f.calls[0].messages[0].key).toBe("alice");
+    expect(JSON.parse(f.calls[0].messages[0].value)).toMatchObject({ user_id: "alice", event_id: "e-1", persist: true });
+  });
+
+  it("a rejected publish is written to the database instead, and never throws", async () => {
+    const f = fakeSender();
+    const { pub, fb, warnings } = make(f);
+    const p = pub.log(ev("alice", { event_id: "e-1" }));
+    await tick();
     f.calls[0].reject(new Error("broker down"));
-    await tick();
-    expect(f.calls[1].messages.map((m) => m.key)).toEqual(["alice", "bob"]);
-    f.calls[1].reject(new Error("still down"));
-    await tick();
-    expect(sleeps).toEqual([500, 1000]); // exponential backoff
-    f.calls[2].resolve();
-    await tick();
-    expect(copy.pending).toBe(0);
+    await expect(p).resolves.toBeUndefined();
+    expect(fb.seen.map((e) => e.event_id)).toEqual(["e-1"]);
+    expect(warnings[0]).toMatch(/publish failed.*broker down/);
   });
 
-  it("drops new events past queueMax and warns at most once a minute", async () => {
+  it("no acknowledgement within the timeout falls back too", async () => {
     const f = fakeSender();
-    const warnings: string[] = [];
-    const copy = new KafkaCopy({ topic: "t", queueMax: 2, sender: f.sender, sleep: noSleep, warn: (m) => void warnings.push(m) });
-    for (const u of ["a", "b", "c", "d", "e"]) copy.log(ev(u));
-    expect(copy.pending).toBe(2);
+    const { pub, fb } = make(f, { publishTimeoutMs: 20 });
+    await pub.log(ev("alice", { event_id: "e-1" }));
+    expect(fb.seen).toHaveLength(1);
+    // The abandoned send failing later must not surface anywhere.
+    f.calls[0].reject(new Error("late"));
+    await tick();
+  });
+
+  it("after a failure the broker is skipped for the cooldown, then tried again", async () => {
+    const f = fakeSender();
+    let t = 1_000_000;
+    const { pub, fb } = make(f, { now: () => t, cooldownMs: 10_000 });
+    const first = pub.log(ev("a"));
+    await tick();
+    f.calls[0].reject(new Error("down"));
+    await first;
+    await pub.log(ev("b"));
+    await pub.log(ev("c"));
+    expect(f.calls).toHaveLength(1); // b and c never waited on the broker
+    expect(fb.seen.map((e) => e.user_id)).toEqual(["a", "b", "c"]);
+    t += 10_001;
+    const again = pub.log(ev("d"));
+    await tick();
+    expect(f.calls).toHaveLength(2);
+    f.calls[1].resolve();
+    await again;
+    expect(fb.seen).toHaveLength(3);
+  });
+
+  it("when the database fallback fails as well, the whole event goes to stdout", async () => {
+    const f = fakeSender();
+    const { pub, lines, warnings } = make(f, { fallback: { log: async () => { throw new Error("db down"); } }, now: (() => { let t = 0; return () => (t += 120_000); })() });
+    const p = pub.log(ev("alice", { event_id: "e-1" }));
+    await tick();
+    f.calls[0].reject(new Error("broker down"));
+    await expect(p).resolves.toBeUndefined();
+    expect(JSON.parse(lines[0])).toMatchObject({ audit_unstored: true, event_id: "e-1", user_id: "alice" });
+    expect(warnings.join()).toMatch(/database fallback failed too/);
+  });
+
+  it("warns at most once a minute during an outage", async () => {
+    const f = fakeSender();
+    let t = 1_000_000;
+    const { pub, warnings } = make(f, { now: () => t, cooldownMs: 0 });
+    for (let i = 0; i < 3; i++) {
+      const p = pub.log(ev());
+      await tick();
+      f.calls[i].reject(new Error("down"));
+      await p;
+      t += 1000;
+    }
     expect(warnings).toHaveLength(1);
-    expect(warnings[0]).toMatch(/queue full/);
-    // The first send started with "a" alone; "b" waits its turn; c, d, e were dropped.
-    expect(f.calls[0].messages.map((m) => m.key)).toEqual(["a"]);
-    f.calls[0].resolve();
-    await tick();
-    expect(f.calls[1].messages.map((m) => m.key)).toEqual(["b"]);
   });
 
-  it("flush sends what is queued, then disconnects and ignores later events", async () => {
+  it("close disconnects, and later events go to the database", async () => {
     const f = fakeSender();
-    const copy = new KafkaCopy({ topic: "t", queueMax: 10, sender: f.sender, sleep: noSleep });
-    copy.log(ev());
-    const flushed = copy.flush(1000);
-    await tick();
-    f.calls[0].resolve();
-    expect(await flushed).toBe(0);
+    const { pub, fb } = make(f);
+    await pub.close(100);
     expect(f.isDisconnected()).toBe(true);
-    copy.log(ev());
-    expect(copy.pending).toBe(0);
+    await pub.log(ev("late"));
+    expect(f.calls).toHaveLength(0);
+    expect(fb.seen.map((e) => e.user_id)).toEqual(["late"]);
   });
+});
 
-  it("sendQueued sends what is queued and keeps the copy running (the early shutdown flush)", async () => {
-    const f = fakeSender();
-    const copy = new KafkaCopy({ topic: "t", queueMax: 10, sender: f.sender, sleep: noSleep });
-    copy.log(ev());
-    const sent = copy.sendQueued(1000);
-    await tick();
-    f.calls[0].resolve();
-    expect(await sent).toBe(0);
-    expect(f.isDisconnected()).toBe(false);
-    // Requests still draining keep writing audit events; they are queued and sent.
-    copy.log(ev());
-    expect(copy.pending).toBe(1);
-  });
-
-  it("flush gives up at its deadline when the broker never answers", async () => {
-    const f = fakeSender();
-    const warnings: string[] = [];
-    const copy = new KafkaCopy({ topic: "t", queueMax: 10, sender: f.sender, sleep: noSleep, warn: (m) => void warnings.push(m) });
-    copy.log(ev());
-    expect(await copy.flush(20)).toBe(1);
-    expect(warnings.join()).toMatch(/not sent to Kafka before shutdown/);
+describe("the logger gives every event an id", () => {
+  it("event_id is a fresh UUID per event and is stored", async () => {
+    const { AuditLogger } = await import("../src/audit/logger");
+    const logger = new AuditLogger();
+    await logger.log({ user_id: "u1", action: "EXECUTE", success: true });
+    await logger.log({ user_id: "u1", action: "EXECUTE", success: true });
+    const rows = await db.all<{ event_id: string }>("SELECT event_id FROM audit_log");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].event_id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(rows[0].event_id).not.toBe(rows[1].event_id);
   });
 });

@@ -1,57 +1,48 @@
-// Kafka copy of the audit log.
+// The audit log through Kafka.
 //
-// The database stays the record (the admin Activity and Overview tabs read
-// it); Kafka gets a copy. A tool call must never wait on, or fail because of,
-// the broker, so `log()` only appends to an in-memory queue and returns. One
-// background loop drains it in batches, in order, retrying with backoff while
-// the broker is down. The queue is bounded: past AUDIT_LOG_KAFKA_QUEUE_MAX the
-// newest events are dropped from the copy and counted. Events still queued
-// when the process dies are lost from the copy (never from the database);
-// `flush()` on shutdown sends what it can within its deadline.
+// With `kafka` in AUDIT_LOG_DEST the server does not write `audit_log` itself.
+// It publishes each event and waits for the broker to acknowledge it
+// (acks=all); a consumer (src/audit/consumer.ts, in the worker process or in
+// the server) reads the topic and writes the database. The tool call pays one
+// round trip to the broker instead of the insert.
 //
-// Delivery is at-least-once: a send that times out after the broker wrote it
-// is retried, so a consumer can see an event twice. Each message carries an
-// `event_id` (per-process random prefix + sequence) to de-duplicate on.
+// When the broker does not acknowledge in time, the event is written straight
+// to the database instead, and when that fails too it goes to stdout as one
+// JSON line. A tool call never fails because of its audit event. After a
+// failed publish the broker is not tried again for a short while, so an outage
+// costs one timeout and not one per call.
+//
+// Delivery is at-least-once in two ways: a publish that timed out may still
+// have been written by the broker (so the fallback row and the consumer's row
+// are the same event), and a consumer can see a message twice. Every event has
+// an `event_id` and `audit_log.event_id` is unique, so the second write is a
+// no-op.
 
-import { randomBytes } from "node:crypto";
-import { Kafka, logLevel, type Producer, type SASLOptions } from "kafkajs";
+import { Kafka, logLevel, type Consumer, type Producer, type SASLOptions } from "kafkajs";
 import type { AuditEvent } from "@a-workbench/shared";
 import { config } from "../config";
-import { auditKafkaDropped, auditKafkaErrors, auditKafkaQueueDepth, auditKafkaSent } from "../telemetry/metrics";
+import { auditKafkaErrors, auditKafkaFallback, auditKafkaSent } from "../telemetry/metrics";
 import type { AuditDestination } from "./destinations";
-
-const BATCH_MAX = 500;
-const BACKOFF_MIN_MS = 500;
-const BACKOFF_MAX_MS = 30_000;
-const WARN_EVERY_MS = 60_000;
 
 export interface KafkaMessage {
   key: string;
   value: string;
 }
 
-/** What the queue needs from a producer; the real one wraps kafkajs. */
+/** What the publisher needs from a producer; the real one wraps kafkajs. */
 export interface KafkaSender {
   send(topic: string, messages: KafkaMessage[]): Promise<void>;
   disconnect(): Promise<void>;
-}
-
-export interface KafkaCopyOptions {
-  topic: string;
-  queueMax: number;
-  sender: KafkaSender;
-  /** Test seams. */
-  sleep?: (ms: number) => Promise<void>;
-  warn?: (msg: string) => void;
 }
 
 export interface KafkaSettings {
   brokers: string[];
   topic: string;
   clientId: string;
+  groupId: string;
   ssl: boolean;
   sasl?: SASLOptions;
-  queueMax: number;
+  publishTimeoutMs: number;
 }
 
 /** Read and check the AUDIT_LOG_KAFKA_* settings. Throws a message naming what is wrong. */
@@ -74,23 +65,28 @@ export function kafkaSettingsFromConfig(c: typeof config = config): KafkaSetting
     brokers,
     topic: c.AUDIT_LOG_KAFKA_TOPIC,
     clientId: c.AUDIT_LOG_KAFKA_CLIENT_ID,
+    groupId: c.AUDIT_LOG_KAFKA_GROUP_ID,
     ssl: c.AUDIT_LOG_KAFKA_SSL,
     sasl,
-    queueMax: c.AUDIT_LOG_KAFKA_QUEUE_MAX,
+    publishTimeoutMs: c.AUDIT_LOG_KAFKA_PUBLISH_TIMEOUT_MS,
   };
 }
 
-/** A kafkajs producer, connected on first use. */
-export function createKafkajsSender(s: KafkaSettings): KafkaSender {
-  const kafka = new Kafka({
+function client(s: KafkaSettings, retries: number): Kafka {
+  return new Kafka({
     clientId: s.clientId,
     brokers: s.brokers,
     ssl: s.ssl,
     sasl: s.sasl,
-    // Its own retries stay short: the queue's loop is the long-running retry.
-    retry: { retries: 2 },
+    retry: { retries },
     logLevel: logLevel.WARN,
   });
+}
+
+/** A kafkajs producer, connected on first use. */
+export function createKafkajsSender(s: KafkaSettings): KafkaSender {
+  // Its own retries stay short: the publisher has a deadline and a fallback.
+  const kafka = client(s, 1);
   let producer: Producer | null = null;
   let connecting: Promise<Producer> | null = null;
   const connect = (): Promise<Producer> => {
@@ -128,108 +124,98 @@ export function createKafkajsSender(s: KafkaSettings): KafkaSender {
   };
 }
 
-export class KafkaCopy implements AuditDestination {
-  private readonly queue: KafkaMessage[] = [];
-  private readonly idPrefix = randomBytes(6).toString("hex");
-  private seq = 0;
-  private draining: Promise<void> | null = null;
-  private stopped = false;
+/** A kafkajs consumer in the audit writer's group. The caller connects and runs it. */
+export function createKafkajsConsumer(s: KafkaSettings): Consumer {
+  // The consumer keeps kafkajs's own retry policy: it has nowhere else to go.
+  return client(s, 8).consumer({ groupId: s.groupId, allowAutoTopicCreation: false });
+}
+
+/** The wire form: the event, plus the mark that tells the consumer to store it. */
+export function encodeEvent(event: AuditEvent): KafkaMessage {
+  return { key: event.user_id, value: JSON.stringify({ ...event, persist: true }) };
+}
+
+export interface KafkaPublisherOptions {
+  topic: string;
+  sender: KafkaSender;
+  /** Where an event goes when the broker does not take it: the database. */
+  fallback: AuditDestination;
+  publishTimeoutMs: number;
+  /** After a failed publish, skip the broker for this long. */
+  cooldownMs?: number;
+  /** Test seams. */
+  now?: () => number;
+  warn?: (msg: string) => void;
+  stdout?: (line: string) => void;
+}
+
+const WARN_EVERY_MS = 60_000;
+
+export class KafkaPublisher implements AuditDestination {
+  private downUntil = 0;
   private lastWarn = 0;
-  private droppedSinceWarn = 0;
-  private readonly sleep: (ms: number) => Promise<void>;
+  private stopped = false;
+  private readonly now: () => number;
   private readonly warnFn: (msg: string) => void;
+  private readonly stdout: (line: string) => void;
+  private readonly cooldownMs: number;
 
-  constructor(private readonly opts: KafkaCopyOptions) {
-    this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms).unref()));
+  constructor(private readonly opts: KafkaPublisherOptions) {
+    this.now = opts.now ?? (() => Date.now());
     this.warnFn = opts.warn ?? ((m) => console.warn(`[audit:kafka] ${m}`));
+    this.stdout = opts.stdout ?? ((line) => console.log(line));
+    this.cooldownMs = opts.cooldownMs ?? 10_000;
   }
 
-  /** Queue the event and return at once; never throws. */
-  log(event: AuditEvent): void {
-    if (this.stopped) return;
-    if (this.queue.length >= this.opts.queueMax) {
-      auditKafkaDropped.inc();
-      this.droppedSinceWarn += 1;
-      this.warn(`queue full (${this.opts.queueMax}); dropping events from the Kafka copy`);
-      return;
-    }
-    this.seq += 1;
-    const value = JSON.stringify({ ...event, event_id: `${this.idPrefix}-${this.seq}` });
-    this.queue.push({ key: event.user_id, value });
-    auditKafkaQueueDepth.set(this.queue.length);
-    this.kick();
-  }
-
-  /** Events waiting to be sent (tests, diagnostics). */
-  get pending(): number {
-    return this.queue.length;
-  }
-
-  /**
-   * Send what is queued, giving up at the deadline, and keep running: later
-   * `log()` calls are still queued and sent. Shutdown calls this early, while
-   * HTTP drains, so a SIGKILL that lands before the final flush loses less.
-   * Returns the number of events still queued.
-   */
-  async sendQueued(timeoutMs: number): Promise<number> {
-    let timer: NodeJS.Timeout | undefined;
-    const deadline = new Promise<void>((r) => { timer = setTimeout(r, timeoutMs); timer.unref?.(); });
-    this.kick();
-    await Promise.race([this.waitEmpty(), deadline]);
-    clearTimeout(timer);
-    return this.queue.length;
-  }
-
-  /**
-   * Send what is queued, giving up at the deadline, then disconnect. Later
-   * `log()` calls are ignored. Returns the number of events left unsent.
-   */
-  async flush(timeoutMs: number): Promise<number> {
-    const deadline = new Promise<void>((r) => setTimeout(r, timeoutMs).unref());
-    this.kick();
-    await Promise.race([this.waitEmpty(), deadline]);
-    this.stopped = true;
-    const left = this.queue.length;
-    if (left) this.warnFn(`${left} event(s) not sent to Kafka before shutdown`);
-    await Promise.race([this.opts.sender.disconnect().catch(() => undefined), deadline]);
-    return left;
-  }
-
-  private async waitEmpty(): Promise<void> {
-    while (this.queue.length && !this.stopped) await (this.draining ?? this.sleep(10));
-  }
-
-  private kick(): void {
-    if (!this.draining && !this.stopped) this.draining = this.drain().finally(() => (this.draining = null));
-  }
-
-  private async drain(): Promise<void> {
-    let backoff = BACKOFF_MIN_MS;
-    while (this.queue.length && !this.stopped) {
-      const batch = this.queue.slice(0, BATCH_MAX);
+  /** Publish and wait for the acknowledgement. Never throws. */
+  async log(event: AuditEvent): Promise<void> {
+    if (!this.stopped && this.now() >= this.downUntil) {
       try {
-        await this.opts.sender.send(this.opts.topic, batch);
-        // Only now remove them: a failed batch is retried whole, in order.
-        this.queue.splice(0, batch.length);
-        auditKafkaSent.inc(batch.length);
-        auditKafkaQueueDepth.set(this.queue.length);
-        backoff = BACKOFF_MIN_MS;
+        await this.publish(event);
+        auditKafkaSent.inc();
+        return;
       } catch (e) {
         auditKafkaErrors.inc();
-        this.warn(`send failed, retrying (${this.queue.length} queued): ${(e as Error)?.message ?? e}`);
-        await this.sleep(backoff);
-        backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
+        this.downUntil = this.now() + this.cooldownMs;
+        this.warn(`publish failed, writing the database directly for ${Math.round(this.cooldownMs / 1000)} s: ${(e as Error)?.message ?? e}`);
       }
     }
+    try {
+      await this.opts.fallback.log(event);
+      auditKafkaFallback.inc({ to: "db" });
+    } catch (e) {
+      // Last resort, and the reason the log line is the whole event: it can be
+      // replayed from the log.
+      auditKafkaFallback.inc({ to: "stdout" });
+      this.warn(`database fallback failed too, event written to stdout: ${(e as Error)?.message ?? e}`);
+      this.stdout(JSON.stringify({ audit_unstored: true, ...event }));
+    }
+  }
+
+  /** On shutdown: stop publishing (later events go to the database) and disconnect. */
+  async close(timeoutMs: number): Promise<void> {
+    this.stopped = true;
+    const deadline = new Promise<void>((r) => setTimeout(r, timeoutMs).unref());
+    await Promise.race([this.opts.sender.disconnect().catch(() => undefined), deadline]);
+  }
+
+  private publish(event: AuditEvent): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`no acknowledgement in ${this.opts.publishTimeoutMs} ms`)), this.opts.publishTimeoutMs);
+      timer.unref?.();
+    });
+    const send = this.opts.sender.send(this.opts.topic, [encodeEvent(event)]);
+    // A send that loses the race may still fail later; that is already handled.
+    send.catch(() => undefined);
+    return Promise.race([send, deadline]).finally(() => clearTimeout(timer));
   }
 
   // At most one line a minute, so a broker outage does not flood the log.
   private warn(msg: string): void {
-    const now = Date.now();
-    if (now - this.lastWarn < WARN_EVERY_MS) return;
+    const now = this.now();
+    if (now - this.lastWarn < WARN_EVERY_MS && this.lastWarn !== 0) return;
     this.lastWarn = now;
-    const dropped = this.droppedSinceWarn;
-    this.droppedSinceWarn = 0;
-    this.warnFn(dropped > 1 ? `${msg} (${dropped} dropped since last warning)` : msg);
+    this.warnFn(msg);
   }
 }

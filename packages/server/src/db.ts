@@ -304,6 +304,10 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE connections ADD COLUMN IF NOT EXISTS label_custom BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS account TEXT;
     ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS space_action TEXT;
+    -- What makes storing an event idempotent (src/audit/store.ts). NULL on
+    -- rows written before it existed; NULLs never conflict.
+    ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS event_id TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_event_id ON audit_log(event_id);
     ALTER TABLE users ADD COLUMN IF NOT EXISTS identity_synced_at BIGINT;
     ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS intent TEXT;
     ALTER TABLE pending_auth ADD COLUMN IF NOT EXISTS connect_id TEXT;

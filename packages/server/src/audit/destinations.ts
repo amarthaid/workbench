@@ -1,70 +1,24 @@
 import { AuditEvent } from "@a-workbench/shared";
 import { config } from "../config";
 import { db } from "../db";
-import { createKafkajsSender, KafkaCopy, kafkaSettingsFromConfig } from "./kafka";
+import { createKafkajsConsumer, createKafkajsSender, KafkaPublisher, kafkaSettingsFromConfig } from "./kafka";
+import { startAuditConsumerWithRetry, type AuditConsumer } from "./consumer";
+import { insertAuditEvent } from "./store";
 
 export interface AuditDestination {
   log(event: AuditEvent): void | Promise<void>;
 }
 
 /**
- * The `audit_log` table in the configured database (DATABASE_URL:
- * PostgreSQL). Captured arguments / results (AUDIT_PAYLOAD) go to the
- * separate `audit_payload` table keyed by the audit row's id, so the summary
- * queries (Activity, Overview) never read the wide columns.
+ * The `audit_log` table, written by this process as part of the call. Captured
+ * arguments / results (AUDIT_PAYLOAD) go to the separate `audit_payload` table
+ * keyed by the audit row's id, so the summary queries (Activity, Overview)
+ * never read the wide columns. See ./store.ts.
  */
 export class DbDestination implements AuditDestination {
   async log(event: AuditEvent): Promise<void> {
-    const hasPayload = event.args !== undefined || event.result !== undefined;
-    const params = [
-      event.user_id,
-      event.user_email ?? null,
-      event.source_ip ?? null,
-      event.user_agent ?? null,
-      event.auth_method ?? null,
-      event.client_id ?? null,
-      event.client_name ?? null,
-      event.actor_user_id ?? null,
-      event.actor_email ?? null,
-      event.integration ?? null,
-      event.tool ?? null,
-      event.action,
-      // A real boolean, not 1/0: `success` is BOOLEAN and PostgreSQL rejects
-      // an integer for it.
-      event.success,
-      event.error ?? null,
-      event.duration_ms ?? null,
-      Math.floor(new Date(event.timestamp).getTime() / 1000),
-      event.account ?? null,
-      event.space_action ?? null,
-    ];
-    const insert = `INSERT INTO audit_log (user_id, user_email, source_ip, user_agent, auth_method, client_id, client_name,
-         actor_user_id, actor_email, integration, tool, action, success, error, duration_ms, created_at, account, space_action)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
-    if (!hasPayload) {
-      await db.run(insert, params);
-      return;
-    }
-    const row = await db.get<{ id: number | string }>(`${insert} RETURNING id`, params);
-    if (!row) return;
-    try {
-      await db.run(
-        `INSERT INTO audit_payload (audit_id, args, args_truncated, args_bytes, result, result_truncated, result_bytes)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        [
-          Number(row.id),
-          event.args ?? null,
-          !!event.args_truncated,
-          event.args_bytes ?? null,
-          event.result ?? null,
-          !!event.result_truncated,
-          event.result_bytes ?? null,
-        ]
-      );
-    } catch (e) {
-      // The audit row is written; losing its payload must not fail the tool call.
-      console.error("[audit] payload write failed:", e instanceof Error ? e.message : e);
-    }
+    // Not in a transaction: the audit row stands even if its payload is lost.
+    await insertAuditEvent(db, event, { payloadBestEffort: true });
   }
 }
 
@@ -77,8 +31,8 @@ export class StdoutDestination implements AuditDestination {
 export type AuditDestName = "db" | "stdout" | "kafka";
 
 /**
- * The destinations AUDIT_LOG_DEST names, in a fixed order.
- * alias for `db`. `kafka` is only ever a copy: listing it adds `db` too, so
+ * The destinations AUDIT_LOG_DEST names, in a fixed order. `kafka` always
+ * ends in the database too (the consumer writes it), so listing it adds `db`:
  * `kafka` alone means `db,kafka` and the admin Activity tab keeps working.
  */
 export function parseAuditDest(raw: string | undefined): AuditDestName[] {
@@ -94,9 +48,9 @@ export function parseAuditDest(raw: string | undefined): AuditDestName[] {
 }
 
 /**
- * Fan an event out to several destinations. The Kafka copy and stdout are
- * synchronous and never throw, so they run first; the database write is
- * awaited last and its error, if any, still reaches the caller as before.
+ * Fan an event out to several destinations. stdout is synchronous and never
+ * throws; the Kafka publisher never throws either. A database write's error,
+ * if any, still reaches the caller as before.
  */
 export class FanOutDestination implements AuditDestination {
   constructor(private readonly dests: AuditDestination[]) {}
@@ -107,28 +61,50 @@ export class FanOutDestination implements AuditDestination {
   }
 }
 
-let kafkaCopy: KafkaCopy | null = null;
+let publisher: KafkaPublisher | null = null;
+
+/** True when the database is written by the consumer, not by this process. */
+export function auditThroughKafka(): boolean {
+  return parseAuditDest(config.AUDIT_LOG_DEST).includes("kafka");
+}
 
 export function createDestination(): AuditDestination {
   const names = parseAuditDest(config.AUDIT_LOG_DEST);
   const dests: AuditDestination[] = [];
-  // Kafka first: it only queues, so it never waits behind the database write.
-  if (names.includes("kafka")) {
-    const s = kafkaSettingsFromConfig(config);
-    kafkaCopy = new KafkaCopy({ topic: s.topic, queueMax: s.queueMax, sender: createKafkajsSender(s) });
-    dests.push(kafkaCopy);
-  }
   if (names.includes("stdout")) dests.push(new StdoutDestination());
-  if (names.includes("db")) dests.push(new DbDestination());
+  if (names.includes("kafka")) {
+    // The database is written by the consumer; this process only writes it
+    // when the broker does not take an event.
+    const s = kafkaSettingsFromConfig(config);
+    publisher = new KafkaPublisher({
+      topic: s.topic,
+      sender: createKafkajsSender(s),
+      fallback: new DbDestination(),
+      publishTimeoutMs: s.publishTimeoutMs,
+    });
+    dests.push(publisher);
+  } else if (names.includes("db")) {
+    dests.push(new DbDestination());
+  }
   return dests.length === 1 ? dests[0] : new FanOutDestination(dests);
 }
 
 /**
- * On shutdown: send what the Kafka copy still holds, within `timeoutMs`.
- * `final: false` sends and keeps the copy running (the early flush while
- * HTTP drains); the final one also disconnects. No-op without Kafka.
+ * On shutdown. The early call (`final: false`, while HTTP drains) has nothing
+ * to do: every event is acknowledged or stored before its request returns.
+ * The final one disconnects the producer. No-op without Kafka.
  */
 export async function flushAuditDestinations(timeoutMs: number, opts: { final?: boolean } = {}): Promise<void> {
-  if (opts.final === false) await kafkaCopy?.sendQueued(timeoutMs);
-  else await kafkaCopy?.flush(timeoutMs);
+  if (opts.final === false) return;
+  await publisher?.close(timeoutMs);
+}
+
+/**
+ * The audit writer for this process, or null when the audit log does not go
+ * through Kafka. Who calls it is AUDIT_CONSUMER_MODE's business.
+ */
+export function startConfiguredAuditConsumer(): AuditConsumer | null {
+  if (!auditThroughKafka()) return null;
+  const s = kafkaSettingsFromConfig(config);
+  return startAuditConsumerWithRetry({ make: () => createKafkajsConsumer(s), topic: s.topic, db });
 }

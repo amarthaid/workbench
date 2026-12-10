@@ -141,6 +141,7 @@ describe("GET /api/admin/overview/instance", () => {
       cluster_enabled: false,
       audit_log_dest: "db",
       audit_stored: true,
+      audit_writer: "inline",
       user_count: 2,
       admin_count: 1,
       scheduler_mode: "worker",
