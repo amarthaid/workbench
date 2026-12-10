@@ -45,7 +45,10 @@ if (sync) {
 
 if (process.env.BRAND_SKIP_PNG) { console.log("brand: skipped PNGs (BRAND_SKIP_PNG)"); process.exit(0); }
 
-const PNGS = ["favicon-32.png", "apple-touch-180.png", "og-1200x630.png", "og-otl-1200x630.png"];
+const PNGS = [
+  "favicon-32.png", "apple-touch-180.png", "og-1200x630.png", "og-otl-1200x630.png",
+  "mark-512.png", "mark-1024.png", "lockup-light-1600.png", "lockup-dark-1600.png",
+];
 const { chromium } = await import("playwright");
 const browser = await chromium.launch();
 async function png(name, { width, height, html }) {
@@ -62,6 +65,21 @@ await png("og-1200x630.png", {
         markSvg({ color: "#ffffff", surface: tokens.accent, size: 220 }) +
         `<span style="color:#fff;font-size:120px;font-weight:800;letter-spacing:-.03em">workbench</span></div>`,
 });
+// Large raster logos for places that want a bitmap upload (app directories,
+// Slack/OAuth app icons, social avatars, slide decks): the accent tile at 512
+// and 1024, and both lockups 1600px wide. The lockups sit on a solid
+// background because the hollow nodes need a surface fill to stop the wire at
+// their edge; on transparent the wire shows through every node.
+await png("mark-512.png", { width: 512, height: 512, html: markSvg({ color: tokens.accent, variant: "knockout", size: 512 }) });
+await png("mark-1024.png", { width: 1024, height: 1024, html: markSvg({ color: tokens.accent, variant: "knockout", size: 1024 }) });
+for (const [theme, bg, color, text] of [["light", "#ffffff", tokens.accent, "#111928"], ["dark", "#111928", tokens.accentDark, "#e8eaed"]]) {
+  await png(`lockup-${theme}-1600.png`, {
+    width: 1600, height: 400,
+    html: `<div style="width:1600px;height:400px;background:${bg};display:flex;align-items:center;justify-content:center;gap:48px;font-family:Inter,-apple-system,system-ui,sans-serif">` +
+          markSvg({ color, surface: bg, size: 240 }) +
+          `<span style="color:${text};font-size:180px;font-weight:800;letter-spacing:-.03em">workbench</span></div>`,
+  });
+}
 // The unfurl card for a one-time vault link (GET /api/vault/otl/:token) —
 // what Slack, Teams and friends show when the link is pasted into a chat.
 await png("og-otl-1200x630.png", {

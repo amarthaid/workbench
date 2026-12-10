@@ -35,7 +35,10 @@ describe("build.mjs", () => {
     expect(svg).toContain(">workbench<");
   });
 
-  it.skipIf(!PNG).each(["favicon-32.png", "apple-touch-180.png", "og-1200x630.png"])(
+  it.skipIf(!PNG).each([
+    "favicon-32.png", "apple-touch-180.png", "og-1200x630.png",
+    "mark-512.png", "mark-1024.png", "lockup-light-1600.png", "lockup-dark-1600.png",
+  ])(
     "renders %s", (f) => { expect(statSync(join(dist, f)).size).toBeGreaterThan(500); },
   );
 });
