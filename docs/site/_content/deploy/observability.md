@@ -103,11 +103,11 @@ duration. `AUDIT_LOG_DEST` selects where events go: a comma-separated list.
 
 | Value | Behaviour |
 |---|---|
-| `db` (default; `sqlite` is the old name) | `INSERT` into the `audit_log` table of the configured database |
+| `db` (default) | `INSERT` into the `audit_log` table of the configured database |
 | `stdout` | One JSON line per event on stdout |
 | `kafka` | A **copy** to a Kafka topic, always alongside `db` |
 
-`db` writes to whichever backend `DATABASE_URL` selects, SQLite or PostgreSQL.
+`db` writes to the PostgreSQL database `DATABASE_URL` points at.
 The admin Activity and Overview tabs read the database, so they work whenever
 `db` is in the list. `kafka` never replaces it: `AUDIT_LOG_DEST=kafka` means
 `db,kafka`. Only `stdout` alone leaves the table empty. The `success` column is bound as a real boolean, because
@@ -186,8 +186,8 @@ also carries `user_email`.
   their own Activity page.
 - **Not for curl.** `CURL_REQUEST` rows never carry bodies, headers or query strings,
   whatever `AUDIT_PAYLOAD` says.
-- **Growth.** Up to the two caps per tool call, and nothing prunes it. On SQLite the
-  table lives in the same file as the stored credentials; size the volume, or prune
+- **Growth.** Up to the two caps per tool call, and nothing prunes it. The table
+  lives in the same database as the stored credentials; size its storage, or prune
   `audit_payload` yourself.
 
 ### Kafka copy

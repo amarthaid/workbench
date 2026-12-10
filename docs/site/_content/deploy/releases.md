@@ -143,7 +143,7 @@ changes and required operator actions are written down.
 
 The schema applies additively at boot — `CREATE TABLE IF NOT EXISTS` plus
 `ADD COLUMN` — so an upgrade is not reversible by simply running the old image
-against the same database. Take a copy of the SQLite file or a `pg_dump` first.
+against the same database. Take a `pg_dump` first.
 
 ### Keep `ENCRYPTION_KEY` and `SESSION_SECRET` unchanged
 
@@ -211,5 +211,5 @@ When a release does this, say so in the notes and tell users before they hit it.
 > [!NOTE] Rolling back
 > Rolling the image back is straightforward as long as the schema is only
 > additive — the older code ignores columns it does not know about. What does not
-> roll back is a `DATABASE_URL` cutover from SQLite to PostgreSQL, or any change to
-> the two secrets. Treat those as one-way.
+> roll back is a move to a different database, or any change to the two secrets.
+> Treat those as one-way.

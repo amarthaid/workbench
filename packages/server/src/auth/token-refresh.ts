@@ -19,8 +19,7 @@ import { registry } from "../plugins/registry";
 //   server's generic short-TTL table, under its own sentinel). INSERT ... ON
 //   CONFLICT DO NOTHING arbitrates; the loser polls the token row and takes the
 //   winner's token as soon as it lands. The lock is never held across a DB
-//   transaction, so a slow token endpoint cannot pin a pooled connection or
-//   stall SQLite's transaction queue.
+//   transaction, so a slow token endpoint cannot pin a pooled connection.
 // - Every attempt re-reads the stored token first. If it already differs from
 //   the one that was rejected (someone else refreshed), it is used as is.
 

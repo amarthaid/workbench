@@ -2,7 +2,7 @@
  * Identity capture and the connect flow: intent through the OAuth round trip,
  * identify, dedupe by remote identity, reconnect mismatch refusal, the
  * per-state binding cookie, markConnected by id and the connect meta tool.
- * Runs on SQLite and, with TEST_POSTGRES_URL, PostgreSQL.
+ * Runs on PostgreSQL, in the isolated schema TEST_POSTGRES_URL names.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
@@ -68,8 +68,7 @@ async function flow(userId: string, opts: { intent?: string; connectId?: string;
 const tokenCounter = { n: 0 };
 
 const backends = [
-  { name: "sqlite", enabled: true },
-  { name: "postgres", enabled: !!PG_URL },
+  { name: "postgres", enabled: true },
 ];
 
 for (const backend of backends) {
@@ -88,7 +87,7 @@ for (const backend of backends) {
 
     beforeAll(() => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-mac-"));
-      adapter = backend.name === "sqlite" ? createDb(path.join(dir, "t.db")) : createDb(PG_URL as string);
+      adapter = createDb(PG_URL as string);
       target.current = adapter;
       process.env.FAKEOAUTH_CLIENT_ID = "cid";
       process.env.GOOGLE_GMAIL_CLIENT_ID = "gcid";

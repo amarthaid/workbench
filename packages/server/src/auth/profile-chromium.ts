@@ -19,7 +19,7 @@ export const activeProfiles = new Set<string>();
 
 
 export function profilesBaseDir(): string {
-  return config.BROWSER_PROFILES_DIR || join(dirname(config.DATABASE_URL), "browser-profiles");
+  return config.BROWSER_PROFILES_DIR || join(config.DATA_DIR, "browser-profiles");
 }
 
 // A userId is not a safe path segment on its own — sanitize before it ever

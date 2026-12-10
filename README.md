@@ -48,8 +48,13 @@ same tools over plain JSON, on the same credentials, with no JSON-RPC framing an
 git clone https://github.com/barockok/workbench.git && cd workbench
 npm install
 
+# PostgreSQL is the only database. This one matches DATABASE_URL in .env.example.
+docker run -d --name workbench-postgres \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench -e POSTGRES_DB=workbench \
+  -p 127.0.0.1:5432:5432 postgres:16
+
 cp .env.example .env
-# Both are required — the server refuses to boot without them.
+# Both are required: the server refuses to boot without them.
 echo "ENCRYPTION_KEY=$(openssl rand -hex 32)" >> .env
 echo "SESSION_SECRET=$(openssl rand -base64 32)" >> .env
 
@@ -83,16 +88,25 @@ The docs are the product surface — start there, not here.
 | Auth modes | `oauth2`, `apikey`, `cookie`, `none` |
 | Agent auth | Workbench API key or OAuth 2.1 (dynamic registration + PKCE) |
 | Portal SSO | Google, Keycloak, or both |
-| Database | SQLite or PostgreSQL, with a migration path between them |
+| Database | PostgreSQL |
 | Stack | TypeScript, Fastify, MCP TypeScript SDK, React portal |
 
 ## Development
 
 ```bash
 npm run dev      # start dev servers
-npm run test     # run tests
+npm run test     # run tests (the server suite needs a PostgreSQL, see below)
 npm run build    # build all packages
 npm run lint     # lint all packages
+```
+
+The server tests run against a real PostgreSQL at `TEST_POSTGRES_URL` (default
+`postgres://postgres:postgres@127.0.0.1:5432/workbench_test`). They create a
+throwaway schema per run and refuse a database whose name lacks `test`. Start one
+with:
+
+```bash
+docker compose -f docker-compose.test.yml up -d
 ```
 
 The docs site is generated from Markdown by a script with no framework:

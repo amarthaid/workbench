@@ -166,17 +166,6 @@ async function main() {
 }
 
 if (config.CLUSTER_ENABLED) {
-  const isPostgres =
-    config.DATABASE_URL.startsWith("postgres://") ||
-    config.DATABASE_URL.startsWith("postgresql://");
-  if (!isPostgres) {
-    console.error(
-      "[cluster] CLUSTER_ENABLED requires a PostgreSQL DATABASE_URL." +
-      " SQLite cannot be safely shared across processes."
-    );
-    process.exit(1);
-  }
-
   const numWorkers = availableParallelism();
   if (cluster.isPrimary) {
     console.log(`[cluster] primary ${process.pid} — forking ${numWorkers} workers`);

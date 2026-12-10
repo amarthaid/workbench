@@ -32,7 +32,7 @@ Only the latest released version on the `main` branch receives security fixes.
 Notes for operators and contributors on how the system handles sensitive data:
 
 - **Token encryption** — OAuth access/refresh tokens are encrypted at rest with
-  AES-256-GCM (random IV + auth tag) before being stored in SQLite. The key is
+  AES-256-GCM (random IV + auth tag) before being stored in PostgreSQL. The key is
   supplied via the `ENCRYPTION_KEY` environment variable (64 hex chars).
 - **Session/JWT signing** — session, refresh, and connect tokens are signed with
   `SESSION_SECRET`. Use a random 32+ character value.
@@ -48,8 +48,8 @@ Notes for operators and contributors on how the system handles sensitive data:
 
 - Protect the `ENCRYPTION_KEY` and `SESSION_SECRET`. Loss of `ENCRYPTION_KEY`
   makes stored tokens unrecoverable; disclosure makes them decryptable.
-- Keep the SQLite database file (`data/tokens.db`) on trusted storage with
-  restricted filesystem permissions.
+- Keep the PostgreSQL database on trusted storage with restricted network access
+  and role grants, and protect its connection string (`DATABASE_URL`) and backups.
 - Rotate OAuth client secrets and the encryption key per your organization's
   policy.
 - Run behind TLS in production.

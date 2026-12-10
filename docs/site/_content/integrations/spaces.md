@@ -49,7 +49,7 @@ tar czf - -C <dir> . | curl --data-binary @- \
 
 The archive root must contain `index.html` (`NO_INDEX` otherwise). `update_space` with `files: true` mints a **patch** token: the archive is overlaid onto the live files after the `delete` paths are removed, and the merged tree is measured again. Tokens are rows in `pending_auth` under the `__space_upload__` sentinel, single use, and survive a restart.
 
-Files live under `SPACES_DIR` (default: `spaces/` next to the SQLite file).
+Files live under `SPACES_DIR` (default: `spaces/` under `DATA_DIR`).
 
 > [!WARNING] Several replicas need a shared `SPACES_DIR`
 > Space metadata is in the database, but the files are on disk, and a Space is only served once its `index.html` exists there. With PostgreSQL and more than one replica, mount `SPACES_DIR` on a volume every replica shares (the same as `JOTS_DIR`). Otherwise a Space uploaded through one replica answers 404 on the others.
@@ -667,7 +667,7 @@ The key-value store holds JSON values of at most 64 KiB each and 256 KiB per vie
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SPACES_DIR` | `spaces/` next to the SQLite file | Where Space files live |
+| `SPACES_DIR` | `spaces/` under `DATA_DIR` | Where Space files live |
 | `SPACES_MAX_BYTES` | `52428800` (50 MiB) | Per-file and total decompressed size cap on an upload and on a patch's merged tree |
 | `SPACES_MAX_FILES` | `1000` | Maximum files in a Space |
 | `JOTS_UPLOAD_TTL_SECONDS` | see [Jots](jots.md#limits) | Upload token lifetime, shared with jots |

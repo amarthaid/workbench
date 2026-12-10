@@ -10,11 +10,6 @@ export interface ConnectedAgent {
 
 export async function listAgents(userId: string): Promise<ConnectedAgent[]> {
   const now = Math.floor(Date.now() / 1000);
-  // GROUP_CONCAT (SQLite) vs STRING_AGG (PostgreSQL)
-  const groupConcat =
-    db.dialect === "postgres"
-      ? "STRING_AGG(rt.scope, ' ')"
-      : "GROUP_CONCAT(rt.scope, ' ')";
   const rows = await db.all<{
     client_id: string;
     client_name: string | null;
@@ -24,7 +19,7 @@ export async function listAgents(userId: string): Promise<ConnectedAgent[]> {
   }>(
     `SELECT rt.client_id            AS client_id,
             c.client_name           AS client_name,
-            ${groupConcat}          AS scopes,
+            STRING_AGG(rt.scope, ' ') AS scopes,
             MIN(rt.created_at)      AS connected_since,
             MAX(rt.expires_at)      AS expires_at
        FROM oauth_refresh_tokens rt

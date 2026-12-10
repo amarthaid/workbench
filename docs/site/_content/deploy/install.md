@@ -54,12 +54,23 @@ npm run test:coverage   -w @workbench/server   # what CI runs
 
 ## Minimum viable configuration
 
-Two variables are required. Everything else has a default.
+Three variables are required. Everything else has a default.
 
 | Variable | Requirement | Generate with |
 |---|---|---|
 | `ENCRYPTION_KEY` | exactly 64 characters — 32 bytes of hex | `openssl rand -hex 32` |
 | `SESSION_SECRET` | at least 32 characters | `openssl rand -base64 32` |
+| `DATABASE_URL` | a `postgres://` or `postgresql://` URL | see [database](database.md) |
+
+`.env.example` already carries a `DATABASE_URL` for a PostgreSQL on localhost
+(user, password and database all `workbench`). Point it at your own, or start a
+matching one:
+
+```bash
+docker run -d --name workbench-postgres \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench -e POSTGRES_DB=workbench \
+  -p 127.0.0.1:5432:5432 postgres:16
+```
 
 ```bash
 cp .env.example .env

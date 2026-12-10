@@ -1,10 +1,8 @@
 /**
- * Minimal database surface shared by the SQLite and PostgreSQL backends.
+ * Minimal database surface. PostgreSQL is the only backend.
  *
- * SQL is written once, in SQLite's `?` placeholder style; the PostgreSQL
- * adapter rewrites placeholders to `$1, $2, …` on the way out. Dialect
- * differences that cannot be papered over (DDL, aggregate function names)
- * are branched on `dialect` at the call site.
+ * SQL is written with `?` placeholders; the adapter rewrites them to
+ * `$1, $2, …` on the way out.
  */
 
 /**
@@ -12,14 +10,12 @@
  *
  * `boolean` is included deliberately: the schema has real BOOLEAN columns and
  * PostgreSQL refuses an integer for them, so callers must pass `true`/`false`.
- * better-sqlite3 rejects booleans in the other direction, so the SQLite adapter
- * converts them to 1/0 when binding. Write booleans; let the adapters cope.
  */
 export type SqlParam = string | number | bigint | boolean | Buffer | Uint8Array | null | undefined;
 
 /** The query subset available both on the pool and inside a transaction. */
 export interface DbExecutor {
-  readonly dialect: "sqlite" | "postgres";
+  readonly dialect: "postgres";
   run(sql: string, params?: SqlParam[]): Promise<{ changes: number }>;
   get<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): Promise<T | undefined>;
   all<T = Record<string, unknown>>(sql: string, params?: SqlParam[]): Promise<T[]>;

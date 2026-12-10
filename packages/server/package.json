@@ -9,8 +9,7 @@
     "test:coverage": "NODE_ENV=test vitest run --coverage",
     "typecheck:tests": "tsc -p tsconfig.test.json",
     "gap": "tsx src/gap/cli.ts",
-    "reap": "tsx src/reap/cli.ts",
-    "migrate:sqlite-to-postgres": "tsx src/migrate/sqlite-to-postgres.ts"
+    "reap": "tsx src/reap/cli.ts"
   },
   "dependencies": {
     "@a-workbench/shared": "*",
@@ -26,7 +25,6 @@
     "@opentelemetry/semantic-conventions": "^1.43.0",
     "@types/ws": "^8.18.1",
     "bcryptjs": "^3.0",
-    "better-sqlite3": "^13.0.3",
     "fastify": "^5.12.5",
     "jose": "^6.2.10",
     "kafkajs": "^2.2.4",

@@ -322,7 +322,7 @@ The defaults are stated in the tool's own description, but all four are configur
 
 | Variable | Default | Required | Purpose |
 |---|---|---|---|
-| `JOTS_DIR` | `<dirname of DATABASE_URL>/jots` | no | Where jot directories live |
+| `JOTS_DIR` | `DATA_DIR/jots` | no | Where jot directories live |
 | `JOTS_MAX_BYTES` | `5242880` (5 MiB) | no | Decompressed size cap |
 | `JOTS_MAX_FILES` | `1000` | no | File-count cap, enforced during extraction |
 | `JOTS_UPLOAD_TTL_SECONDS` | `300` | no | Lifetime of a mint token |
@@ -332,8 +332,8 @@ archive is stopped partway rather than after filling the disk. A patch is measur
 once during extraction, and again on the merged tree, because extraction only ever sees
 the incoming archive.
 
-`JOTS_DIR` defaulting next to the database means jots and `tokens.db` share a volume by
-default. On a small volume, point it somewhere with room.
+`JOTS_DIR` defaulting under `DATA_DIR` means jots share a volume with browser profiles
+and Spaces by default. On a small volume, point it somewhere with room.
 
 ## Listing and deleting
 

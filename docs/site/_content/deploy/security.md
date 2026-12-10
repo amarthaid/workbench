@@ -90,11 +90,10 @@ are jot passwords.
 > keep it identical across every replica and across a
 > [database migration](database.md).
 
-Storage guidance is the same for both backends. Older documentation described the
-store as "SQLite" and told operators to protect `data/tokens.db`. **PostgreSQL is
-a first-class backend.** On a PostgreSQL deployment the equivalent duty is to
-restrict network access and role grants on the database, and to protect the
-connection string.
+The store is PostgreSQL. The operator's duty is to restrict network access and
+role grants on the database, to protect the connection string (it carries the
+database password), and to treat backups and dumps with the same care as the
+database itself.
 
 ## SSRF posture and its limits
 
@@ -195,8 +194,8 @@ Treat the audit tables and the Kafka topic with the same care as the logs.
   stored credentials unrecoverable. Disclosing it makes them decryptable.
   Disclosing `SESSION_SECRET` lets an attacker mint any of the five credentials
   derived from it — the four JWTs and the jot unlock cookie.
-- Keep the database on trusted storage: restricted filesystem permissions for a
-  SQLite file, restricted network and role grants for PostgreSQL.
+- Keep the database on trusted storage, with restricted network access and role
+  grants, and keep `DATABASE_URL` out of logs and shared configuration.
 - Terminate TLS in front of the server, and set `SERVER_PUBLIC_URL` to the
   `https://` origin — the `awb_oauth_binding` login-CSRF cookie only gets its
   `Secure` flag when that value starts with `https://`.

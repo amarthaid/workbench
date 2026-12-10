@@ -13,7 +13,7 @@ vi.mock("../src/config", () => ({
     DATABASE_URL: process.env.DATABASE_URL, // pinned to a temp dir by vitest.config.ts
     PLUGINS_DIR: "./plugins",
     CONNECT_TTL_SECONDS: 600,
-    AUDIT_LOG_DEST: "sqlite",
+    AUDIT_LOG_DEST: "db",
     AUDIT_LOG_KAFKA_TOPIC: "audit-log",
   },
 }));
@@ -72,7 +72,7 @@ async function seed(o: {
 
 beforeEach(async () => {
   await db.exec("DELETE FROM audit_log");
-  config.AUDIT_LOG_DEST = "sqlite";
+  config.AUDIT_LOG_DEST = "db";
   vi.clearAllMocks();
 });
 

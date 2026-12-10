@@ -1,15 +1,11 @@
-# Debian (glibc) base on both stages: better-sqlite3 is a native module and
-# Playwright's chromium (used by the cookie-auth WebCDP capture flow) targets
-# glibc/Debian, not Alpine/musl. Keeping both stages on the same libc avoids
-# native-ABI mismatches when node_modules is copied across.
+# Debian (glibc) base on both stages: Playwright's chromium (used by the
+# cookie-auth WebCDP capture flow) targets glibc/Debian, not Alpine/musl.
+# Keeping both stages on the same libc also means node_modules can be copied
+# across without a platform mismatch in its prebuilt binaries.
 FROM node:26.12.1-bookworm-slim AS builder
 WORKDIR /app
 # Browsers are installed in the runtime stage, not here.
 ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1
-# Toolchain for native deps (better-sqlite3) in case no prebuild matches.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 make g++ \
- && rm -rf /var/lib/apt/lists/*
 COPY package*.json turbo.json ./
 COPY packages/shared/package.json ./packages/shared/
 COPY packages/server/package.json ./packages/server/
@@ -59,8 +55,8 @@ RUN apt-get update \
 # works headless in-container. Installed world-readable so any runtime uid works.
 RUN npx playwright install --with-deps chromium \
  && chmod -R a+rx /ms-playwright
-# The global tsx is for operators running one-off scripts in the container
-# (for example the SQLite to PostgreSQL migration). The server itself does not
+# The global tsx is for operators running one-off scripts in the container.
+# The server itself does not
 # run under the tsx CLI: that CLI is a wrapper process that becomes PID 1,
 # forwards SIGTERM to its child and SIGKILLs the child if it has not exited
 # within a few tens of milliseconds, which kills a graceful shutdown (and every

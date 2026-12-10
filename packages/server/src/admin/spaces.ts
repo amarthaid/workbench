@@ -108,7 +108,7 @@ function decodeCursor(raw: string): [number, string] | null {
  * Every Space, newest updated first, for the admin Spaces tab. Keyset paged on
  * (updated_at DESC, name ASC) with the longhand predicate
  * `updated_at < ? OR (updated_at = ? AND name > ?)`: rows share a timestamp, and
- * a row-value comparison is not portable across SQLite and PostgreSQL.
+ * a row-value comparison is avoided so the predicate stays index-friendly and explicit.
  * Shares, likes and openers are read in one query each for the visible page
  * only, so the cost does not grow with the number of Spaces.
  */

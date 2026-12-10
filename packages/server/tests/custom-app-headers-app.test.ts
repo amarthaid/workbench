@@ -29,6 +29,14 @@ afterEach(async () => { await db.run("DELETE FROM custom_apps"); });
 
 const args = { userId: "u1", name: "keyed", baseUrl: "https://mcp.example.com/mcp/", headers: [{ name: "X-Api-Key", value: "tok-abc" }] };
 
+import { realSleep } from "./helpers/pg";
+
+// The database reads before the verify call are real I/O; the timeout timer
+// only exists once verify has been called, so wait for that before advancing.
+async function untilCalled(fn: { mock: { calls: unknown[] } }) {
+  for (let i = 0; i < 100 && fn.mock.calls.length === 0; i++) await realSleep(10);
+}
+
 describe("createHeadersApp", () => {
   it("verifies with the supplied headers, then persists as a headers app", async () => {
     const app = await createHeadersApp(args, ok);
@@ -140,6 +148,7 @@ describe("verify time limit", () => {
     vi.useFakeTimers();
     const hang = vi.fn(() => new Promise<void>(() => undefined));
     const p = createHeadersApp(args, hang).catch((e) => e);
+    await untilCalled(hang);
     await vi.advanceTimersByTimeAsync(VERIFY_TIMEOUT_MS + 1);
     const err = await p;
     expect(err).toBeInstanceOf(HeadersAppError);
@@ -155,6 +164,7 @@ describe("verify time limit", () => {
     vi.useFakeTimers();
     const hang = vi.fn(() => new Promise<void>(() => undefined));
     const p = updateHeadersApp({ userId: "u1", id: app.id, headers: [{ name: "X-Api-Key", value: "tok-new" }] }, hang).catch((e) => e);
+    await untilCalled(hang);
     await vi.advanceTimersByTimeAsync(VERIFY_TIMEOUT_MS + 1);
     const err = await p;
     expect(err.status).toBe(400);

@@ -83,7 +83,7 @@ export function renderPage(d: PageData): string {
 <section id="pillars" class="pillars">
   <article><h3>Constant context</h3><p>The agent sees nine tools whether one integration is connected or all ${totals.integrations}. Everything else is reached by name.</p><a href="${esc(d.docsUrl)}start/concepts.html">How meta-tools work →</a></article>
   <article><h3>Per-user OAuth</h3><p>One token per person per provider, injected server-side. The agent never holds a credential.</p><a href="${esc(d.docsUrl)}start/how-it-works.html">The request path →</a></article>
-  <article><h3>Yours to run</h3><p>SQLite or PostgreSQL, tokens encrypted at rest with AES-256-GCM, one container.</p><a href="${esc(d.docsUrl)}deploy/install.html">Deploy →</a></article>
+  <article><h3>Yours to run</h3><p>One server container and a PostgreSQL database, tokens encrypted at rest with AES-256-GCM.</p><a href="${esc(d.docsUrl)}deploy/install.html">Deploy →</a></article>
 </section>
 
 <section id="contribute" class="contribute">

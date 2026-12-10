@@ -92,8 +92,8 @@ agent's context. `return` also works on a plain batch, to trim fat fields. See
 ## Where credentials live
 
 Everything persistent is one row per user per integration in a `connections` table,
-in SQLite or PostgreSQL — the backend is chosen by whether `DATABASE_URL` starts
-with `postgres://` or `postgresql://`. Anything else is treated as a SQLite file path.
+in PostgreSQL. `DATABASE_URL` is required and must start with `postgres://` or
+`postgresql://`; the server refuses to boot otherwise.
 
 | Column | Contents |
 |---|---|

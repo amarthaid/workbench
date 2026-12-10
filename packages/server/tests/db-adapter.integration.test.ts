@@ -1,18 +1,10 @@
 /**
- * Integration tests for the database layer, run against BOTH backends.
+ * Integration tests for the database layer, against a real PostgreSQL.
  *
- * The point of these is that they are the same assertions either way: the whole
- * value of `DbAdapter` is that a call site written once behaves identically on
- * SQLite and on PostgreSQL, and the only way to know that is to run it on both.
- * Every difference the adapters paper over — placeholder style, boolean
- * binding, BLOB vs BYTEA, transaction handling, affected-row counts — has a
- * test here.
- *
- * SQLite always runs, against a throwaway file. PostgreSQL runs only when
- * `TEST_POSTGRES_URL` is set, and is skipped loudly otherwise; CI sets it from
- * a service container so the PostgreSQL path is genuinely exercised on every
- * pull request. Skipping silently would leave the backend this PR exists for
- * completely untested.
+ * Everything the adapter handles has a test here: placeholder rewriting,
+ * boolean binding, BYTEA, transaction handling, affected-row counts, and the
+ * DDL production runs. They run in the isolated schema TEST_POSTGRES_URL names
+ * (see vitest.config.ts), because several of them drop and rebuild tables.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, onTestFinished, vi } from "vitest";
 import fs from "fs";
@@ -64,28 +56,11 @@ vi.mock("../src/db", async (orig) => {
 
 const PG_URL = process.env.TEST_POSTGRES_URL;
 
-if (!PG_URL) {
-  console.warn(
-    "[db-adapter.integration] TEST_POSTGRES_URL not set — PostgreSQL tests SKIPPED. " +
-      "Run `docker run --rm -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:16` and set " +
-      "TEST_POSTGRES_URL=postgres://postgres:pw@127.0.0.1:5432/postgres to cover the PostgreSQL path."
-  );
-}
-
 const backends = [
   {
-    name: "sqlite",
-    enabled: true,
-    make: () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-db-"));
-      const adapter = createDb(path.join(dir, "test.db"));
-      return { adapter, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
-    },
-  },
-  {
     name: "postgres",
-    enabled: !!PG_URL,
-    make: () => ({ adapter: createDb(PG_URL ?? "postgres://unused"), cleanup: () => undefined }),
+    enabled: true,
+    make: () => ({ adapter: createDb(PG_URL as string), cleanup: () => undefined }),
   },
 ];
 
@@ -157,8 +132,7 @@ for (const backend of backends) {
 
     // The bug this suite was written for: `success` is BOOLEAN, and PostgreSQL
     // refuses an integer for it ("column is of type boolean but expression is
-    // of type integer"). Call sites pass real booleans; SQLite's adapter maps
-    // them to 1/0 on the way in.
+    // of type integer"). Call sites pass real booleans.
     it("accepts real booleans for BOOLEAN columns", async () => {
       const now = Math.floor(Date.now() / 1000);
       await db.run(
@@ -264,9 +238,8 @@ for (const backend of backends) {
       // both callers see the row, the database serialises the deletes, and only
       // one of them reports removing it.
       //
-      // Worth pinning on both backends rather than just SQLite: this is what
-      // makes a single-use token single-use across workers, and CLUSTER_ENABLED
-      // only ever runs on PostgreSQL.
+      // Worth pinning: this is what makes a single-use token single-use
+      // across workers.
       it("lets exactly one of three concurrent claims delete the row without a transaction", async () => {
         await db.run("INSERT INTO users (id, email) VALUES (?, ?)", ["contested", "c@example.com"]);
 
@@ -348,10 +321,12 @@ for (const backend of backends) {
       });
 
       it("indexes the actor partially, only rows that have one", async () => {
-        const def =
-          db.dialect === "sqlite"
-            ? (await db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", ["idx_audit_actor_nn"]))?.sql
-            : (await db.get<{ indexdef: string }>("SELECT indexdef FROM pg_indexes WHERE indexname = ?", ["idx_audit_actor_nn"]))?.indexdef;
+        const def = (
+          await db.get<{ indexdef: string }>(
+            "SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND indexname = ?",
+            ["idx_audit_actor_nn"]
+          )
+        )?.indexdef;
         expect(def).toMatch(/actor_user_id IS NOT NULL/i);
       });
 

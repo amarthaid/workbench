@@ -1,0 +1,26 @@
+# PostgreSQL for local test runs. The server suite needs one: it connects to
+# TEST_POSTGRES_URL (default
+# postgres://postgres:postgres@127.0.0.1:5432/workbench_test), creates a
+# throwaway schema per run and refuses a database whose name lacks "test".
+#
+#   docker compose -f docker-compose.test.yml up -d
+#   npm run test
+#   docker compose -f docker-compose.test.yml down
+#
+# Bound to loopback only, and the data directory is a tmpfs: nothing survives
+# `down`, which is the point.
+services:
+  postgres:
+    image: postgres:16
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=workbench_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d workbench_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

@@ -15,13 +15,14 @@ releases — see [releases and upgrades](releases.md).
 
 ## What the image builds
 
-Two stages, both `node:20-bookworm-slim`. Debian on both sides is deliberate:
-`better-sqlite3` is a native module and Playwright's chromium targets glibc, so an
-Alpine/musl stage would break the native ABI when `node_modules` is copied across.
+Two stages on the same `bookworm-slim` Node image. Debian on both sides is
+deliberate: Playwright's chromium targets glibc, and one libc on both stages means
+`node_modules` can be copied across without a platform mismatch in its prebuilt
+binaries.
 
-The builder stage installs `python3 make g++` (for a native-dep build if no
-prebuild matches), copies only the four `package.json` files plus the lockfile for
-a cacheable `npm ci`, then runs `npm run build`.
+The builder stage copies only the four `package.json` files plus the lockfile for
+a cacheable `npm ci`, then runs `npm run build`. No dependency is compiled from
+source, so the image carries no build toolchain.
 
 The runtime stage copies:
 
@@ -69,21 +70,39 @@ that or a plain TCP check on the listen port for orchestrator liveness probes. S
 
 ## Compose services
 
-`docker-compose.yml` defines two services.
+`docker-compose.yml` defines three services.
 
 **`workbench`** — `build: .`, published on `3000:3000`.
 
 - `env_file: [.env]` pulls SSO credentials *and* every per-plugin OAuth
   credential. Without them `/authorize` and `connect(<plugin>)` fail with
   `"<X> not configured"`.
-- An `environment:` block sets six values so a developer `.env` cannot leak into
-  the container and break the port mapping or the data volume: `PORT=3000`,
-  `NODE_ENV=production`, `DATABASE_URL=/data/tokens.db`, `SERVER_PUBLIC_URL` and
-  `PORTAL_URL` (both defaulting to `http://localhost:3000`), and
-  `PLUGINS_DIR=/app/custom-plugins`.
-- Volumes: `./data:/data` for the database and everything derived from its
-  directory, plus `../custom-plugins:/app/custom-plugins:ro`.
-- No healthcheck, no restart policy, no `depends_on`.
+- An `environment:` block sets values a developer `.env` must not override, so
+  it cannot leak into the container and break the port mapping or the data
+  volume: `PORT=3000`, `NODE_ENV=production`, `DATABASE_URL` (the `postgres`
+  service below), `SERVER_PUBLIC_URL` and `PORTAL_URL` (both defaulting to
+  `http://localhost:3000`), `PLUGINS_DIR=/app/custom-plugins`, `DATA_DIR=/data`
+  (the parent of `browser-profiles/`, `spaces/` and `jots/`) and
+  `WORKSPACE_DIR=/data/workspace`.
+- Volumes: `./data:/data` for files only (browser profiles, the agent workspace,
+  Spaces and jots), plus `../custom-plugins:/app/custom-plugins:ro`. The database
+  is not in it.
+- `depends_on` waits for `postgres` to report healthy. No healthcheck of its own
+  and no restart policy.
+
+**`postgres`**: `postgres:16`, not published on the host.
+
+- User and database are both `workbench`. The password is
+  `${POSTGRES_PASSWORD:-workbench}`, read by this service and by the server's
+  `DATABASE_URL`, so setting `POSTGRES_PASSWORD` in the shell or in `.env` changes
+  both. Set it before the first start: the image applies it only when it
+  initialises an empty data directory.
+- Data lives in the named volume `postgres-data`. `docker compose down` keeps it;
+  `docker compose down -v` deletes the database.
+- A `pg_isready` healthcheck gates the server's start.
+
+To use a PostgreSQL you already run, override `DATABASE_URL` and drop the
+`postgres` service and the `depends_on` entry. See [database](database.md).
 
 > [!WARNING] The committed Compose file cannot run a published release
 > The service declares `build: .` and **no `image:` key**, so `docker compose pull`
@@ -95,8 +114,6 @@ that or a plain TCP check on the listen port for orchestrator liveness probes. S
 `NODE_ENV=development`. A test OAuth provider for contributors, not something to
 run in production.
 
-There is **no `postgres` service**. If you want PostgreSQL, bring your own and
-point `DATABASE_URL` at it — see [database](database.md).
 
 > [!WARNING] The committed Compose file carries someone's local overrides
 > One comment in `docker-compose.yml` is marked "LOCAL ONLY (do not commit)" and
@@ -145,10 +162,10 @@ Three things are deliberate:
 - **`@a-workbench/shared` is built once on start.** The server imports its
   `dist`, and no watcher rebuilds it. Change something in `packages/shared` and
   restart the service.
-- **The data volume is the same `./data`.** You are developing against the
-  same SQLite file and workspace the production compose uses. Point
-  `DATABASE_URL` elsewhere in an `environment:` override if you want them
-  separate.
+- **The database and the data volume are shared.** You are developing against
+  the same `postgres` service (and its `postgres-data` volume) and the same
+  `./data` files the production compose uses. Point `DATABASE_URL` elsewhere in
+  an `environment:` override if you want them separate.
 
 File watching polls (`CHOKIDAR_USEPOLLING=1` in the override), because a
 VM-backed bind mount — Colima, and some Docker Desktop configurations — never
@@ -197,7 +214,9 @@ services:
     environment:
       - PORT=3000
       - NODE_ENV=production
-      - DATABASE_URL=/data/tokens.db
+      - DATABASE_URL=postgres://workbench:change-me@db.example.com:5432/workbench
+      - DATA_DIR=/data
+      - WORKSPACE_DIR=/data/workspace
       - PLUGINS_DIR=/app/custom-plugins
       - SERVER_PUBLIC_URL=https://workbench.example.com
       - PORTAL_URL=https://workbench.example.com
@@ -212,7 +231,9 @@ services:
 docker run -d --name workbench \
   -p 3000:3000 \
   --env-file .env \
-  -e DATABASE_URL=/data/tokens.db \
+  -e DATABASE_URL=postgres://workbench:change-me@db.example.com:5432/workbench \
+  -e DATA_DIR=/data \
+  -e WORKSPACE_DIR=/data/workspace \
   -e PLUGINS_DIR=/app/custom-plugins \
   -e SERVER_PUBLIC_URL=https://workbench.example.com \
   -e PORTAL_URL=https://workbench.example.com \

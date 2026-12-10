@@ -514,7 +514,7 @@ export type ShareChange = string[] | "forbidden" | "empty";
  *
  * `executor`: pass the transaction you are already in (an approval being
  * applied). The function then opens no transaction of its own, which would
- * queue behind yours on SQLite (a hang) and commit separately on PostgreSQL.
+ * commit separately from yours.
  * Because the caller owns the transaction, an "empty" answer has already
  * written the change: the caller must roll back (or not pass `requireNonEmpty`).
  */

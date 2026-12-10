@@ -1,14 +1,12 @@
 ---
 title: Database schema
-description: Every table and column, what writes it, and where the SQLite and PostgreSQL backends differ.
+description: Every table and column, what writes it, and the PostgreSQL behaviours worth knowing when you query it.
 ---
 
-Seven tables. The logical shape is identical on both backends — only the dialect
-differs.
-
-The backend is chosen from `DATABASE_URL` alone: a `postgres://` or `postgresql://`
-prefix selects PostgreSQL, and **anything else is treated as a SQLite file path**.
-There is no separate driver variable.
+The database is PostgreSQL: `DATABASE_URL` is required and must start with
+`postgres://` or `postgresql://`. The column types below are the logical ones. In
+the DDL an autoincrement `INTEGER` primary key is `SERIAL`, a `BLOB` is `BYTEA`,
+and a timestamp default is `EXTRACT(EPOCH FROM NOW())::INTEGER`.
 
 ```mermaid
 erDiagram
@@ -194,8 +192,7 @@ Indexes: `idx_audit_user(user_id, created_at)` and
 `idx_audit_integration(integration, created_at)`.
 
 Rows are written by the audit logger whenever `AUDIT_LOG_DEST` includes `db` (the
-default; `sqlite` is its old name, and `kafka` implies it). It writes to whichever backend
-is configured. With `stdout` alone nothing is written here.
+default; `kafka` implies it). With `stdout` alone nothing is written here.
 
 Nothing prunes this table. Plan retention yourself.
 
@@ -204,8 +201,7 @@ Nothing prunes this table. Plan retention yourself.
 Captured tool-call arguments and results, written only when `AUDIT_PAYLOAD` is `args`
 or `full` (see [Audit log](../deploy/observability.md#audit-log)). One row per
 `audit_log` row that has any. Kept apart so the Activity and Overview scans never read
-the wide columns (SQLite stores a large value inside the row, so it would slow every
-scan), so old payloads can be deleted on their own while the summary rows stay, and so
+the wide columns, so old payloads can be deleted on their own while the summary rows stay, and so
 only the audited admin endpoint reads them.
 
 | Column | Type | Stores |
@@ -219,9 +215,8 @@ only the audited admin endpoint reads them.
 | `result_bytes` | INTEGER | Full size before the cut (UTF-8 bytes) |
 
 A truncated value is no longer valid JSON. Nothing prunes this table either; it grows
-by up to the two caps per tool call, so size the volume (SQLite shares it with the
-credentials) or prune it yourself. Deleting an `audit_log` row deletes its payload on
-PostgreSQL; SQLite enforces the foreign key only with `PRAGMA foreign_keys=ON`.
+by up to the two caps per tool call, so size the database's storage or prune it
+yourself. Deleting an `audit_log` row deletes its payload.
 
 ## `oauth_clients`
 
@@ -270,8 +265,7 @@ Rotating refresh tokens, 30-day TTL.
 
 This table is what `GET /api/agents` reads: live rows grouped by `client_id`, joined
 to `oauth_clients` for the name, reporting the earliest `created_at` and latest
-`expires_at`. The grouping query is dialect-aware — `STRING_AGG` on PostgreSQL,
-`GROUP_CONCAT` on SQLite.
+`expires_at`. The grouping query uses `STRING_AGG`.
 
 Rotation runs SELECT, DELETE, INSERT in one transaction, and single-use is enforced by
 the DELETE affecting exactly one row.
@@ -294,16 +288,11 @@ parse falls back to the default for its key; it never fails startup.
 
 ## Schema initialisation
 
-There is **no versioned migration table**. Schema setup is one idempotent function
-that dispatches on the adapter's dialect, and it is a deliberate explicit call at
-startup rather than an import side effect — which is what lets the test suite stand up
-a throwaway database of either dialect against the exact production DDL.
-
-- **SQLite** runs the `CREATE TABLE IF NOT EXISTS` block, then eleven bare
-  `ALTER TABLE … ADD COLUMN` statements in a try/catch that swallows only
-  `duplicate column name` and rethrows anything else.
-- **PostgreSQL** runs the same tables, then one `ADD COLUMN IF NOT EXISTS` batch —
-  no try/catch needed on 9.6 and later.
+There is **no versioned migration table**. Schema setup is one idempotent function,
+and it is a deliberate explicit call at startup rather than an import side effect,
+which is what lets the test suite stand up a throwaway schema against the exact
+production DDL. It runs a `CREATE TABLE IF NOT EXISTS` block, then one
+`ADD COLUMN IF NOT EXISTS` batch.
 
 The eleven added columns are the ones marked as migrations above: `users.email`,
 `users.google_sub`, `users.api_key_enc`, `users.keycloak_sub`, `users.api_key_sha`,
@@ -316,19 +305,15 @@ The eleven added columns are the ones marked as migrations above: `users.email`,
 Added since that list: `pending_auth.nonce` and `users.disabled_at` (both migrations),
 and the `instance_settings` table (created with the rest of the schema).
 
-## Where the two backends differ
+## PostgreSQL behaviours worth knowing
 
-| Concern | SQLite | PostgreSQL |
-|---|---|---|
-| Autoincrement PK | `INTEGER PRIMARY KEY AUTOINCREMENT` | `SERIAL` |
-| Binary columns | `BLOB` | `BYTEA` |
-| Timestamp default | `unixepoch()` | `EXTRACT(EPOCH FROM NOW())::INTEGER` |
-| Added columns | Eleven `ADD COLUMN` in try/catch | One `ADD COLUMN IF NOT EXISTS` batch |
-| Placeholders | `?` natively | `?` rewritten to `$1, $2, …` before execution |
-| BOOLEAN binding | Accepts `1`/`0` | **Rejects `1`/`0`** — must bind a real boolean |
-| Transactions | Serialized in-process through a queue | Pinned to one pooled client |
+| Concern | Behaviour |
+|---|---|
+| Placeholders | Queries are written with `?`, rewritten to `$1, $2, …` before execution |
+| BOOLEAN binding | **Rejects `1`/`0`**: bind a real boolean |
+| Transactions | Pinned to one pooled client |
 
-> [!WARNING] Three portability traps
+> [!WARNING] Three traps when writing queries
 > **BOOLEAN:** PostgreSQL rejects `1`/`0` for a BOOLEAN column. `audit_log.success`
 > and `users.is_admin` must be bound as real booleans.
 >
@@ -337,33 +322,14 @@ and the `instance_settings` table (created with the rest of the schema).
 > and the JSONB `?`, `?|`, `?&` operators. A blind global replace would corrupt those
 > statements invisibly.
 >
-> **Transactions:** on PostgreSQL a transaction is pinned to one pooled client. A
+> **Transactions:** a transaction is pinned to one pooled client. A
 > stray call on the shared handle inside a transaction callback silently takes a
 > *different* connection and executes outside the transaction. Always use the executor
 > the transaction hands you.
 
-`better-sqlite3` is synchronous while the adapter interface is async, so an `await`
-inside a SQLite transaction callback yields the loop and a second caller could issue
-`BEGIN` mid-transaction. The SQLite adapter chains transactions through a promise
-queue that stays alive across rejections. Only transactions are serialized — single
-statements are already atomic.
+## Coming from SQLite
 
-## Migrating SQLite to PostgreSQL
-
-```bash
-npm run migrate:sqlite-to-postgres -w @workbench/server   # dry run by default
-```
-
-The script applies the production schema to the target first, diffs source and target
-columns and reports any source-only columns it will not copy, refuses a non-empty
-target unless `--allow-nonempty`, copies everything in one transaction with
-`INSERT … ON CONFLICT DO NOTHING`, resyncs every `SERIAL` sequence with `setval`, and
-verifies row counts per table. Nothing is written without `--apply`.
-
-`pending_auth` and `oauth_auth_codes` hold short-lived handshake state. `--skip` them
-unless the cutover is immediate. The script does not cut over — that is a separate
-`DATABASE_URL` change.
-
-> [!DANGER] `ENCRYPTION_KEY` must not change during migration
-> Ciphertext is copied verbatim. A different key on the new deployment makes every
-> migrated token and cookie bundle undecryptable.
+Releases up to v0.36.x could also run on a SQLite file, and shipped the tool that
+copies one into PostgreSQL. Neither exists any more. A deployment still on SQLite
+must migrate on v0.36.x before it upgrades: see
+[Coming from SQLite](../deploy/database.md#coming-from-sqlite).

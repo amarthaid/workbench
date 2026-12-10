@@ -7,6 +7,6 @@ describe("jotsRoot", () => {
   it("defaults to a 'jots' dir next to the database", () => {
     // Wherever the suite's DATABASE_URL points (a temp dir, see
     // vitest.config.ts), jots sit beside it.
-    expect(jotsRoot()).toBe(path.resolve(path.dirname(config.DATABASE_URL), "jots"));
+    expect(jotsRoot()).toBe(path.resolve(config.DATA_DIR, "jots"));
   });
 });

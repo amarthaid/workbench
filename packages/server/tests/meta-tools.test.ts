@@ -155,7 +155,7 @@ describe("meta-tools", () => {
       const { db } = await import("../src/db");
       const { createCustomApp, integrationKey } = await import("../src/custom-apps/store");
       await db.run("DELETE FROM custom_apps");
-      await db.run("INSERT OR IGNORE INTO users (id, email) VALUES (?, ?)", ["user-names", "names@example.com"]);
+      await db.run("INSERT INTO users (id, email) VALUES (?, ?) ON CONFLICT DO NOTHING", ["user-names", "names@example.com"]);
       const app = await createCustomApp({
         userId: "user-names",
         name: "Acme Flows",
@@ -706,7 +706,7 @@ describe("meta-tools", () => {
       const { db } = await import("../src/db");
       const { createCustomApp, integrationKey } = await import("../src/custom-apps/store");
       await db.run("DELETE FROM custom_apps");
-      await db.run("INSERT OR IGNORE INTO users (id, email) VALUES (?, ?)", ["user-names", "names@example.com"]);
+      await db.run("INSERT INTO users (id, email) VALUES (?, ?) ON CONFLICT DO NOTHING", ["user-names", "names@example.com"]);
       const app = await createCustomApp({
         userId: "user-names",
         name: "Acme Flows",

@@ -192,7 +192,7 @@ every profile look freshly used forever.
 
 | Variable | Default | Required | Purpose |
 |---|---|---|---|
-| `BROWSER_PROFILES_DIR` | `<dirname of DATABASE_URL>/browser-profiles` | no | Where per-user profiles live. Defaults next to the database, which is usually not what you want on a small volume |
+| `BROWSER_PROFILES_DIR` | `DATA_DIR/browser-profiles` | no | Where per-user profiles live. Defaults under `DATA_DIR` beside jots and Spaces, which is usually not what you want on a small volume |
 | `BROWSER_SESSION_TTL_SECONDS` | `300` | no | Idle seconds before a live browser process is killed. The profile is kept |
 | `BROWSER_PROFILE_TTL_DAYS` | `30` | no | Age at which a whole profile is deleted. `0` disables profile deletion |
 | `BROWSER_PROFILE_REAP_INTERVAL_SECONDS` | `3600` | no | Sweep interval; also runs once at boot |
