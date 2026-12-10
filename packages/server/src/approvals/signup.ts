@@ -4,6 +4,7 @@ import { db } from "../db";
 import { auditLogger } from "../audit/logger";
 import { isAdminEmail } from "../auth/admin";
 import { getUserStatus, isUserDisabled, setUserStatus } from "../auth/user-status";
+import { notify } from "../notifications";
 import { ACCOUNT_ACTIVATE, PENDING_SIGNUP_CAP } from "./kinds";
 import {
   closeOpenForSubject,
@@ -52,6 +53,10 @@ async function auditSignup(userId: string, tool: string): Promise<void> {
   }
 }
 
+function notifyRequested(requestId: string, userId: string): void {
+  notify({ type: "approval.requested", requestId, kind: ACCOUNT_ACTIVATE, subject: userId, requesterId: userId });
+}
+
 /**
  * Create the user for a first sign-in. With `REQUIRE_SIGNUP_APPROVAL` on (and
  * an email that is not an admin's) the user is created `pending` and its
@@ -70,6 +75,8 @@ export async function createUserForSignup(input: {
   const id = crypto.randomUUID();
   const column = input.provider === "google" ? "google_sub" : "keycloak_sub";
   const pending = approvalRequired(input.email);
+  // Set inside the transaction callback; typed loosely so TS does not narrow it to null.
+  let requestId = null as string | null;
   await db.transaction(async (tx) => {
     if (!pending) {
       await tx.run(`INSERT INTO users (id, email, ${column}) VALUES (?, ?, ?)`, [id, input.email, input.sub]);
@@ -82,9 +89,11 @@ export async function createUserForSignup(input: {
       input.sub,
       Math.floor(Date.now() / 1000),
     ]);
-    await insertRequest(tx, { kind: ACCOUNT_ACTIVATE, subject: id, requesterId: id });
+    requestId = await insertRequest(tx, { kind: ACCOUNT_ACTIVATE, subject: id, requesterId: id });
   });
   if (pending) await auditSignup(id, "account.activate account activation (requested)");
+  // Only once the transaction has committed: a rolled-back sign-up pings nobody.
+  if (pending && requestId) notifyRequested(requestId, id);
   return { id, email: input.email, pending };
 }
 
@@ -119,8 +128,10 @@ async function ensurePendingRequest(userId: string): Promise<boolean> {
   if (await isRecentlyDeclined(userId)) return true;
   if ((await countPending(ACCOUNT_ACTIVATE)) >= PENDING_SIGNUP_CAP) return false;
   // ON CONFLICT DO NOTHING: two sign-ins at once leave one request.
-  if (await insertRequest(db, { kind: ACCOUNT_ACTIVATE, subject: userId, requesterId: userId })) {
+  const requestId = await insertRequest(db, { kind: ACCOUNT_ACTIVATE, subject: userId, requesterId: userId });
+  if (requestId) {
     await auditSignup(userId, "account.activate account activation (requested)");
+    notifyRequested(requestId, userId);
   }
   return false;
 }

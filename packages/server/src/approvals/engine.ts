@@ -4,6 +4,7 @@ import { auditLogger } from "../audit/logger";
 import { currentAuditContext, runWithAuditContext } from "../audit/context";
 import { getKind, type Actor, type InboxRow, type Kind } from "./kinds";
 import { sanitizeText } from "./sanitize";
+import { notify } from "../notifications";
 import {
   cancelRequest,
   decideRequest,
@@ -109,6 +110,9 @@ export async function createRequest(
   });
   // null: the same requester already has one open for it. Nothing to add.
   if (id) {
+    // First, after the insert has committed, so a failing re-read below cannot
+    // skip it. Ids only: never the message.
+    notify({ type: "approval.requested", requestId: id, kind: kind.name, subject, requesterId: requester.userId });
     const created = await getRequest(id);
     if (created) await audit("APPROVAL_REQUEST", kind, created, "requested");
   }
@@ -140,6 +144,21 @@ export async function decide(
   const note = sanitizeText(opts.note) || null;
 
   const settle = async (outcome: DecideOutcome): Promise<DecideResult> => {
+    // Only a real decision pings the requester, and before the re-read below
+    // so a failing read cannot skip it. settle runs after the commit,
+    // so a rolled-back approval never notifies. Moot, auto-rejected and lost
+    // outcomes stay silent.
+    if (outcome === "approved" || outcome === "rejected") {
+      notify({
+        type: "approval.decided",
+        requestId: id,
+        kind: request.kind,
+        subject: request.subject,
+        requesterId: request.requesterId,
+        actorId: actor.userId,
+        outcome,
+      });
+    }
     const current = (await getRequest(id)) ?? request;
     if (outcome !== "lost") {
       await audit(

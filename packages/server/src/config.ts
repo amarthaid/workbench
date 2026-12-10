@@ -101,6 +101,28 @@ export const configSchema = z.object({
   // process applies immediately.
   INSTANCE_SETTINGS_POLL_SECONDS: z.coerce.number().int().positive().default(5),
   PORTAL_URL: z.string().url().default("http://localhost:5173"),
+  // Slack notifications (src/notifications). A bot token from a Slack app
+  // installed in the workspace, with chat:write, users:read and
+  // users:read.email. Unset: notifications are off. The error never echoes the
+  // value.
+  SLACK_NOTIFY_BOT_TOKEN: z
+    .string()
+    .optional()
+    .transform((v) => v?.trim() || undefined)
+    .refine((v) => v === undefined || /^xoxb-/.test(v), {
+      message: "SLACK_NOTIFY_BOT_TOKEN must be a Slack bot token (starts with xoxb-)",
+    }),
+  // Optional channel id (C... or G...) that also gets sign-up notifications.
+  // The bot must be invited to it.
+  SLACK_NOTIFY_ADMIN_CHANNEL: z
+    .string()
+    .optional()
+    .transform((v) => v?.trim() || undefined)
+    .refine((v) => v === undefined || /^[CG][A-Z0-9]{6,}$/.test(v), {
+      message: "SLACK_NOTIFY_ADMIN_CHANNEL must be a Slack channel id, e.g. C0123456789",
+    }),
+  // Notifications waiting to be sent, held in memory. Past it new ones are dropped.
+  NOTIFY_QUEUE_MAX: z.coerce.number().int().positive().default(1000),
   PORTAL_DIST_DIR: z.string().default("./portal"),
   // Upper bound on graceful shutdown after SIGTERM/SIGINT: drain HTTP, close
   // every chromium this process owns, flush audit, close the DB. The process

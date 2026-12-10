@@ -42,6 +42,7 @@ import { recordHttpRequest } from "./telemetry/http-metrics";
 import { browserHostLeaseFailures } from "./telemetry/metrics";
 import { registerMetricsRoute, startMetricsListener } from "./telemetry/metrics-route";
 import { flushAuditDestinations } from "./audit/destinations";
+import { flushNotifications, logNotificationsStatusOnce } from "./notifications";
 import { installAuditContext } from "./audit/context";
 import { trustProxyOption } from "./trust-proxy";
 import { buildShutdownSteps, createSignalHandler, drainWorkers, isDraining, primaryExitCode, runShutdown } from "./shutdown";
@@ -144,6 +145,7 @@ async function main() {
   await registerSpaceRoutes(app);
   await registerSpaceApiRoutes(app);
   await registerApprovalRoutes(app);
+  logNotificationsStatusOnce();
   startSpaceUploadReaper();
   startVaultReaper();
   startRecentReaper();
@@ -235,7 +237,8 @@ function registerShutdown() {
             closeBrowsers: closeAllBrowserSessions,
             stopLease: async () => { await hostLease?.stop(); },
             stopPulse: shutdownAllPulse,
-            flushAudit: flushAuditDestinations,
+            flushAudit: (ms, o) =>
+              Promise.all([flushAuditDestinations(ms, o), o.final ? flushNotifications(ms) : undefined]),
             closeDb: () => db.close(),
           },
           budget

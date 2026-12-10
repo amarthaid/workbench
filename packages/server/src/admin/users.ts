@@ -4,7 +4,8 @@ import { isAdminEmail } from "../auth/admin";
 import { clearApiKey } from "../auth/users";
 import { effectiveStatus, setUserStatus, type UserStatus } from "../auth/user-status";
 import { ACCOUNT_ACTIVATE } from "../approvals/kinds";
-import { closeOpenForSubject } from "../approvals/store";
+import { closeOpenForSubject, pendingRequestFor } from "../approvals/store";
+import { notify } from "../notifications";
 import { countDelegatedSpaces } from "../spaces/store";
 import type { AdminActor } from "../api/admin-scope";
 
@@ -157,10 +158,27 @@ export async function enableUser(actor: AdminActor, id: string): Promise<UserAct
   if (!target) return NOT_FOUND;
   // Enabling a pending user is an approval: the open request closes as approved
   // by this admin, in the same transaction as the status change.
+  // Typed loosely: TS does not see the assignment inside the callback.
+  let approvedId = null as string | null;
   await db.transaction(async (tx) => {
     await setUserStatus(target.id, "active", {}, tx);
-    await closeOpenForSubject(tx, ACCOUNT_ACTIVATE, target.id, "approved", actor.userId, null);
+    const open = await pendingRequestFor(ACCOUNT_ACTIVATE, target.id, target.id, tx);
+    const closed = await closeOpenForSubject(tx, ACCOUNT_ACTIVATE, target.id, "approved", actor.userId, null);
+    if (closed > 0 && open) approvedId = open.id;
   });
+  // After the commit, and only when a request was really approved here: the
+  // same ping an approval from the Approvals queue sends.
+  if (approvedId) {
+    notify({
+      type: "approval.decided",
+      requestId: approvedId,
+      kind: ACCOUNT_ACTIVATE,
+      subject: target.id,
+      requesterId: target.id,
+      actorId: actor.userId,
+      outcome: "approved",
+    });
+  }
   await audit(actor, "ADMIN_USER_ENABLE", "enable", target);
   return { ok: true };
 }
