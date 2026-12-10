@@ -4,7 +4,7 @@ description: Run workbench locally, mint an API key, and point an MCP client at 
 ---
 
 This gets you from a clone to an agent calling `list_integrations` against your own
-server. It takes two secrets, one `.env` file, and one command.
+server. It takes a PostgreSQL database, two secrets, one `.env` file, and one command.
 
 You need Node 20 or 22 (what CI and the Docker image build against) and npm 10.
 
@@ -16,6 +16,19 @@ You need Node 20 or 22 (what CI and the Docker image build against) and npm 10.
 git clone https://github.com/amarthaid/workbench.git
 cd workbench
 npm install
+```
+
+### Start a PostgreSQL
+
+PostgreSQL is the only database, and `DATABASE_URL` is required. `.env.example`
+points at `postgres://workbench:workbench@localhost:5432/workbench`. This starts a
+matching one in Docker; any PostgreSQL you already run works too, as long as
+`DATABASE_URL` in `.env` points at it.
+
+```bash
+docker run -d --name workbench-postgres \
+  -e POSTGRES_USER=workbench -e POSTGRES_PASSWORD=workbench -e POSTGRES_DB=workbench \
+  -p 127.0.0.1:5432:5432 postgres:16
 ```
 
 ### Generate the two required secrets

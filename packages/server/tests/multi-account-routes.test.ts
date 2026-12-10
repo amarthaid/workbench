@@ -34,7 +34,8 @@ vi.mock("../src/auth/oauth", async (orig) => ({
   exchangeCode: vi.fn(async () => ({ access_token: "at-x", refresh_token: "rt-x", expires_in: 3600 })),
 }));
 
-import { applySchema, createDb } from "../src/db";
+import { applySchema } from "../src/db";
+import { freshSchemaDb } from "./helpers/pg";
 import { config } from "../src/config";
 import { registerApiRoutes } from "../src/api/routes";
 import { registry } from "../src/plugins/registry";
@@ -64,7 +65,7 @@ let app: FastifyInstance;
 
 beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-mar-"));
-  adapter = createDb(path.join(dir, "t.db"));
+  adapter = await freshSchemaDb("mar");
   target.current = adapter;
   process.env.FAKEOAUTH_CLIENT_ID = "cid";
   await applySchema(adapter, { multiAccount: true });

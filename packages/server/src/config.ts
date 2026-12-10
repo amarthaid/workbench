@@ -11,6 +11,16 @@ export function parseAdminEmails(raw: string): string[] {
     .filter((e) => e.length > 0);
 }
 
+// PostgreSQL is the only database. Outside tests there is no default.
+const databaseUrl = z
+  .string({ message: "DATABASE_URL is required (postgres://user:pass@host:5432/db)" })
+  .refine((v) => v.startsWith("postgres://") || v.startsWith("postgresql://"), {
+    message: "DATABASE_URL must be a postgres:// or postgresql:// URL",
+  });
+// Only so a test can parse a partial environment; the suite's real database is
+// set by vitest.config.ts.
+const TEST_DATABASE_URL = "postgres://postgres:postgres@127.0.0.1:5432/workbench_test";
+
 export const configSchema = z.object({
   PORT: z.string().default("3000"),
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
@@ -19,10 +29,15 @@ export const configSchema = z.object({
       ? "0000000000000000000000000000000000000000000000000000000000000000"
       : ""
   ),
-  DATABASE_URL: z.string().default("./data/tokens.db"),
+  // PostgreSQL is the only database. No default: a server that boots against
+  // the wrong database is worse than one that refuses to boot.
+  DATABASE_URL: process.env.NODE_ENV === "test" ? databaseUrl.default(TEST_DATABASE_URL) : databaseUrl,
+  // Where files live on disk: browser profiles, jots, Spaces. Each has its own
+  // override (BROWSER_PROFILES_DIR, JOTS_DIR, SPACES_DIR); this is their parent.
+  DATA_DIR: z.string().default("./data"),
   PLUGINS_DIR: z.string().default("./plugins"),
-  // Where audit events go: a comma-separated list of `db` (alias `sqlite`:
-  // the configured DATABASE_URL, SQLite or PostgreSQL), `stdout` and `kafka`.
+  // Where audit events go: a comma-separated list of `db` (the DATABASE_URL
+  // database), `stdout` and `kafka`.
   // `kafka` is always a copy: listing it also writes the database
   // (src/audit/destinations.ts).
   AUDIT_LOG_DEST: z
@@ -30,8 +45,8 @@ export const configSchema = z.object({
     .default("db")
     .refine(
       (v) => v.split(",").map((s) => s.trim()).filter(Boolean).length > 0
-        && v.split(",").map((s) => s.trim()).filter(Boolean).every((s) => ["db", "sqlite", "stdout", "kafka"].includes(s)),
-      { message: "AUDIT_LOG_DEST must be a comma-separated list of db, sqlite, stdout, kafka" }
+        && v.split(",").map((s) => s.trim()).filter(Boolean).every((s) => ["db", "stdout", "kafka"].includes(s)),
+      { message: "AUDIT_LOG_DEST must be a comma-separated list of db, stdout, kafka" }
     ),
   // Tool-call arguments / results in the audit log (src/audit/payload.ts):
   // off (default), args, or full (args + result). Sanitised and capped per
@@ -232,7 +247,7 @@ export const configSchema = z.object({
   JOTS_MAX_BYTES: z.coerce.number().int().positive().default(5_242_880),
   JOTS_MAX_FILES: z.coerce.number().int().positive().default(1000),
   JOTS_UPLOAD_TTL_SECONDS: z.coerce.number().int().positive().default(300),
-  // Where Space files live. Default: `spaces/` next to the SQLite file, like
+  // Where Space files live. Default: `spaces/` under DATA_DIR, like
   // JOTS_DIR. Spaces reuse the jot upload TTL.
   SPACES_DIR: z.string().optional(),
   // Space upload limits, applied like JOTS_MAX_* (per file and to the whole
@@ -267,7 +282,6 @@ export const configSchema = z.object({
   // Milliseconds to wait for a free pool slot before rejecting. 0 = unlimited.
   PG_CONNECT_TIMEOUT_MS: z.coerce.number().int().nonnegative().default(5000),
   // Enable cluster mode — forks os.availableParallelism() worker processes.
-  // Requires a PostgreSQL DATABASE_URL — SQLite cannot be shared across processes.
   CLUSTER_ENABLED: z
     .enum(["true", "false", "1", "0"])
     .default("false")

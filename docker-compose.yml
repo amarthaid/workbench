@@ -9,31 +9,55 @@ services:
     # /authorize and connect(<plugin>) 500 with "<X> not configured".
     env_file:
       - .env
-    # Container-specific overrides — these win over env_file, so .env's dev
-    # values (PORT=3001, NODE_ENV=development, relative DB path) don't leak in
-    # and break the 3000:3000 mapping or the mounted data volume.
+    # Container-specific overrides. These win over env_file, so .env's dev
+    # values (PORT=3001, NODE_ENV=development, a localhost database URL) don't
+    # leak in and break the 3000:3000 mapping or the mounted data volume.
     environment:
       - PORT=3000
       - NODE_ENV=production
-      - DATABASE_URL=/data/tokens.db
+      # The postgres service below. Set POSTGRES_PASSWORD in the shell or in
+      # .env to change the password; it is read by both services.
+      - DATABASE_URL=postgres://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
       # Agent file workspace on the mounted volume. The default is relative to
-      # the process cwd, which inside the image is the container filesystem —
-      # every upload would vanish on the next `up --build`. Sharing ./data with
-      # tokens.db is fine for a local bind mount; a real deployment gives the
+      # the process cwd, which inside the image is the container filesystem:
+      # every upload would vanish on the next `up --build`. One ./data bind
+      # mount for all of these is fine locally; a real deployment gives the
       # workspace its own volume (see .env.example) so filling it cannot take
-      # the database down.
+      # browser profiles, Spaces and jots down with it.
       - WORKSPACE_DIR=/data/workspace
+      # Parent of browser-profiles/, spaces/ and jots/. On the mounted volume
+      # so they survive a rebuild.
+      - DATA_DIR=/data
       - SERVER_PUBLIC_URL=${SERVER_PUBLIC_URL:-http://localhost:3000}
       - PORTAL_URL=${PORTAL_URL:-http://localhost:3000}
       # LOCAL ONLY (do not commit): load external plugins from the mounted dir.
       - PLUGINS_DIR=/app/custom-plugins
     volumes:
+      # Files only: browser profiles, the agent workspace, Spaces and jots.
+      # The database lives in the postgres service's own volume.
       - ./data:/data
       - ../custom-plugins:/app/custom-plugins:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
     # Room for the graceful shutdown (SHUTDOWN_TIMEOUT_MS, 25 s by default):
     # Docker's default of 10 s SIGKILLs the server before it has closed its
     # browsers. See docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
     stop_grace_period: 30s
+
+  postgres:
+    image: postgres:16
+    environment:
+      - POSTGRES_USER=workbench
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-workbench}
+      - POSTGRES_DB=workbench
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U workbench -d workbench"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   sample-oauth:
     build:
@@ -43,5 +67,8 @@ services:
       - "3002:3002"
     environment:
       - NODE_ENV=development
+
+volumes:
+  postgres-data:
 
 # Fix: add SESSION_SECRET for production startup

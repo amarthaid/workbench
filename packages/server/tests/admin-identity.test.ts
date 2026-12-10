@@ -8,7 +8,7 @@ vi.mock("../src/config", () => ({
     NODE_ENV: "test",
     DATABASE_URL: process.env.DATABASE_URL, // pinned to a temp dir by vitest.config.ts
     ADMIN_EMAILS: ["admin@example.com"],
-    AUDIT_LOG_DEST: "sqlite",
+    AUDIT_LOG_DEST: "db",
     CLUSTER_ENABLED: false,
   },
 }));
@@ -137,7 +137,9 @@ describe("attribute declarations", () => {
     ]);
   });
   it("DELETE is refused with 409 ATTRIBUTE_IN_USE while a Space action references it", async () => {
-    const cols = await db.all<{ name: string }>("PRAGMA table_info(spaces)");
+    const cols = await db.all<{ name: string }>(
+      "SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'spaces'"
+    );
     const had = cols.some((c) => c.name === "actions");
     if (!had) await db.exec("ALTER TABLE spaces ADD COLUMN actions TEXT");
     try {

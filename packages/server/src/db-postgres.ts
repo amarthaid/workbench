@@ -2,7 +2,7 @@ import { Pool, type PoolClient } from "pg";
 import type { DbAdapter, DbExecutor, SqlParam } from "./db-adapter";
 
 /**
- * Rewrite SQLite-style `?` placeholders to PostgreSQL's `$1, $2, …`.
+ * Rewrite `?` placeholders to PostgreSQL's `$1, $2, …`.
  *
  * Deliberately not a blind `String.replace(/\?/g, …)`: a `?` can legitimately
  * appear inside a string literal (`WHERE path LIKE '%?%'`), inside a quoted

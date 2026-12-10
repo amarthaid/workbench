@@ -25,7 +25,8 @@ vi.mock("../../src/db", async (orig) => {
   return { ...real, db };
 });
 
-import { applySchema, createDb, db } from "../../src/db";
+import { applySchema, db } from "../../src/db";
+import { freshSchemaDb } from "../helpers/pg";
 import { config } from "../../src/config";
 import { installAuditContext } from "../../src/audit/context";
 import { signSession } from "../../src/auth/session";
@@ -86,7 +87,7 @@ const pinsOf = async () => (await getSpace("s1"))!.delegateAccounts;
 
 beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-spacc-"));
-  adapter = createDb(path.join(dir, "t.db"));
+  adapter = await freshSchemaDb("spacc");
   target.current = adapter;
   await applySchema(adapter, { multiAccount: true });
   wireAccountPauses();

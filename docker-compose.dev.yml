@@ -19,8 +19,11 @@ services:
     environment:
       - PORT=3001
       - NODE_ENV=development
-      - DATABASE_URL=/data/tokens.db
+      # Same postgres service and data volume as the production compose (the
+      # service, its healthcheck and depends_on come from docker-compose.yml).
+      - DATABASE_URL=postgres://workbench:${POSTGRES_PASSWORD:-workbench}@postgres:5432/workbench
       - WORKSPACE_DIR=/data/workspace
+      - DATA_DIR=/data
       # Both on the portal's origin, pinned rather than `${VAR:-…}`. Vite
       # proxies every server path, so one origin serves the SPA and the API,
       # and the Google/Keycloak redirect URI registered for the production
@@ -46,6 +49,9 @@ services:
       - /app/packages/portal/node_modules
       - ./data:/data
       - ../custom-plugins:/app/custom-plugins:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
     # @a-workbench/shared is consumed through its dist, which no watcher
     # rebuilds — build it once on start. Vite must bind 0.0.0.0 to be reachable
     # through the port mapping; its proxy to :3001 is the same container.
@@ -53,3 +59,23 @@ services:
       - sh
       - -c
       - npm run build -w @a-workbench/shared && (npm run dev -w @a-workbench/server & npm run dev -w @a-workbench/portal -- --host 0.0.0.0; wait)
+
+  # Declared here as well so this file is valid on its own. Layered over
+  # docker-compose.yml (the documented way to run it) the two definitions
+  # merge into one service.
+  postgres:
+    image: postgres:16
+    environment:
+      - POSTGRES_USER=workbench
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-workbench}
+      - POSTGRES_DB=workbench
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U workbench -d workbench"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:

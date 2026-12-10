@@ -20,7 +20,7 @@ vi.mock("../src/config", () => ({
     PORT: "3000",
     DATABASE_URL: process.env.DATABASE_URL, // pinned to a temp dir by vitest.config.ts
     PLUGINS_DIR: "./plugins",
-    AUDIT_LOG_DEST: "sqlite",
+    AUDIT_LOG_DEST: "db",
     AUDIT_LOG_KAFKA_TOPIC: "audit-log",
     SERVER_PUBLIC_URL: "http://localhost:3000",
   },
@@ -1952,7 +1952,7 @@ describe("API routes", () => {
       await setPermission({ userId: "user-1", capability: "custom_apps.create", effect: "allow", grantedBy: "u-admin" });
     });
 
-    // All test files share one SQLite DB: leave no custom_apps rows for others.
+    // All test files share one database: leave no custom_apps rows for others.
     afterEach(async () => {
       await db.run("DELETE FROM custom_apps");
       await db.run("DELETE FROM connections");

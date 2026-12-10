@@ -6,9 +6,9 @@ vi.mock("../src/config", () => ({
     SESSION_SECRET: "test-session-secret-32-chars-long!!",
     ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000",
     NODE_ENV: "test",
-    DATABASE_URL: process.env.DATABASE_URL, // pinned to a temp dir by vitest.config.ts
+    DATABASE_URL: process.env.DATABASE_URL, // the per-run schema, see vitest.config.ts
     ADMIN_EMAILS: ["admin@example.com"],
-    AUDIT_LOG_DEST: "sqlite",
+    AUDIT_LOG_DEST: "db",
     CLUSTER_ENABLED: false,
   },
 }));
@@ -103,7 +103,7 @@ beforeEach(async () => {
     await db.exec(`DELETE FROM ${t}`);
   }
   config.ADMIN_EMAILS = ["admin@example.com"];
-  config.AUDIT_LOG_DEST = "sqlite";
+  config.AUDIT_LOG_DEST = "db";
   config.CLUSTER_ENABLED = false;
 });
 
@@ -136,9 +136,9 @@ describe("GET /api/admin/overview/instance", () => {
     expect(res.statusCode).toBe(200);
     expect(JSON.parse(res.body)).toEqual({
       version: expect.stringMatching(/^\d+\.\d+\.\d+/),
-      db_backend: "sqlite",
+      db_backend: "postgres",
       cluster_enabled: false,
-      audit_log_dest: "db", // normalised: `sqlite` is the old name for the configured database
+      audit_log_dest: "db",
       audit_stored: true,
       user_count: 2,
       admin_count: 1,
@@ -266,7 +266,7 @@ describe("GET /api/admin/overview/activity", () => {
     expect(byStatus.events.map((e: { tool: string }) => e.tool)).toEqual(["bad_tool"]);
   });
 
-  it("says events are not stored when the audit destination is not sqlite", async () => {
+  it("says events are not stored when the audit destination is not the database", async () => {
     config.AUDIT_LOG_DEST = "stdout";
     await seedEvent({ userId: "user-dev" });
     const body = JSON.parse((await get("/api/admin/overview/activity")).body);

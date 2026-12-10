@@ -1,5 +1,5 @@
 /**
- * Data layer for multiple accounts per integration, on SQLite and (when
+ * Data layer for multiple accounts per integration, on PostgreSQL (in the isolated schema
  * TEST_POSTGRES_URL is set) PostgreSQL. The same assertions run on both.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
@@ -45,8 +45,7 @@ const flag = config as unknown as { MULTI_ACCOUNT_ENABLED: boolean };
 const tok = (n: string) => ({ accessToken: `at-${n}`, refreshToken: `rt-${n}`, scopes: "s" });
 
 const backends = [
-  { name: "sqlite", enabled: true },
-  { name: "postgres", enabled: !!PG_URL },
+  { name: "postgres", enabled: true },
 ];
 
 for (const backend of backends) {
@@ -62,7 +61,7 @@ for (const backend of backends) {
 
     beforeAll(() => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-ma-"));
-      adapter = backend.name === "sqlite" ? createDb(path.join(dir, "t.db")) : createDb(PG_URL as string);
+      adapter = createDb(PG_URL as string);
       target.current = adapter;
     });
     afterAll(async () => {
@@ -382,22 +381,6 @@ for (const backend of backends) {
         expect(rows).toHaveLength(1);
         expect(rows[0].account).toBe("default");
       });
-
-      if (backend.name === "sqlite") {
-        it("a second flag-on boot rebuilds nothing, and a column added later does not abort it", async () => {
-          await fresh(true);
-          await storeToken("u1", "slack", tok("a"));
-          const root = () => adapter.get<{ rootpage: number }>("SELECT rootpage FROM sqlite_master WHERE name = 'connections'");
-          const before = await root();
-          // A rebuild would refuse a column it does not know; the partial unique
-          // indexes must never be taken for the old key.
-          await adapter.exec("ALTER TABLE connections ADD COLUMN added_later TEXT");
-          await applySchema(adapter, { multiAccount: true });
-          await applySchema(adapter, { multiAccount: true });
-          expect(await root()).toEqual(before);
-          expect((await getToken("u1", "slack"))?.accessToken).toBe("at-a");
-        });
-      }
 
       it("the swap preserves rows, ids and the default flag", async () => {
         await fresh(false);

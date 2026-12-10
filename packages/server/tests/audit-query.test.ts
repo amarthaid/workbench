@@ -13,7 +13,7 @@ import {
 const NOW = Math.floor(Date.now() / 1000);
 
 // Insert one audit row. `success` is a real boolean: the column is BOOLEAN and
-// PostgreSQL rejects 1/0 for it; the SQLite adapter converts on the way in.
+// PostgreSQL rejects 1/0 for it.
 async function seed(o: {
   userId: string;
   integration?: string | null;

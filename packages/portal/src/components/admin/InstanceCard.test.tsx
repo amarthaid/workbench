@@ -8,9 +8,9 @@ vi.mock("../../api", () => api);
 
 const info = {
   version: "0.30.0",
-  db_backend: "sqlite",
+  db_backend: "postgres",
   cluster_enabled: false,
-  audit_log_dest: "sqlite",
+  audit_log_dest: "db",
   audit_stored: true,
   user_count: 3,
   admin_count: 1,
@@ -29,7 +29,7 @@ describe("InstanceCard", () => {
     const table = await screen.findByRole("table", { name: "Instance settings" });
     const rows = within(table).getAllByRole("row").map((r) => r.textContent);
     expect(rows).toEqual(
-      expect.arrayContaining(["Version0.30.0", "Databasesqlite", "ClusterOff", "Audit logsqlite", "Users3", "Allowlisted admins1"])
+      expect.arrayContaining(["Version0.30.0", "Databasepostgres", "ClusterOff", "Audit logdb", "Users3", "Allowlisted admins1"])
     );
   });
 

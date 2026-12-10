@@ -19,7 +19,7 @@ project's field notes. The table is the index. The sections below carry the deta
 | Container boots, every integration missing, 14× `ERR_MODULE_NOT_FOUND` | Relative `PLUGINS_DIR` reaching `import()` as a bare specifier | Fixed in the loader; if you see it, you are on an old build |
 | Cookie capture fails, `fetch failed` on the CDP port | Chromium refuses to run as root without `--no-sandbox` | Passed unconditionally now; check the captured stderr tail |
 | Chromium exits code 21, "profile appears to be in use … on another computer" | Stale `SingletonLock` on a shared volume after an unclean pod exit | Cleared before every spawn; check volume permissions if it persists |
-| Volume fills; `tokens.db` writes fail | Browser profiles growing unbounded | Disk-discipline flags, cache trim, and the profile reaper — see below |
+| Data volume fills; profile, Space and jot writes fail | Browser profiles growing unbounded | Disk-discipline flags, cache trim, and the profile reaper (see below) |
 | Portal capture or cancel returns 400 `FST_ERR_CTP_EMPTY_JSON_BODY` | A bodyless POST declaring `Content-Type: application/json` | Send no content-type on bodyless POSTs |
 | Slack tool "succeeds" but nothing happened | Slack returns HTTP 200 with `{"ok":false}` | Read `ok` in the result payload, not the transport status |
 | GitHub connect fails with `Unexpected token` during token exchange | GitHub returns form-urlencoded unless asked otherwise | `Accept: application/json` is sent now; check you are on a current build |
@@ -166,7 +166,7 @@ serialised through the profile lock, so any file found there is stale by definit
 
 ### Browser profiles fill the volume
 
-**Symptom:** the volume holding `tokens.db` reaches capacity. Profiles are the bulk of
+**Symptom:** the volume holding the browser profiles reaches capacity. Profiles are the bulk of
 it, and a large share is duplicated Safe Browsing blocklists — one per profile.
 
 **Cause:** persistent per-user profiles were introduced without anything reclaiming them.
@@ -257,14 +257,13 @@ need `pipeline` and `pipeline:write`, which existing connections do not have.
 
 ### PostgreSQL rejects `1` and `0` for a BOOLEAN column
 
-**Symptom:** an insert that works on SQLite fails on PostgreSQL.
+**Symptom:** an insert that binds `1` or `0` to a boolean column fails.
 
-**Cause:** SQLite stores booleans as integers and accepts `1`/`0` anywhere. PostgreSQL's
-`BOOLEAN` type rejects an integer.
+**Cause:** PostgreSQL's `BOOLEAN` type rejects an integer. Code written against an
+engine that stores booleans as integers (SQLite, MySQL) carries this habit over.
 
-**Fix:** bind a real JavaScript boolean. The audit writer does this deliberately for
-`audit_log.success`, and the SQLite adapter converts on the way in — so one binding works
-on both backends.
+**Fix:** bind a real JavaScript boolean. The audit writer does this for
+`audit_log.success`.
 
 Adjacent PostgreSQL traps in the same area, if you are writing queries:
 

@@ -21,7 +21,7 @@ vi.mock("../src/config", () => ({
     PORT: "3000",
     DATABASE_URL: process.env.DATABASE_URL, // pinned to a temp dir by vitest.config.ts
     PLUGINS_DIR: "./plugins",
-    AUDIT_LOG_DEST: "sqlite",
+    AUDIT_LOG_DEST: "db",
     AUDIT_LOG_KAFKA_TOPIC: "audit-log",
   },
 }));

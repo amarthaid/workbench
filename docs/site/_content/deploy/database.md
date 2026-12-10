@@ -1,47 +1,56 @@
 ---
 title: Database
-description: Choosing SQLite or PostgreSQL, what else derives from DATABASE_URL, migrating between them, cluster mode, and the dialect traps that reach operators.
+description: PostgreSQL is the only backend. The connection string, where files live, coming from SQLite, cluster mode, and the dialect traps that reach operators.
 ---
 
-One variable selects the backend. `DATABASE_URL` starting with `postgres://` or
-`postgresql://` gets the PostgreSQL adapter. **Anything else is treated as a
-SQLite file path.** There is no separate driver setting.
+PostgreSQL is the only database. `DATABASE_URL` is required and must start with
+`postgres://` or `postgresql://`. There is no default and no other driver: with
+the variable unset, or set to anything else (a file path included), the server
+prints the reason and refuses to boot.
 
 ```bash
-DATABASE_URL=/data/tokens.db                                  # SQLite
-DATABASE_URL=postgres://user:pw@db.internal:5432/workbench    # PostgreSQL
+DATABASE_URL=postgres://workbench:change-me@db.example.com:5432/workbench
 ```
 
-The default is `./data/tokens.db`. Both backends implement the same adapter
-contract and run the same logical schema, so a deployment can move between them.
+Starting against an empty database creates the schema, so a new deployment needs
+only a database and a role that may create tables in it. The Compose file in the
+repository brings its own `postgres:16` service: see
+[Docker](docker.md#compose-services).
 
-> [!WARNING] The relative default resolves against the process working directory
-> `./data/tokens.db` is not anchored to the repository root. `npm run dev` starts
-> the server with its cwd set to `packages/server`, so the file lands at
-> `packages/server/data/tokens.db` — not the repo-root `data/` that
-> `docker-compose.yml` bind-mounts to `/data`. The same applies to the other two
-> relative defaults, `PLUGINS_DIR=./plugins` and `PORTAL_DIST_DIR=./portal`. Use an
-> absolute path anywhere it matters. The Compose file does exactly that with
-> `DATABASE_URL=/data/tokens.db`.
+## Files that do not live in the database
 
-## What else derives from `DATABASE_URL`
+The database holds users, credentials, sessions and the audit log. Four kinds of
+files stay on disk. Three of them default to a subdirectory of `DATA_DIR`
+(default `./data`), and each has its own override:
 
-When it is a file path, two other directories default to siblings of the database
-file's own directory:
+| Path | Default | Override | Holds |
+|---|---|---|---|
+| Browser profiles | `DATA_DIR/browser-profiles` | `BROWSER_PROFILES_DIR` | One persistent Chromium profile per user |
+| Jots file store | `DATA_DIR/jots` | `JOTS_DIR` | Deployed jot files |
+| Spaces file store | `DATA_DIR/spaces` | `SPACES_DIR` | Deployed Space files |
+| Agent workspace | `./data/workspace` | `WORKSPACE_DIR` | Per-user agent files |
 
-| Path | Default | Override |
-|---|---|---|
-| Browser profiles | `dirname(DATABASE_URL)/browser-profiles` | `BROWSER_PROFILES_DIR` |
-| Jots file store | `dirname(DATABASE_URL)/jots` | `JOTS_DIR` |
+Nothing is derived from `DATABASE_URL` any more (these once defaulted to siblings
+of the SQLite file). Put `DATA_DIR` on a persistent volume and make it absolute:
+a relative path resolves against the process working directory, and `npm run dev`
+starts the server with its cwd set to `packages/server`. The Compose file sets
+`DATA_DIR=/data` and `WORKSPACE_DIR=/data/workspace`, which is where an older
+SQLite deployment already kept these directories.
 
-That matters for two reasons. Chromium profiles grow — they filled a shared volume
-to 88% in production once — so they share a disk budget with the database unless
-you point `BROWSER_PROFILES_DIR` elsewhere. And when you switch `DATABASE_URL` to
-a PostgreSQL URL, its dirname is no longer a meaningful filesystem path: set
-`BROWSER_PROFILES_DIR` and `JOTS_DIR` explicitly.
+> [!WARNING] Already on PostgreSQL without the three overrides?
+> Before `DATA_DIR` existed, the three directories defaulted to the "directory" of
+> `DATABASE_URL`. With a PostgreSQL URL that was never a sensible path: the files
+> ended up in a directory named after the URL's scheme and host, relative to the
+> server's working directory. If your deployment relied on that implicit location,
+> find where the `browser-profiles`, `jots` and `spaces` directories actually are
+> and set `DATA_DIR` to their parent (or set the three overrides) before you
+> upgrade. Otherwise the server starts with empty directories under `./data`:
+> users are logged out of cookie integrations and deployed jots and Spaces are
+> not found.
 
-Relocating the directories is only half the answer — these are the knobs that
-bound what they hold:
+Chromium profiles grow (they filled a shared volume to 88% in production once), so
+give them a disk budget of their own where you can. These are the knobs that bound
+what the directories hold:
 
 | Variable | Default | Bounds |
 |---|---|---|
@@ -147,79 +156,61 @@ Column-level detail is in [database schema](../reference/database-schema.md).
 
 ## Schema initialization
 
-There is no versioned migration table. `applySchema()` dispatches on the adapter's
-dialect and is idempotent: a `CREATE TABLE IF NOT EXISTS` block followed by
-additive column adds. On SQLite those are bare `ALTER TABLE … ADD COLUMN`
-statements in a try/catch that swallows only "duplicate column name" and rethrows
-everything else. On PostgreSQL they are one `ADD COLUMN IF NOT EXISTS` batch.
+There is no versioned migration table. `applySchema()` is idempotent: a
+`CREATE TABLE IF NOT EXISTS` block followed by additive column adds in one
+`ADD COLUMN IF NOT EXISTS` batch.
 
 It runs from an explicit `initDb()` call at boot, before plugins load and before
 routes register — not as an import side effect. There is nothing to run by hand.
 Starting the server against an empty database creates the schema.
 
-## Migrating SQLite to PostgreSQL
+## Coming from SQLite
 
-The migration script lives in `packages/server/src/migrate/` and is a dry run
-unless you pass `--apply`.
+Releases up to v0.36.x could also run on a SQLite file. That backend is gone, and
+so is the migration tool that moved a SQLite file into PostgreSQL: the last
+release that ships it is v0.36.x. If your deployment still runs on SQLite, migrate
+**before** you upgrade.
 
 :::steps
 
-### Point it at a source and a target
+### Stay on v0.36.x and migrate
 
-Source resolution: `SOURCE_SQLITE_PATH`, else `DATABASE_URL` when it is a file
-path, else `/data/tokens.db`. Target: `TARGET_DATABASE_URL` (must start
-`postgres://` or `postgresql://`, or it throws), else the libpq variables
-`PGHOST`, `PGPORT` (default 5432), `PGUSER`, `PGPASSWORD`, `PGDATABASE`.
+On the v0.36.x release, with a PostgreSQL database ready, run the migration. It is
+a dry run unless you pass `--apply`:
 
 ```bash
 export SOURCE_SQLITE_PATH=/data/tokens.db
-export TARGET_DATABASE_URL=postgres://user:pw@db.internal:5432/workbench
+export TARGET_DATABASE_URL=postgres://workbench:change-me@db.example.com:5432/workbench
+
+npm run migrate:sqlite-to-postgres -w @a-workbench/server              # dry run
+npm run migrate:sqlite-to-postgres -w @a-workbench/server -- --apply
 ```
 
-Passwords are redacted from the script's log output.
+The v0.36.x documentation describes the options (skipping short-lived handshake
+tables, a non-empty target) and how to run it inside the container.
 
-### Dry run
+### Cut over on v0.36.x
 
-```bash
-npm run migrate:sqlite-to-postgres -w @workbench/server
-```
+Still on v0.36.x, set `DATABASE_URL` to the PostgreSQL URL. On that release the
+file directories default to siblings of the database file, so also set
+`BROWSER_PROFILES_DIR`, `JOTS_DIR` and `SPACES_DIR` to the directories you already
+use. Restart, and check that sign-in and a tool call work.
 
-Inside the container the built script is invoked directly:
+### Upgrade
 
-```bash
-tsx server/migrate/sqlite-to-postgres.js
-```
-
-The dry run applies the production schema to the target, diffs source against
-target columns and reports any source-only column that will not be copied, and
-refuses a non-empty target unless you pass `--allow-nonempty`.
-
-### Apply
-
-```bash
-npm run migrate:sqlite-to-postgres -w @workbench/server -- --apply --skip=pending_auth,oauth_auth_codes
-```
-
-`pending_auth` and `oauth_auth_codes` are minutes-lived handshake state. Skip them
-unless the cutover is immediate.
-
-The copy is one transaction, batched and rowid-paged, inserting with
-`ON CONFLICT DO NOTHING`. Afterwards every `SERIAL` sequence is resynced with
-`setval` — without that the next insert collides on the primary key — and the row
-count of each target table is verified against the source, throwing on a mismatch.
-
-### Cut over
-
-The script does not switch anything. Change `DATABASE_URL` to the PostgreSQL URL
-and restart. Set `BROWSER_PROFILES_DIR` and `JOTS_DIR` at the same time.
+Only now move to a release without SQLite. A newer release started with a file
+path in `DATABASE_URL` does not read the file: it refuses to boot. Keep the three
+directory variables, or replace them with `DATA_DIR` set to their common parent
+(`/data` when the SQLite file was `/data/tokens.db`).
 
 :::
 
 > [!DANGER] `ENCRYPTION_KEY` must not change
-> Ciphertext is copied verbatim — access tokens, refresh tokens, cookie bundles,
-> and the stored API-key copies are all AES-256-GCM blobs. The key is read once at
-> module load, so there is no re-encryption path and no rotation story. Migrate
-> with the same `ENCRYPTION_KEY`, and back it up as carefully as the database
+> Stored credentials are ciphertext: access tokens, refresh tokens, cookie bundles,
+> and the stored API-key copies are all AES-256-GCM blobs, and the migration copies
+> them verbatim. The key is read once at module load, so there is no re-encryption
+> path and no rotation story. Keep the same `ENCRYPTION_KEY` across the migration
+> and across any later database move, and back it up as carefully as the database
 > itself. Change it and every user must reconnect every integration.
 
 ## Cluster mode
@@ -227,10 +218,6 @@ and restart. Set `BROWSER_PROFILES_DIR` and `JOTS_DIR` at the same time.
 `CLUSTER_ENABLED=true` forks one worker per `availableParallelism()`. Accepted
 values are exactly `true`, `false`, `1`, `0` — anything else is a validation error
 at boot, not a falsy value.
-
-**Cluster mode requires PostgreSQL.** With a SQLite `DATABASE_URL` the process
-prints an explicit message and exits 1. SQLite cannot be safely shared across
-processes.
 
 Connection budgeting is the thing to get right:
 
@@ -280,10 +267,6 @@ custom query written against the wrong assumption breaks.
 
 | Behaviour | Consequence |
 |---|---|
-| PostgreSQL rejects `1`/`0` for a `BOOLEAN` column | `audit_log.success` and `users.is_admin` are bound as real booleans; the SQLite adapter converts on the way in |
+| PostgreSQL rejects `1`/`0` for a `BOOLEAN` column | `audit_log.success` and `users.is_admin` are bound as real booleans |
 | `?` is not always a placeholder | The adapter's parameter rewriter is a hand-written SQL scanner that skips comments, string literals, quoted identifiers and dollar-quoted strings, and leaves the JSONB `?`, `?|`, `?&` operators alone |
 | A transaction is pinned to one pooled client | Inside a `transaction()` callback you must use the executor handed to you — a stray call on the shared `db` silently takes a different connection and runs outside the transaction |
-| SQLite transactions are serialized in-process | `better-sqlite3` is synchronous behind an async API, so the SQLite adapter chains transactions through a queue to avoid "cannot start a transaction within a transaction" |
-
-The audit log's `sqlite` destination writes through the shared adapter, so despite
-the name it inserts into whichever backend is configured, PostgreSQL included.

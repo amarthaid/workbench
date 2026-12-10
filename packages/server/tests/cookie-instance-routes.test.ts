@@ -53,7 +53,8 @@ vi.mock("../src/auth/browser-session", async (orig) => ({
   })),
 }));
 
-import { applySchema, createDb } from "../src/db";
+import { applySchema } from "../src/db";
+import { freshSchemaDb } from "./helpers/pg";
 import { config } from "../src/config";
 import { registerApiRoutes } from "../src/api/routes";
 import { registry } from "../src/plugins/registry";
@@ -112,7 +113,7 @@ async function fresh(multi: boolean) {
 
 beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-cir-"));
-  adapter = createDb(path.join(dir, "t.db"));
+  adapter = await freshSchemaDb("cir");
   target.current = adapter;
   await applySchema(adapter, { multiAccount: false });
   vi.spyOn(registry, "getIntegration").mockImplementation(((n: string) =>

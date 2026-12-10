@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   DbDestination,
-  SqliteDestination,
   StdoutDestination,
   FanOutDestination,
   createDestination,
@@ -45,10 +44,6 @@ describe("audit destinations", () => {
     ]);
   });
 
-  it("SqliteDestination is the old name of the db destination", () => {
-    expect(SqliteDestination).toBe(DbDestination);
-  });
-
   it("stdout destination prints json", () => {
     const logs: string[] = [];
     vi.spyOn(console, "log").mockImplementation((msg: string) => void logs.push(msg));
@@ -69,12 +64,11 @@ describe("AUDIT_LOG_DEST parsing", () => {
   it.each([
     [undefined, ["db"]],
     ["", ["db"]],
-    ["sqlite", ["db"]],
     ["db", ["db"]],
     ["stdout", ["stdout"]],
     ["kafka", ["db", "kafka"]], // kafka is only ever a copy
     ["stdout,kafka", ["db", "stdout", "kafka"]],
-    [" kafka , sqlite ", ["db", "kafka"]],
+    [" kafka , db ", ["db", "kafka"]],
     ["db,stdout", ["db", "stdout"]],
   ])("%j → %j", (raw, want) => {
     expect(parseAuditDest(raw as string | undefined)).toEqual(want);

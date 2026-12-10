@@ -22,8 +22,9 @@ values so the suite runs without setup.
 > It is the AES-256-GCM key for every stored OAuth token, cookie bundle, and API key,
 > read once at module load. There is no re-encryption path. If you change it or lose
 > it, every stored credential becomes undecryptable and every user must reconnect
-> every integration. It must also stay identical across a SQLite-to-PostgreSQL
-> migration, which copies ciphertext verbatim. Back it up with the same care as the
+> every integration. It must also stay identical across any database move
+> (a dump and restore, or the [migration from SQLite](../deploy/database.md#coming-from-sqlite)),
+> because ciphertext is copied verbatim. Back it up with the same care as the
 > database.
 
 ## Core
@@ -49,7 +50,8 @@ values so the suite runs without setup.
 
 | Variable | Type / validation | Default | Required | Purpose |
 |---|---|---|---|---|
-| `DATABASE_URL` | string | `./data/tokens.db` | no | Backend selector and connection string. A `postgres://` or `postgresql://` prefix selects PostgreSQL; anything else is a SQLite file path |
+| `DATABASE_URL` | string starting `postgres://` or `postgresql://` | none | **yes** | PostgreSQL connection string. Unset, or anything else (a file path included), and the server refuses to boot |
+| `DATA_DIR` | string | `./data` | no | Parent directory for files kept on disk: `browser-profiles/`, `jots/` and `spaces/`, each with its own override. Relative paths resolve against the process working directory |
 | `PG_POOL_MAX` | positive integer | `2` | no | Maximum pooled connections **per worker** |
 | `PG_CONNECT_TIMEOUT_MS` | non-negative integer | `5000` | no | Milliseconds to wait for a free pool slot. `0` = unlimited |
 
@@ -90,7 +92,7 @@ not portal-side.
 
 | Variable | Type / validation | Default | Required | Purpose |
 |---|---|---|---|---|
-| `BROWSER_PROFILES_DIR` | string | `dirname(DATABASE_URL)/browser-profiles` | no | Root for per-user Chromium profiles |
+| `BROWSER_PROFILES_DIR` | string | `DATA_DIR/browser-profiles` | no | Root for per-user Chromium profiles |
 | `BROWSER_SESSION_TTL_SECONDS` | positive integer | `300` | no | Idle cutoff before a warm browser session is killed. Checked every 30 seconds |
 | `BROWSER_LAUNCH_TIMEOUT_MS` | positive integer | `15000` | no | How long a chromium launch may take to bring DevTools up before the call fails. A cold start in a container measured 5.3 s; raise it on slow storage or small nodes |
 | `BROWSER_LOCK_WAIT_MS` | integer, 0 to 25000 | `10000` | no | How long a Chromium spawn waits for a profile `SingletonLock` held by a **live** owner (another pod, or another worker on this host) to be released after asking it to close that browser. The owner normally does so in 1-2 s. Past the wait the spawn fails with the retryable `BROWSER_BUSY_ELSEWHERE` and the lock is left alone; it is never deleted while its owner is alive. A lock whose host lease has lapsed is cleared at once. Capped below the 30 s browser forward timeout. See [graceful shutdown](../field-notes/2026-12-04-graceful-shutdown-rolling-deploy.md) |
@@ -132,7 +134,7 @@ boot.
 
 | Variable | Type / validation | Default | Required | Purpose |
 |---|---|---|---|---|
-| `JOTS_DIR` | string | `dirname(DATABASE_URL)/jots` | no | Root for deployed jot files |
+| `JOTS_DIR` | string | `DATA_DIR/jots` | no | Root for deployed jot files |
 | `JOTS_MAX_BYTES` | positive integer | `5242880` (5 MiB) | no | Per-file and total decompressed size cap |
 | `JOTS_MAX_FILES` | positive integer | `1000` | no | Maximum files in one archive, enforced during extraction |
 | `JOTS_UPLOAD_TTL_SECONDS` | positive integer | `300` | no | Lifetime of a single-use upload token |
@@ -141,7 +143,7 @@ boot.
 
 | Variable | Type / validation | Default | Required | Purpose |
 |---|---|---|---|---|
-| `SPACES_DIR` | string | `dirname(DATABASE_URL)/spaces` | no | Root for deployed Space files |
+| `SPACES_DIR` | string | `DATA_DIR/spaces` | no | Root for deployed Space files |
 | `SPACES_MAX_BYTES` | positive integer | `52428800` (50 MiB) | no | Per-file and total decompressed size cap on a Space upload, and on a patch's merged tree |
 | `SPACES_MAX_FILES` | positive integer | `1000` | no | Maximum files in one Space, enforced during extraction and after a patch |
 | `SPACES_DELEGATED_RAW_CALLS` | `true`, `false`, `1` or `0` | `false` | no | A delegated Space must use [actions](../integrations/spaces.md#space-actions). Set `true` to let a delegated Space without actions keep raw tool calls with the owner's access while you migrate. Without it such a Space pauses with reason `actions_required`. A stopgap: it lends every declared tool with any input |
@@ -158,9 +160,8 @@ Space uploads use `JOTS_UPLOAD_TTL_SECONDS` for their token lifetime.
 Note the enum: an arbitrary truthy-looking string such as `yes` is a **validation
 error** that crashes the boot, not a falsy value.
 
-> [!WARNING] Cluster mode requires PostgreSQL and multiplies connections
-> With a SQLite `DATABASE_URL` the process exits with status 1 and a clear message —
-> SQLite cannot be shared across processes. The total connection count becomes
+> [!WARNING] Cluster mode multiplies connections
+> The total connection count becomes
 > `PG_POOL_MAX × worker count`, which must stay well under the server's
 > `max_connections`. In-flight connection records are held in process-local
 > maps, so they are not shared across workers. (The SSO nonce is stored in the
@@ -170,7 +171,7 @@ error** that crashes the boot, not a falsy value.
 
 | Variable | Type / validation | Default | Required | Purpose |
 |---|---|---|---|---|
-| `AUDIT_LOG_DEST` | comma-separated `db` \| `sqlite` \| `stdout` \| `kafka` | `db` | no | Where audit events go. `kafka` is a copy and always implies `db` |
+| `AUDIT_LOG_DEST` | comma-separated `db` \| `stdout` \| `kafka` | `db` | no | Where audit events go. `kafka` is a copy and always implies `db` |
 | `TRUST_PROXY` | `true` \| hop count \| comma-separated IPs / CIDRs | unset (trust none) | no | Proxies whose `X-Forwarded-For` is believed, so the audit log's `source_ip` and the request log's `remoteAddress` are the client, not the load balancer (the request log keeps the proxy as `peerAddress`). Use `true` only when nothing can reach the server except through your proxy |
 | `CLIENT_IP_HEADER` | header name, e.g. `cf-connecting-ip` | unset | no | A single-value header your CDN sets to the client address (`cf-connecting-ip` for Cloudflare, `true-client-ip`, `x-real-ip`). Used for the audit log's `source_ip` and the request log's `remoteAddress`. Believed only when the connection comes from a peer `TRUST_PROXY` trusts and the value is a valid IP; otherwise `X-Forwarded-For` / the socket address is used. Ignored (with a startup warning) without `TRUST_PROXY` |
 | `AUDIT_PAYLOAD` | `off` \| `args` \| `full` | `off` | no | Record tool-call arguments (`args`) or arguments and result (`full`) in the audit log |
@@ -185,8 +186,8 @@ error** that crashes the boot, not a falsy value.
 | `AUDIT_LOG_KAFKA_SASL_PASSWORD` | string | — | with SASL | SASL password |
 | `AUDIT_LOG_KAFKA_QUEUE_MAX` | positive integer | `10000` | no | Events held in memory for Kafka; past it, new events skip the copy |
 
-`db` (and its old name `sqlite`) writes to whatever backend `DATABASE_URL` selects,
-PostgreSQL included. See [Audit log](../deploy/observability.md#audit-log) for how
+`db` writes to the PostgreSQL database `DATABASE_URL` points at. The old alias
+`sqlite` is no longer accepted: replace it with `db`. See [Audit log](../deploy/observability.md#audit-log) for how
 the Kafka copy behaves.
 
 There is no variable for tracing. OpenTelemetry instrumentation is registered but
@@ -230,16 +231,13 @@ New Relic's key, region, and account ID are entered per user in the portal — t
 running server never reads them from the environment. The one exception is the
 shipped verification script, below.
 
-## Migration and tooling
+## Tooling
 
-Read only by the shipped scripts and by tests — never by the running server.
+Read only by the shipped scripts and by tests, never by the running server.
 
 | Variable | Read by | Purpose |
 |---|---|---|
-| `SOURCE_SQLITE_PATH` | migration | Overrides the source database path |
-| `TARGET_DATABASE_URL` | migration | Target connection string. Must start `postgres://` or `postgresql://` |
-| `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE` | migration | libpq-style fallback when `TARGET_DATABASE_URL` is unset. Host, user, and database are required; port defaults to 5432 |
-| `TEST_POSTGRES_URL` | test suite | Enables the PostgreSQL half of the database-adapter suite. Without it that half skips loudly |
+| `TEST_POSTGRES_URL` | test suite | PostgreSQL the server suite runs against. Defaults to `postgres://postgres:postgres@127.0.0.1:5432/workbench_test` (`docker compose -f docker-compose.test.yml up -d` starts one). The suite creates a throwaway schema per run and refuses a database whose name lacks `test` |
 | `NEW_RELIC_API_KEY` | `scripts/verify-newrelic.ts` | NerdGraph user key the script authenticates with |
 | `NEW_RELIC_REGION` | `scripts/verify-newrelic.ts` | Uppercased; selects the region-scoped NerdGraph endpoint. Defaults to `US` |
 | `NEW_RELIC_ACCOUNT_ID` | `scripts/verify-newrelic.ts` | Account to query, parsed as a number |

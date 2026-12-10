@@ -882,7 +882,7 @@ async function adminGet<T>(path: string, what: string): Promise<T> {
 
 export interface AdminInstance {
   version: string;
-  db_backend: "sqlite" | "postgres";
+  db_backend: "postgres";
   cluster_enabled: boolean;
   audit_log_dest: string;
   audit_stored: boolean;

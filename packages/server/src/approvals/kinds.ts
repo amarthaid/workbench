@@ -62,7 +62,7 @@ export interface Kind {
   /**
    * The effect of an approval. Runs inside the engine's transaction: every
    * statement goes through `tx`, and anything it calls takes `tx` too and never
-   * opens a transaction of its own (nesting hangs on SQLite and splits the
+   * opens a transaction of its own (nesting splits the
    * commit on PostgreSQL).
    */
   apply(request: ApprovalRequest, tx: DbExecutor, actor: Actor): Promise<ApplyResult>;

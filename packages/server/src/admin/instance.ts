@@ -6,7 +6,7 @@ import { readVersion } from "../version";
 
 export interface InstanceInfo {
   version: string;
-  db_backend: "sqlite" | "postgres";
+  db_backend: "postgres";
   cluster_enabled: boolean;
   /** Normalised AUDIT_LOG_DEST, e.g. "db" or "db,kafka". */
   audit_log_dest: string;

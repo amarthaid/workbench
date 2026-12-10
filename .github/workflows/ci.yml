@@ -16,14 +16,14 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # better-sqlite3 13 declares engines node>=22 and its worker exits
-        # immediately below that; 26 is what the Docker image ships, so the
-        # matrix covers the floor and the shipped runtime.
+        # 22 is the floor declared in package.json engines; 26 is what the
+        # Docker image ships, so the matrix covers the floor and the shipped
+        # runtime.
         node-version: [22, 26]
 
-    # The DbAdapter suite runs the same assertions against SQLite and
-    # PostgreSQL. Without a real server the PostgreSQL half skips itself, which
-    # would leave the backend entirely untested in CI.
+    # PostgreSQL is the only database, and the whole server suite needs one:
+    # it connects to TEST_POSTGRES_URL, creates a throwaway schema per run and
+    # refuses a database whose name lacks "test".
     services:
       postgres:
         image: postgres:16

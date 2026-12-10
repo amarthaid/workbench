@@ -21,6 +21,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+import { realSleep } from "./helpers/pg";
+
 describe("instance settings", () => {
   it("defaults to nothing disabled and no blocked domains", async () => {
     await loadSettings();
@@ -93,6 +95,8 @@ describe("settings poll", () => {
     ]);
     expect(isIntegrationDisabled("acme")).toBe(false); // not yet
     await vi.advanceTimersByTimeAsync(config.INSTANCE_SETTINGS_POLL_SECONDS * 1000 + 50);
+    // The poll's query is real I/O, which faked timers do not wait for.
+    for (let i = 0; i < 50 && !isIntegrationDisabled("acme"); i++) await realSleep(20);
     expect(isIntegrationDisabled("acme")).toBe(true);
   });
 

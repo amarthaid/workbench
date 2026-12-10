@@ -1,7 +1,7 @@
 /**
  * Cookie integrations with a per-connection instance and several accounts
- * (MULTI_ACCOUNT_ENABLED), on SQLite and (when TEST_POSTGRES_URL is set)
- * PostgreSQL: storage isolation per row, the connect plan, ctx.http host
+ * (MULTI_ACCOUNT_ENABLED), in the isolated
+ * schema TEST_POSTGRES_URL names: storage isolation per row, the connect plan, ctx.http host
  * checks per account, and auto-reconnect per account.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
@@ -97,8 +97,7 @@ const jar = (v: string, domain: string) => ({
 const instanceUrlOf = (cfg: string | null) => (cfg ? (JSON.parse(cfg) as { instanceUrl?: string }).instanceUrl : undefined);
 
 const backends = [
-  { name: "sqlite", enabled: true },
-  { name: "postgres", enabled: !!PG_URL },
+  { name: "postgres", enabled: true },
 ];
 
 for (const backend of backends) {
@@ -119,7 +118,7 @@ for (const backend of backends) {
 
     beforeAll(() => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-cma-"));
-      adapter = backend.name === "sqlite" ? createDb(path.join(dir, "t.db")) : createDb(PG_URL as string);
+      adapter = createDb(PG_URL as string);
       target.current = adapter;
     });
     afterAll(async () => {
@@ -667,7 +666,7 @@ for (const backend of backends) {
 
       it("several accounts and no default: cookies, config, absorb and reconnect state all resolve to none", async () => {
         await twoAccounts();
-        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = ?", [backend.name === "postgres" ? false : 0, U]);
+        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = ?", [false, U]);
         expect(await getCookies(U, I)).toBeNull();
         expect(await getConnectionConfig(U, I)).toBeNull();
         expect(await getReconnectState(U, I)).toEqual({});
@@ -680,8 +679,8 @@ for (const backend of backends) {
 
       it("with a default: every reader takes that same row", async () => {
         const { uat } = await twoAccounts();
-        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = ?", [backend.name === "postgres" ? false : 0, U]);
-        await adapter.run("UPDATE connections SET is_default = ? WHERE id = ?", [backend.name === "postgres" ? true : 1, uat]);
+        await adapter.run("UPDATE connections SET is_default = ? WHERE user_id = ?", [false, U]);
+        await adapter.run("UPDATE connections SET is_default = ? WHERE id = ?", [true, uat]);
         expect((await getCookies(U, I))!.cookies[0].value).toBe("tok-uat");
         expect(await getConnectionConfig(U, I)).toContain(UAT);
         await updateReconnectState(U, I, { deadAt: 7 });

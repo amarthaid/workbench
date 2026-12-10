@@ -22,7 +22,7 @@ flowchart TB
   Meta["9 meta-tools<br/>search · schema · execute"]
   Reg["Plugin registry<br/>16 integrations · 194 tools"]
   Portal["Portal<br/>connect · API keys · revoke"]
-  Store[("Token store<br/>AES-256-GCM<br/>SQLite or PostgreSQL")]
+  Store[("Token store<br/>AES-256-GCM<br/>PostgreSQL")]
   APIs["Third-party APIs<br/>Jira · GitHub · Slack · …"]
 
   Agent -->|JSON-RPC| MCP
@@ -78,5 +78,5 @@ batch only the oversized items are swapped for stubs.
 | Auth modes | `oauth2`, `apikey`, `cookie`, `none` |
 | Agent auth | Workbench API key, OAuth 2.1 (DCR + PKCE), or portal session |
 | Portal login | Google, Keycloak, or both (the agent OAuth flow is Google-only) |
-| Database | SQLite or PostgreSQL |
+| Database | PostgreSQL |
 | Deployment | Node 20+, Docker image, Docker Compose |

@@ -8,7 +8,7 @@ vi.mock("../src/config", () => ({
     NODE_ENV: "test",
     DATABASE_URL: process.env.DATABASE_URL, // pinned to a temp dir by vitest.config.ts
     ADMIN_EMAILS: ["admin@example.com"],
-    AUDIT_LOG_DEST: "sqlite",
+    AUDIT_LOG_DEST: "db",
     CLUSTER_ENABLED: false,
   },
 }));

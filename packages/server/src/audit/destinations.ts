@@ -8,7 +8,7 @@ export interface AuditDestination {
 }
 
 /**
- * The `audit_log` table in the configured database (DATABASE_URL: SQLite or
+ * The `audit_log` table in the configured database (DATABASE_URL:
  * PostgreSQL). Captured arguments / results (AUDIT_PAYLOAD) go to the
  * separate `audit_payload` table keyed by the audit row's id, so the summary
  * queries (Activity, Overview) never read the wide columns.
@@ -30,7 +30,7 @@ export class DbDestination implements AuditDestination {
       event.tool ?? null,
       event.action,
       // A real boolean, not 1/0: `success` is BOOLEAN and PostgreSQL rejects
-      // an integer for it. The SQLite adapter converts on the way in.
+      // an integer for it.
       event.success,
       event.error ?? null,
       event.duration_ms ?? null,
@@ -45,7 +45,6 @@ export class DbDestination implements AuditDestination {
       await db.run(insert, params);
       return;
     }
-    // RETURNING works on both backends (SQLite >= 3.35).
     const row = await db.get<{ id: number | string }>(`${insert} RETURNING id`, params);
     if (!row) return;
     try {
@@ -69,9 +68,6 @@ export class DbDestination implements AuditDestination {
   }
 }
 
-/** @deprecated The old name; it always wrote the configured database, SQLite or not. */
-export const SqliteDestination = DbDestination;
-
 export class StdoutDestination implements AuditDestination {
   log(event: AuditEvent): void {
     console.log(JSON.stringify(event));
@@ -81,7 +77,7 @@ export class StdoutDestination implements AuditDestination {
 export type AuditDestName = "db" | "stdout" | "kafka";
 
 /**
- * The destinations AUDIT_LOG_DEST names, in a fixed order. `sqlite` is an
+ * The destinations AUDIT_LOG_DEST names, in a fixed order.
  * alias for `db`. `kafka` is only ever a copy: listing it adds `db` too, so
  * `kafka` alone means `db,kafka` and the admin Activity tab keeps working.
  */
@@ -89,7 +85,7 @@ export function parseAuditDest(raw: string | undefined): AuditDestName[] {
   const names = new Set<AuditDestName>();
   for (const part of (raw || "db").split(",")) {
     const s = part.trim();
-    if (s === "db" || s === "sqlite") names.add("db");
+    if (s === "db") names.add("db");
     else if (s === "stdout" || s === "kafka") names.add(s);
   }
   if (names.has("kafka")) names.add("db");

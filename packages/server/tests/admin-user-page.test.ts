@@ -9,7 +9,7 @@ vi.mock("../src/config", () => ({
     NODE_ENV: "test",
     DATABASE_URL: process.env.DATABASE_URL, // pinned to a temp dir by vitest.config.ts
     ADMIN_EMAILS: ["admin@example.com"],
-    AUDIT_LOG_DEST: "sqlite",
+    AUDIT_LOG_DEST: "db",
     CLUSTER_ENABLED: false,
   },
 }));
@@ -164,7 +164,7 @@ describe("GET /users/:id", () => {
     await seedSpace("one", { mode: "owner", hash: "x" });
     await seedSpace("two");
     await seedSpace("theirs", { owner: "user-admin", mode: "owner", hash: "x" });
-    await db.run("INSERT INTO audit_log (user_id, action, tool, success, created_at) VALUES (?, 'TOOL_CALL', 't', 1, ?)", ["user-dev", 1234]);
+    await db.run("INSERT INTO audit_log (user_id, action, tool, success, created_at) VALUES (?, 'TOOL_CALL', 't', TRUE, ?)", ["user-dev", 1234]);
 
     const res = await get("/api/admin/users/user-dev");
     expect(res.statusCode).toBe(200);

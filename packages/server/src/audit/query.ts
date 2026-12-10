@@ -230,7 +230,6 @@ function normalize(r: Record<string, unknown>): AuditEventRow {
     integration: (r.integration as string | null) ?? null,
     tool: (r.tool as string | null) ?? null,
     action: String(r.action),
-    // SQLite hands back 1/0, PostgreSQL a real boolean.
     success: !!r.success,
     error: (r.error as string | null) ?? null,
     duration_ms: r.duration_ms === null || r.duration_ms === undefined ? null : Number(r.duration_ms),

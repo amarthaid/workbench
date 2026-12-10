@@ -1,7 +1,7 @@
 /**
  * Tool execution with `account`: selection rules, sibling placement, REST
  * spelling, custom apps, delegated calls, discovery, audit and curl pinning.
- * SQLite always; PostgreSQL when TEST_POSTGRES_URL is set.
+ * On PostgreSQL, in the isolated schema TEST_POSTGRES_URL names.
  */
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from "vitest";
 import fs from "fs";
@@ -68,8 +68,7 @@ registry.register({
 });
 
 const backends = [
-  { name: "sqlite", enabled: true },
-  { name: "postgres", enabled: !!PG_URL },
+  { name: "postgres", enabled: true },
 ];
 
 for (const backend of backends) {
@@ -87,7 +86,7 @@ for (const backend of backends) {
 
     beforeAll(async () => {
       dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-mae-"));
-      adapter = backend.name === "sqlite" ? createDb(path.join(dir, "t.db")) : createDb(PG_URL as string);
+      adapter = createDb(PG_URL as string);
       target.current = adapter;
       await adapter.exec("DROP TABLE IF EXISTS connections");
       await applySchema(adapter, { multiAccount: true });
