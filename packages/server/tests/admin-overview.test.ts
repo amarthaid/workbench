@@ -10,6 +10,7 @@ vi.mock("../src/config", () => ({
     ADMIN_EMAILS: ["admin@example.com"],
     AUDIT_LOG_DEST: "db",
     CLUSTER_ENABLED: false,
+    SCHEDULER_MODE: "worker",
   },
 }));
 
@@ -142,6 +143,8 @@ describe("GET /api/admin/overview/instance", () => {
       audit_stored: true,
       user_count: 2,
       admin_count: 1,
+      scheduler_mode: "worker",
+      scheduler_last_run_seconds: expect.toSatisfy((v: unknown) => v === null || typeof v === "number"),
     });
   });
 

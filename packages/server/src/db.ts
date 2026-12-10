@@ -225,6 +225,18 @@ const POSTGRES_SCHEMA = `
     PRIMARY KEY (user_id, key, source)
   );
 
+  -- The scheduler's claim table: one row per job, claimed by a conditional
+  -- upsert (src/scheduler/runner.ts). Times are epoch seconds, database clock.
+  CREATE TABLE IF NOT EXISTS scheduler_jobs (
+    job TEXT PRIMARY KEY,
+    last_started_at BIGINT NOT NULL,
+    last_finished_at BIGINT,
+    last_ok BOOLEAN,
+    last_error TEXT,
+    last_duration_ms INTEGER,
+    owner TEXT
+  );
+
   -- Maker-checker: one request table for every "someone asks, someone else decides".
   -- Times are epoch seconds (like users and user_permissions).
   CREATE TABLE IF NOT EXISTS approval_requests (

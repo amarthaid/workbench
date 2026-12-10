@@ -888,6 +888,8 @@ export interface AdminInstance {
   audit_stored: boolean;
   user_count: number;
   admin_count: number;
+  scheduler_mode: "worker" | "inline";
+  scheduler_last_run_seconds: number | null;
 }
 
 export interface AdminActivityEvent extends ActivityEvent {

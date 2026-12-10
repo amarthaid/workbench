@@ -6,8 +6,6 @@ import {
   consume,
   reapExpired,
   _setNowForTest,
-  startUploadReaper,
-  stopUploadReaper,
 } from "../../src/jots/pending";
 
 const SENTINEL = "__jot_upload__";
@@ -62,15 +60,6 @@ describe("jots/pending", () => {
   it("carries the password hash for password jots", async () => {
     const { token } = await mint({ owner: "u1", name: "s", access: "password", passwordHash: "scrypt$x$y" });
     expect(await consume(token)).toMatchObject({ access: "password", passwordHash: "scrypt$x$y" });
-  });
-
-  it("the reaper starts idempotently and stops cleanly", () => {
-    expect(() => {
-      startUploadReaper(60_000);
-      startUploadReaper(60_000); // second call is a no-op (timer already set)
-      stopUploadReaper();
-      stopUploadReaper(); // safe to call when no timer is running
-    }).not.toThrow();
   });
 
   it("defaults mode to replace when unspecified", async () => {

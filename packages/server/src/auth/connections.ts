@@ -225,8 +225,8 @@ export async function markConnected(
 
 /**
  * Sweep: mark PENDING records past expiry EXPIRED, then drop records whose
- * link expired more than the grace window ago. Every process runs this; the
- * statements are idempotent, so overlapping sweeps are harmless.
+ * link expired more than the grace window ago. Run by the scheduler
+ * (src/scheduler/jobs.ts); the statements are idempotent.
  */
 export async function reapExpired(): Promise<void> {
   const t = nowSec();
@@ -253,23 +253,6 @@ export async function reapOne(connectionId: string): Promise<void> {
   const rec = decode(row);
   if (!rec || rec.status !== "PENDING") return;
   await swap(connectionId, row.session_data, encode({ ...rec, status: "EXPIRED" }));
-}
-
-let timer: ReturnType<typeof setInterval> | null = null;
-
-export function startReaper(intervalMs = 60_000): void {
-  if (timer) return;
-  timer = setInterval(() => {
-    void reapExpired().catch((e) => console.warn("[connect] pending reaper failed:", e));
-  }, intervalMs);
-  timer.unref?.();
-}
-
-export function stopReaper(): void {
-  if (timer) {
-    clearInterval(timer);
-    timer = null;
-  }
 }
 
 /** Test-only: wipe every pending connection. */

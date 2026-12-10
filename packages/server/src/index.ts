@@ -11,7 +11,6 @@ import { registerJotRoutes } from "./jots/routes";
 import { registerSpaceRoutes } from "./spaces/routes";
 import { registerSpaceApiRoutes } from "./spaces/api";
 import { registerApprovalRoutes } from "./approvals/routes";
-import { startSpaceUploadReaper } from "./spaces/pending";
 import { backfillDelegatedConsents } from "./spaces/approvals";
 import { backfillDelegationPins, wireAccountPauses } from "./spaces/pins";
 import { registerCurlProxy } from "./api/curl-proxy";
@@ -22,9 +21,9 @@ import { initBrowserAudio } from "./audio/manager";
 import { loggerOptions } from "./telemetry/logger";
 import { shutdownAllPulse } from "./audio/pulse";
 import { registerVaultRoutes } from "./vault/routes";
-import { startVaultReaper } from "./vault/otl";
 import { startRecentReaper } from "./vault/recent";
-import { startUploadReaper } from "./jots/pending";
+import { startAppScheduler, startSchedulerWatch } from "./scheduler";
+import type { Scheduler } from "./scheduler/runner";
 import { loadPlugins } from "./plugins/loader";
 import { registry } from "./plugins/registry";
 import { isIntegrationDisabled, loadSettings, startSettingsPoll } from "./settings/instance-settings";
@@ -51,6 +50,7 @@ import type { FastifyInstance } from "fastify";
 // Set once the app exists, so a SIGTERM can drain it. A signal before then
 // has no HTTP to drain.
 let liveApp: FastifyInstance | null = null;
+let appScheduler: Scheduler | null = null;
 // This process's liveness lease on the shared profiles volume. Other hosts
 // read it to tell a live chromium lock from a dead one; see
 // auth/profile-lease.ts.
@@ -139,16 +139,17 @@ async function main() {
   if (config.BROWSER_AUDIO_ENABLED) initBrowserAudio();
   await registerVaultRoutes(app);
   await registerJotRoutes(app);
-  startUploadReaper();
   // Spaces: the server owns only /s/_sdk/*, /s/upload/:token and
   // /s/:name/app/:sig/*; /s/:name itself falls through to the portal SPA.
   await registerSpaceRoutes(app);
   await registerSpaceApiRoutes(app);
   await registerApprovalRoutes(app);
   logNotificationsStatusOnce();
-  startSpaceUploadReaper();
-  startVaultReaper();
   startRecentReaper();
+  // Expiry sweeps. In the default mode the worker process runs them and this
+  // one only complains if nobody does.
+  if (config.SCHEDULER_MODE === "inline") appScheduler = startAppScheduler();
+  else startSchedulerWatch();
 
   registerRobots(app);
 
@@ -219,6 +220,7 @@ function registerShutdown() {
       const budget = config.SHUTDOWN_TIMEOUT_MS;
       console.log(`[shutdown] ${signal} received, draining (deadline ${budget}ms)`);
       stopReleaseWatcher();
+      void appScheduler?.stop();
       void runShutdown(
         buildShutdownSteps(
           {

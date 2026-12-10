@@ -58,7 +58,6 @@ import { freshSchemaDb } from "./helpers/pg";
 import { config } from "../src/config";
 import { registerApiRoutes } from "../src/api/routes";
 import { registry } from "../src/plugins/registry";
-import { stopReaper } from "../src/auth/connections";
 import { getConnectionConfig, listAccounts } from "../src/auth/tokens";
 import { storeCookies, addCookieAccount, getCookies } from "../src/auth/cookie";
 import { getReconnectState, updateReconnectState } from "../src/auth/reconnect/state";
@@ -134,7 +133,6 @@ afterEach(() => {
   instanceDeps.isBlockedRequest = realBlocked;
 });
 afterAll(async () => {
-  stopReaper();
   target.current = null;
   await adapter.close();
   fs.rmSync(dir, { recursive: true, force: true });

@@ -86,16 +86,3 @@ export async function reapExpired(): Promise<void> {
     Math.floor(now() / 1000),
   ]);
 }
-
-let timer: ReturnType<typeof setInterval> | null = null;
-export function startSpaceUploadReaper(intervalMs = 60_000): void {
-  if (timer) return;
-  timer = setInterval(() => {
-    void reapExpired().catch((e) => console.warn("[spaces] upload reaper failed:", e));
-  }, intervalMs);
-  timer.unref?.();
-}
-export function stopSpaceUploadReaper(): void {
-  if (timer) clearInterval(timer);
-  timer = null;
-}

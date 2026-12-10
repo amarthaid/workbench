@@ -20,7 +20,6 @@ export async function issueCode(input: IssueCodeInput): Promise<string> {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [code, input.clientId, input.userId, input.redirectUri, input.codeChallenge, input.scope, input.resource, now + CODE_TTL_SECONDS]
   );
-  await db.run("DELETE FROM oauth_auth_codes WHERE expires_at < ?", [now]);
   return code;
 }
 

@@ -34,7 +34,6 @@ export async function createAuthState(
       flow?.connectId ?? null,
     ]
   );
-  await db.run("DELETE FROM pending_auth WHERE expires_at < ?", [Math.floor(Date.now() / 1000)]);
   return state;
 }
 

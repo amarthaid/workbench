@@ -14,6 +14,8 @@ const info = {
   audit_stored: true,
   user_count: 3,
   admin_count: 1,
+  scheduler_mode: "worker",
+  scheduler_last_run_seconds: 12,
 };
 
 // Block body: an arrow that returns the mock makes vitest run it as a teardown
@@ -37,6 +39,20 @@ describe("InstanceCard", () => {
     api.fetchAdminInstance.mockResolvedValue({ ...info, audit_log_dest: "stdout", audit_stored: false });
     renderWithClient(<InstanceCard />);
     expect(await screen.findByText("stdout (not in database)")).toBeInTheDocument();
+  });
+
+  it("says where the scheduler runs and flags one that stopped", async () => {
+    api.fetchAdminInstance.mockResolvedValue(info);
+    const first = renderWithClient(<InstanceCard />);
+    expect(await screen.findByText("worker, running")).toBeInTheDocument();
+    first.unmount();
+    api.fetchAdminInstance.mockResolvedValue({ ...info, scheduler_last_run_seconds: 1800 });
+    const second = renderWithClient(<InstanceCard />);
+    expect(await screen.findByText("worker, last ran 30 min ago (stalled)")).toBeInTheDocument();
+    second.unmount();
+    api.fetchAdminInstance.mockResolvedValue({ ...info, scheduler_mode: "inline", scheduler_last_run_seconds: null });
+    renderWithClient(<InstanceCard />);
+    expect(await screen.findByText("web processes, never ran")).toBeInTheDocument();
   });
 
   it("shows a loading state, then an error state", async () => {

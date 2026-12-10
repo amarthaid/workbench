@@ -6,7 +6,7 @@ import { registry } from "../src/plugins/registry";
 import { signConnectToken } from "../src/auth/connect-token";
 import { createCustomApp } from "../src/custom-apps/store";
 import { buildCustomAppAuthUrl } from "../src/custom-apps/oauth";
-import { stopReaper, createPending, getPending, _clearAll } from "../src/auth/connections";
+import { createPending, getPending, _clearAll } from "../src/auth/connections";
 
 vi.mock("../src/config", () => ({
   config: {
@@ -127,8 +127,6 @@ vi.mock("../src/auth/connections", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/auth/connections")>();
   return {
     ...actual,
-    startReaper: vi.fn(),
-    stopReaper: vi.fn(),
     markConnected: vi.fn(),
   };
 });
@@ -169,7 +167,6 @@ describe("API routes", () => {
   });
 
   afterAll(() => {
-    stopReaper();
   });
 
   describe("GET /api/auth/google", () => {
