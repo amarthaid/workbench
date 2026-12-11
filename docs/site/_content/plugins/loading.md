@@ -16,7 +16,7 @@ sequenceDiagram
   L->>R: register browser, jots
   L->>FS: probe for plugins base path
   FS-->>L: first existing candidate
-  loop 16 built-in names
+  loop 18 built-in names
     L->>FS: import manifest.ts + tools/index.ts
     L->>R: register(integration, tools, dir)
   end
@@ -40,7 +40,7 @@ the jots filesystem.
 ## Step 2 — built-ins by hardcoded list
 
 There is no directory scan for built-ins. The loader iterates a literal array of
-16 names:
+18 names:
 
 ```
 google-gmail        atlassian-jira          asana
@@ -49,7 +49,8 @@ google-sheets       atlassian-bitbucket     gitlab
 google-calendar                             slack
 google-gemini                               newrelic
 google-docs                                 httpbin-cookie
-google-slides
+google-slides                               clevertap
+google-firebase-remote-config
 ```
 
 Adding a directory under `packages/plugins/` without adding its name to that

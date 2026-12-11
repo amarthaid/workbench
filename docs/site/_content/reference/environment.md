@@ -211,10 +211,10 @@ UPPER_SNAKE_CASE.
 | `<PLUGIN>_CLIENT_SECRET` | `GOOGLE_GMAIL_CLIENT_SECRET` | OAuth client secret. Empty or unset means a public, PKCE-only client — which is valid, not an error |
 | `<PLUGIN>_ALLOWED_INSTANCES` | `GITLAB_ALLOWED_INSTANCES` | Comma-separated extra self-hosted origins for a plugin that declares `instance` |
 
-There are 16 built-in plugins. The 14 that use OAuth, by the prefix they take:
+There are 17 built-in plugins. The 15 that use OAuth, by the prefix they take:
 `ASANA`, `ATLASSIAN_BITBUCKET`, `ATLASSIAN_CONFLUENCE`, `ATLASSIAN_JIRA`,
 `GITHUB`, `GITLAB`, `GOOGLE_CALENDAR`, `GOOGLE_DOCS`, `GOOGLE_DRIVE`,
-`GOOGLE_GEMINI`, `GOOGLE_GMAIL`, `GOOGLE_SHEETS`, `GOOGLE_SLIDES`, `SLACK`.
+`GOOGLE_FIREBASE_REMOTE_CONFIG`, `GOOGLE_GEMINI`, `GOOGLE_GMAIL`, `GOOGLE_SHEETS`, `GOOGLE_SLIDES`, `SLACK`.
 
 The other two take no `_CLIENT_ID` because they do not use OAuth: `newrelic`
 (`NEWRELIC`) is API-key auth, and `httpbin-cookie` (`HTTPBIN_COOKIE`) is
@@ -251,7 +251,7 @@ Read only by the shipped scripts and by tests, never by the running server.
 > `PORTAL_DIST_DIR`, `OAUTH_ACCESS_TOKEN_TTL_SECONDS`, every `BROWSER_*`, every
 > `JOTS_*`, both `PG_*`, all three `KEYCLOAK_*`,
 > `CLUSTER_ENABLED` (present only as a comment), every `CAPTURE_PROXY*`, and
-> `<PLUGIN>_ALLOWED_INSTANCES`. On the plugin side only the seven Google plugins
+> `<PLUGIN>_ALLOWED_INSTANCES`. On the plugin side only the eight Google plugins
 > get real `_CLIENT_ID` / `_CLIENT_SECRET` placeholders: six more (`GITHUB`,
 > `SLACK`, `ATLASSIAN_JIRA`, `ATLASSIAN_CONFLUENCE`, `ATLASSIAN_BITBUCKET`,
 > `ASANA`) appear only as commented examples, and `GITLAB` is absent altogether.
