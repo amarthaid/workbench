@@ -151,7 +151,16 @@ and rollouts. Decisions and why:
   side (`:rollback` takes no ETag), so `expectedCurrentVersion` is its only guard.
 - **Stale ETag errors.** Google's docs give both a 409 and a 400 "version mismatch".
   Both, plus a 412 and a 400 naming the ETag or If-Match, map to "changed since you
-  read it; preview again". A write 403 names the Admin role instead of Viewer.
+  read it; preview again". A write 403 names the Admin role instead of Viewer. Live,
+  a stale `If-Match` is not always answered as one: two racing updates adding
+  different keys got `412 FAILED_PRECONDITION [VERSION_MISMATCH]: Expected version 4,
+  found 5` for the loser, but two adding the same key got `400 INVALID_ARGUMENT
+  DUPLICATE_KEY`. Google checks the change against the newer template and reports
+  the collision first. Both racers' dry runs had passed; the loser's real publish
+  failed. So when the dry run or the publish fails, `update` and `publish_template`
+  read the version again, and if it moved they report "the live template moved from
+  version N to M; preview again" instead of Google's message. Two dry runs racing on
+  their own never conflicted.
 - **Running tests are never broken silently.** A value is a oneof: `value`,
   `useInAppDefault`, `experimentValue`, `rolloutValue`, `personalizationValue`, and
   the API cannot create the last three. `protectedViolations(live, next)` compares the
@@ -179,6 +188,12 @@ and rollouts. Decisions and why:
 - **Client and server templates.** `template: "server"` uses the `firebase-server`
   namespace paths. Server-template conditions are structured objects, not
   `expression` strings (per firebase-admin-node), so `set_condition` is refused there.
+- **Experiments and rollouts: client namespace, project number.** Google answers
+  `Invalid namespace: firebase-server. Expected namespace: firebase.` for the server
+  namespace, so these four tools take no `template`. Rollouts refuse a project ID
+  (`Expected format: projects/{project_number}/namespaces/{namespace}`) while
+  experiments take either, so both resolve the number from the Firebase Management
+  API (`GET v1beta1/projects/{id}`) first; a number is used as given.
 - Every tool is still `delegable: false`, and the manifest still has no `proxy`.
 
 The dry run sends `validate_only=true`, the spelling Google's publishing guide and
@@ -188,10 +203,14 @@ Google answers a real dry run with an ETag ending in `-0`, and any other reply s
 with `DryRunNotConfirmedError`, which the preview never softens into a validation
 result and which stops an update before its real publish.
 
-Not verified live (mocked tests only): the dry run itself; which status a stale ETag returns; the
-server-template paths (firebase-admin-node reads the server template from
-`namespaces/firebase-server/serverRemoteConfig`, not `.../remoteConfig`); and the
-experiments and rollouts endpoints and response shapes.
+Not verified live (mocked tests only): the server-template paths. Google accepted
+`namespaces/firebase-server/remoteConfig` (and `:listVersions`, `:downloadDefaults`)
+with `200`, but the test project has no server template, and an unpublished template
+also answers `200` and empty, so this does not show the path is the one Google
+publishes to (firebase-admin-node reads `namespaces/firebase-server/serverRemoteConfig`).
+Also untested: deleting an experiment or rollout (the test project has none; the
+list endpoints and their empty shapes were checked), and the 403s a Viewer gets on the
+dry run and on publish.
 
 ## Smaller points
 
@@ -219,6 +238,14 @@ project with three published Remote Config versions: the connect stores a refres
 token (the `google-` prefix at work) and only `cloud-platform`; with a
 Remote-Config-Viewer-only account every tool works and the limits in section 3 hold.
 
+Writes, 2026-12-11, as the project owner on the same project: a preview validated
+with Google (`-0` ETag) and published nothing (the version list was unchanged); an
+update published a new version with `updateOrigin: REST_API` and the description
+`workbench: live test A`; the races in section 5; a rollback with a wrong
+`expectedCurrentVersion` was refused before any call, a correct one published a
+`ROLLBACK` version (Google writes its own description, `Rollback to version 3`) whose
+diff to the source version was empty; defaults downloaded as XML, PLIST and JSON.
+
 Not tested: an Internal (Workspace) consent screen and Workspace policies on Cloud
-scopes; any write (section 5 lists what is unverified); and section 4's quota rule, because the OAuth client and the Firebase project
+scopes; the writes section 5 lists as unverified; and section 4's quota rule, because the OAuth client and the Firebase project
 were the same Cloud project, so this test cannot tell whose project pays.

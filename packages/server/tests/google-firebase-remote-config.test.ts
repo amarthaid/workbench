@@ -950,7 +950,41 @@ describe("google_firebase_rc_update", () => {
     await expect(updateRemoteConfig.handler(ctx, { projectId: "acme-prod", operations: setWelcome, baseVersion: 7 })).rejects.toThrow(
       "Firebase API error 400 INVALID_ARGUMENT: bad expression.",
     );
-    expect(calls.map((c) => c.method)).toEqual(["GET", "PUT"]);
+    // The re-read finds the same version, so Google's own message stands.
+    expect(calls.map((c) => c.method)).toEqual(["GET", "PUT", "GET"]);
+  });
+
+  it("a publish that collides with a newer publish says the template moved, not Google's message", async () => {
+    // Live 2026-12-11: two racing updates adding the same key. Both dry runs
+    // passed; the loser's publish got "400 DUPLICATE_KEY", not a stale-ETag
+    // status. (Different keys: the loser got "412 [VERSION_MISMATCH]".)
+    let reads = 0;
+    const { ctx, calls } = recordingCtx((url, init) => {
+      const method = init?.method ?? "GET";
+      if (method === "GET") {
+        reads += 1;
+        return reads === 1 ? json(live7(), 200, { ETag: ETAG }) : json(template({ version: { versionNumber: "8" } }), 200, { ETag: "etag-123456-8" });
+      }
+      if (/validate_only=true/.test(url)) return json(JSON.parse(init!.body as string), 200, { ETag: "etag-123456-0" });
+      return json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "[VALIDATION_ERROR]: DUPLICATE_KEY Duplicate parameter key: welcome_text" } }, 400);
+    });
+    await expect(updateRemoteConfig.handler(ctx, { projectId: "acme-prod", operations: setWelcome, baseVersion: 7 })).rejects.toThrow(
+      /Nothing was published: the live template moved from version 7 to 8 during this call\. Remote Config changed since you read it/,
+    );
+    expect(calls.map((c) => c.method)).toEqual(["GET", "PUT", "PUT", "GET"]);
+  });
+
+  it("a dry run that fails after someone published says the same", async () => {
+    let reads = 0;
+    const { ctx, calls } = recordingCtx((_url, init) => {
+      if ((init?.method ?? "GET") === "GET") {
+        reads += 1;
+        return reads === 1 ? json(live7(), 200, { ETag: ETAG }) : json(template({ version: { versionNumber: "8" } }), 200, { ETag: "etag-123456-8" });
+      }
+      return json({ error: { code: 400, status: "INVALID_ARGUMENT", message: "[VALIDATION_ERROR]: DUPLICATE_KEY" } }, 400);
+    });
+    await expect(updateRemoteConfig.handler(ctx, { projectId: "acme-prod", operations: setWelcome, baseVersion: 7 })).rejects.toThrow(/moved from version 7 to 8/);
+    expect(calls.map((c) => c.method)).toEqual(["GET", "PUT", "GET"]);
   });
 
   it("a stale ETag (409, or a 400 naming the version) says to preview again", async () => {
@@ -963,6 +997,14 @@ describe("google_firebase_rc_update", () => {
     });
     await expect(updateRemoteConfig.handler(mismatch.ctx, { projectId: "acme-prod", operations: setWelcome, baseVersion: 7 })).rejects.toThrow(
       /preview_update again/,
+    );
+    // What Google actually sent for a stale ETag on publish (live 2026-12-11).
+    const live412 = fakeRc({
+      put: () =>
+        json({ error: { code: 412, status: "FAILED_PRECONDITION", message: "[VERSION_MISMATCH]: Expected version 4, found 5 for project: ProjectKey{projectNumber=1, namespace=firebase}" } }, 412),
+    });
+    await expect(updateRemoteConfig.handler(live412.ctx, { projectId: "acme-prod", operations: setWelcome, baseVersion: 7 })).rejects.toThrow(
+      /412 FAILED_PRECONDITION: \[VERSION_MISMATCH\].*Remote Config changed since you read it/,
     );
   });
 
@@ -1105,27 +1147,43 @@ describe("google_firebase_rc_download_defaults", () => {
 });
 
 describe("experiments and rollouts", () => {
-  it("list per namespace (firebase for the client template, firebase-server for the server one)", async () => {
-    const { ctx, calls } = recordingCtx((url) => json(url.includes("/experiments") ? { experiments: [{ name: "e1" }], nextPageToken: "n" } : { rollouts: [] }));
+  const MGMT_PROJECT = "https://firebase.googleapis.com/v1beta1/projects/acme-prod";
+  const withNumber = (reply: (url: string) => Response) =>
+    recordingCtx((url) => (url === MGMT_PROJECT ? json({ projectId: "acme-prod", projectNumber: "123456" }) : reply(url)));
+
+  it("list in the firebase namespace by project number (rollouts refuse a project ID)", async () => {
+    const { ctx, calls } = withNumber((url) => json(url.includes("/experiments") ? { experiments: [{ name: "e1" }], nextPageToken: "n" } : { rollouts: [] }));
     expect(await listExperiments.handler(ctx, { projectId: "acme-prod" })).toEqual({ projectId: "acme-prod", experiments: [{ name: "e1" }], nextPageToken: "n" });
-    expect(await listRollouts.handler(ctx, { projectId: "acme-prod", template: "server", pageToken: "p" })).toEqual({
+    expect(await listRollouts.handler(ctx, { projectId: "acme-prod", pageToken: "p" })).toEqual({
       projectId: "acme-prod",
       rollouts: [],
       nextPageToken: null,
     });
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
-      `GET ${RC_BASE}acme-prod/namespaces/firebase/experiments?pageSize=50`,
-      `GET ${RC_BASE}acme-prod/namespaces/firebase-server/rollouts?pageSize=50&pageToken=p`,
+      `GET ${MGMT_PROJECT}`,
+      `GET ${RC_BASE}123456/namespaces/firebase/experiments?pageSize=50`,
+      `GET ${MGMT_PROJECT}`,
+      `GET ${RC_BASE}123456/namespaces/firebase/rollouts?pageSize=50&pageToken=p`,
     ]);
   });
 
+  it("a project number is used as given, and there is no server-template option", async () => {
+    const { ctx, calls } = recordingCtx(() => json({ rollouts: [] }));
+    await listRollouts.handler(ctx, { projectId: "123456" });
+    expect(calls.map((c) => c.url)).toEqual([`${RC_BASE}123456/namespaces/firebase/rollouts?pageSize=50`]);
+    // Google: "Invalid namespace: firebase-server. Expected namespace: firebase."
+    for (const t of [listExperiments, listRollouts, deleteExperiment, deleteRollout]) {
+      expect((t.inputSchema as any).shape.template).toBeUndefined();
+    }
+  });
+
   it("delete sends DELETE to the item, and refuses an ID that is not one", async () => {
-    const { ctx, calls } = recordingCtx(() => json({}));
+    const { ctx, calls } = withNumber(() => json({}));
     expect(await deleteExperiment.handler(ctx, { projectId: "acme-prod", experimentId: 12 })).toEqual({ projectId: "acme-prod", deleted: true, experimentId: "12" });
     expect(await deleteRollout.handler(ctx, { projectId: "acme-prod", rolloutId: "rollout_3" })).toEqual({ projectId: "acme-prod", deleted: true, rolloutId: "rollout_3" });
-    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
-      `DELETE ${RC_BASE}acme-prod/namespaces/firebase/experiments/12`,
-      `DELETE ${RC_BASE}acme-prod/namespaces/firebase/rollouts/rollout_3`,
+    expect(calls.filter((c) => c.method === "DELETE").map((c) => `${c.method} ${c.url}`)).toEqual([
+      `DELETE ${RC_BASE}123456/namespaces/firebase/experiments/12`,
+      `DELETE ${RC_BASE}123456/namespaces/firebase/rollouts/rollout_3`,
     ]);
     for (const bad of ["../x", "a/b", "", "x".repeat(101)]) {
       expect(deleteRollout.inputSchema.safeParse({ projectId: "acme-prod", rolloutId: bad }).success).toBe(false);
@@ -1133,7 +1191,7 @@ describe("experiments and rollouts", () => {
   });
 
   it("a 403 on delete names the Admin role", async () => {
-    const { ctx } = recordingCtx(() => json({ error: { code: 403, message: "denied" } }, 403));
+    const { ctx } = withNumber(() => json({ error: { code: 403, message: "denied" } }, 403));
     await expect(deleteExperiment.handler(ctx, { projectId: "acme-prod", experimentId: "1" })).rejects.toThrow(/Firebase Remote Config Admin role/);
   });
 });
@@ -1153,7 +1211,9 @@ describe("template: client | server on the read tools", () => {
   });
 
   it("every read tool sends GET only", async () => {
-    const { ctx, calls } = recordingCtx((url) => (url.includes("downloadDefaults") ? new Response("{}") : json(template())));
+    const { ctx, calls } = recordingCtx((url) =>
+      url.includes("downloadDefaults") ? new Response("{}") : url.includes("/v1beta1/projects/acme-prod") ? json({ projectNumber: "123456" }) : json(template()),
+    );
     await getRemoteConfig.handler(ctx, { projectId: "acme-prod" });
     await listRemoteConfigVersions.handler(ctx, { projectId: "acme-prod" });
     await diffRemoteConfig.handler(ctx, { projectId: "acme-prod", fromVersion: 5 });

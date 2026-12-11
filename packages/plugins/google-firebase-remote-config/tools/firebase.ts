@@ -61,10 +61,21 @@ function rcUrl(id: string, kind: TemplateKind = "client"): string {
     ? `${RC}/${projectPath(id)}/namespaces/firebase-server/remoteConfig`
     : `${RC}/${projectPath(id)}/remoteConfig`;
 }
-// Experiments and rollouts are listed per namespace: "firebase" is the client template's.
-const namespaceOf = (kind: TemplateKind = "client") => (kind === "server" ? "firebase-server" : "firebase");
-const nsUrl = (id: string, kind: TemplateKind | undefined, collection: "experiments" | "rollouts") =>
-  `${RC}/${projectPath(id)}/namespaces/${namespaceOf(kind)}/${collection}`;
+// Experiments and rollouts live only in the client namespace: Google answers
+// "Invalid namespace: firebase-server. Expected namespace: firebase." for the
+// server one. They also need the project number: rollouts refuse a project ID
+// ("Expected format: projects/{project_number}/..."), experiments take either.
+// Checked live 2026-12-11.
+async function projectNumber(ctx: any, id: string): Promise<string> {
+  if (/^\d+$/.test(id)) return id;
+  const p = await fbGet(ctx, `${MGMT}/${projectPath(id)}`);
+  const n = String(p?.projectNumber ?? "");
+  if (!/^\d+$/.test(n)) throw new Error(`Could not find the project number of Firebase project ${id}.`);
+  return n;
+}
+async function nsUrl(ctx: any, id: string, collection: "experiments" | "rollouts"): Promise<string> {
+  return `${RC}/projects/${await projectNumber(ctx, id)}/namespaces/firebase/${collection}`;
+}
 
 // The query parameter that makes a publish a dry run. Google's REST reference
 // names it validateOnly; its publishing guide and firebase-admin-node (the
@@ -217,6 +228,28 @@ async function publishRemote(ctx: any, id: string, kind: TemplateKind | undefine
     "write",
   );
   return published as RcTemplate;
+}
+
+/**
+ * Dry run, then publish, with the ETag of `live`. A stale ETag is not always
+ * answered with a 412: when someone published in between and our change
+ * collides with theirs, Google reports the collision instead (live, two updates
+ * adding the same key: the loser's publish got "400 DUPLICATE_KEY"; two updates
+ * adding different keys: the loser got "412 [VERSION_MISMATCH]"). So on any
+ * failure we re-read the version and, if it moved, say that instead.
+ */
+async function validateAndPublish(ctx: any, id: string, kind: TemplateKind | undefined, live: { etag: string; version: string }, body: unknown): Promise<RcTemplate> {
+  try {
+    await validateRemote(ctx, id, kind, live.etag, body);
+    return await publishRemote(ctx, id, kind, live.etag, body);
+  } catch (e) {
+    if (e instanceof DryRunNotConfirmedError) throw e;
+    const now = await readLive(ctx, id, kind).catch(() => null);
+    if (now && now.version !== live.version) {
+      throw new Error(`Nothing was published: the live template moved from version ${live.version} to ${now.version} during this call.${STALE}`);
+    }
+    throw e;
+  }
 }
 
 function refuse(problems: string[], what = "Nothing was published"): never {
@@ -499,8 +532,7 @@ export const updateRemoteConfig = {
       return { projectId: args.projectId, published: false, reason: "These operations change nothing.", version: live.version };
     }
     const body = publishBody(template, args.description);
-    await validateRemote(ctx, args.projectId, args.template, live.etag, body);
-    const published = await publishRemote(ctx, args.projectId, args.template, live.etag, body);
+    const published = await validateAndPublish(ctx, args.projectId, args.template, live, body);
     return {
       projectId: args.projectId,
       template: args.template ?? "client",
@@ -551,8 +583,7 @@ export const publishTemplate = {
       return { projectId: args.projectId, published: false, reason: "The template equals the live one.", version: live.version };
     }
     const body = publishBody(next, args.description);
-    await validateRemote(ctx, args.projectId, args.template, live.etag, body);
-    const published = await publishRemote(ctx, args.projectId, args.template, live.etag, body);
+    const published = await validateAndPublish(ctx, args.projectId, args.template, live, body);
     return {
       projectId: args.projectId,
       template: args.template ?? "client",
@@ -642,11 +673,11 @@ function lister(collection: "experiments" | "rollouts", name: string, what: stri
     integration: "google-firebase-remote-config",
     effect: "read" as const,
     delegable: false,
-    inputSchema: z.object({ projectId, template: templateKind, ...pageArgs }),
+    inputSchema: z.object({ projectId, ...pageArgs }),
     handler: async (ctx: any, args: any) => {
       const data = await fbGet(
         ctx,
-        `${nsUrl(args.projectId, args.template, collection)}${query({ pageSize: args.pageSize ?? 50, pageToken: args.pageToken })}`,
+        `${await nsUrl(ctx, args.projectId, collection)}${query({ pageSize: args.pageSize ?? 50, pageToken: args.pageToken })}`,
       );
       return { projectId: args.projectId, [collection]: data[collection] ?? [], nextPageToken: data.nextPageToken ?? null };
     },
@@ -660,10 +691,10 @@ function deleter(collection: "experiments" | "rollouts", name: string, what: str
     integration: "google-firebase-remote-config",
     effect: "destructive" as const,
     delegable: false,
-    inputSchema: z.object({ projectId, template: templateKind, [idField]: resourceId(what) }),
+    inputSchema: z.object({ projectId, [idField]: resourceId(what) }),
     handler: async (ctx: any, args: any) => {
       const id = String(args[idField]);
-      await fbSend(ctx, `${nsUrl(args.projectId, args.template, collection)}/${encodeURIComponent(id)}`, { method: "DELETE" }, "write");
+      await fbSend(ctx, `${await nsUrl(ctx, args.projectId, collection)}/${encodeURIComponent(id)}`, { method: "DELETE" }, "write");
       return { projectId: args.projectId, deleted: true, [idField]: id };
     },
   };
