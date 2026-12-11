@@ -209,8 +209,9 @@ with `200`, but the test project has no server template, and an unpublished temp
 also answers `200` and empty, so this does not show the path is the one Google
 publishes to (firebase-admin-node reads `namespaces/firebase-server/serverRemoteConfig`).
 Also untested: deleting an experiment or rollout (the test project has none; the
-list endpoints and their empty shapes were checked), and the 403s a Viewer gets on the
-dry run and on publish.
+list endpoints and their empty shapes were checked; a Viewer deleting a rollout that
+does not exist got `404`, so Google checks existence before permission there), and
+whether Firebase A/B Testing Viewer is enough to list experiments.
 
 ## Smaller points
 
@@ -245,6 +246,17 @@ update published a new version with `updateOrigin: REST_API` and the description
 `expectedCurrentVersion` was refused before any call, a correct one published a
 `ROLLBACK` version (Google writes its own description, `Rollback to version 3`) whose
 diff to the source version was empty; defaults downloaded as XML, PLIST and JSON.
+
+As a second account whose only role is Firebase Remote Config Viewer: `list_projects`,
+`get`, `list_versions`, `diff`, `download_defaults` and `list_rollouts` worked; the
+preview returned its diff with `googleValidation: { ok: false }` and `403
+[AUTHORIZATION_ERROR]: User does not have the following permission: UPDATE_TEMPLATE`
+(so the validate-only call needs the publish permission); `update` and `rollback` got
+the same 403 and the Admin hint; nothing was published. `list_experiments` got a bare
+`403 The caller does not have permission` although every Remote Config read worked:
+experiments are A/B Testing's, so the old hint ("needs a role such as Firebase Remote
+Config Viewer") told a Viewer to get the role they had. Experiment calls now name A/B
+Testing roles; rollouts are covered by the Remote Config roles.
 
 Not tested: an Internal (Workspace) consent screen and Workspace policies on Cloud
 scopes; the writes section 5 lists as unverified; and section 4's quota rule, because the OAuth client and the Firebase project

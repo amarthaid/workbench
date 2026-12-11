@@ -91,9 +91,13 @@ const baseVersionNumber = z.union([z.number().int().nonnegative(), z.string().re
 const STALE =
   " Remote Config changed since you read it: run google_firebase_rc_preview_update again (or read the template again) and retry with the new baseVersion.";
 
-/** An error message an agent can act on, from a Google API error response.
- * `write` is a call that changes Remote Config: its 403 and conflict hints differ. */
-export function firebaseApiError(status: number, body: any, text: string, mode: "read" | "write" = "read"): string {
+/** How a call is described in its error hints: `write` changes Remote Config
+ * (its 403 and conflict hints differ); `experiments` reads or deletes A/B Testing
+ * experiments, which Remote Config roles do not cover. */
+type CallMode = "read" | "write" | "experiments";
+
+/** An error message an agent can act on, from a Google API error response. */
+export function firebaseApiError(status: number, body: any, text: string, mode: CallMode = "read"): string {
   const e = body?.error;
   const message = (typeof e?.message === "string" ? e.message : text.slice(0, 300) || "(empty response)").replace(/\.+\s*$/, "");
   const raw = body ? JSON.stringify(body) : text;
@@ -106,6 +110,11 @@ export function firebaseApiError(status: number, body: any, text: string, mode: 
       " The API must be enabled in the Google Cloud project that owns this server's google-firebase-remote-config OAuth client (ask the workbench operator).";
   } else if (status === 403 && /insufficient authentication scopes|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test(raw)) {
     hint = " The Firebase connection was granted without the scope this call needs (it may predate a scope change): reconnect Firebase.";
+  } else if (status === 403 && mode === "experiments") {
+    // Live: a Remote-Config-Viewer-only account got this 403 listing experiments
+    // while every Remote Config read worked.
+    hint =
+      " Experiments belong to Firebase A/B Testing, which Remote Config roles do not cover: this needs an A/B Testing role on the project, such as Firebase A/B Testing Viewer to list or Firebase A/B Testing Admin to delete (ask a project owner).";
   } else if (status === 403 && mode === "write") {
     hint =
       " Your Google account may not change Remote Config here: publishing, rolling back and deleting need the Firebase Remote Config Admin role on the project (ask a project owner).";
@@ -143,7 +152,7 @@ async function fbSend(
   ctx: any,
   url: string,
   init: RequestInit | undefined,
-  mode: "read" | "write",
+  mode: CallMode,
 ): Promise<{ body: any; text: string; headers: Headers }> {
   const res: Response = await ctx.http(url, init);
   const text = await res.text();
@@ -675,10 +684,8 @@ function lister(collection: "experiments" | "rollouts", name: string, what: stri
     delegable: false,
     inputSchema: z.object({ projectId, ...pageArgs }),
     handler: async (ctx: any, args: any) => {
-      const data = await fbGet(
-        ctx,
-        `${await nsUrl(ctx, args.projectId, collection)}${query({ pageSize: args.pageSize ?? 50, pageToken: args.pageToken })}`,
-      );
+      const url = `${await nsUrl(ctx, args.projectId, collection)}${query({ pageSize: args.pageSize ?? 50, pageToken: args.pageToken })}`;
+      const { body: data } = await fbSend(ctx, url, undefined, collection === "experiments" ? "experiments" : "read");
       return { projectId: args.projectId, [collection]: data[collection] ?? [], nextPageToken: data.nextPageToken ?? null };
     },
   };
@@ -694,7 +701,7 @@ function deleter(collection: "experiments" | "rollouts", name: string, what: str
     inputSchema: z.object({ projectId, [idField]: resourceId(what) }),
     handler: async (ctx: any, args: any) => {
       const id = String(args[idField]);
-      await fbSend(ctx, `${await nsUrl(ctx, args.projectId, collection)}/${encodeURIComponent(id)}`, { method: "DELETE" }, "write");
+      await fbSend(ctx, `${await nsUrl(ctx, args.projectId, collection)}/${encodeURIComponent(id)}`, { method: "DELETE" }, collection === "experiments" ? "experiments" : "write");
       return { projectId: args.projectId, deleted: true, [idField]: id };
     },
   };

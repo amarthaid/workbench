@@ -171,7 +171,9 @@ someone else's:
   projects it needs, unless it is meant to publish. Its grant is `cloud-platform` like
   everyone else's, so its roles are the only thing that narrows it. An account holding
   just that role lists those projects and reads their Remote Config, is refused
-  everywhere else (`403 ... GET_TEMPLATE`), and cannot publish.
+  everywhere else (`403 ... GET_TEMPLATE`), and cannot publish. It cannot list
+  experiments either: those belong to Firebase A/B Testing, so add **Firebase A/B
+  Testing Viewer** if it needs them.
 
 ### Writes
 
@@ -198,7 +200,10 @@ A change is two calls:
    reads the template again and refuses if the live version is no longer `baseVersion`
    ("preview again"), then validates and publishes once, with the read's ETag in
    `If-Match`. If someone publishes between that read and the publish, Google refuses it
-   and the error says to preview again. All operations in one call make one version.
+   and the error says to preview again. (Google does not always say so itself: when the
+   two changes collide, for example both add the same key, it reports the collision.
+   The tool then reads the version again and says the template moved.) All operations
+   in one call make one version.
 
 The same rules hold for the other writes:
 
@@ -224,7 +229,10 @@ The same rules hold for the other writes:
 
 **To stay read-only, grant Firebase Remote Config Viewer, not Admin.** The plugin has no
 switch of its own for this: the role is the gate, and a Viewer gets a `403` from every
-write tool.
+write tool. A Viewer can still preview: the diff and the local checks come back, and
+Google's validate-only check reports the missing permission. Experiments are A/B
+Testing's: listing them needs Firebase A/B Testing Viewer, deleting them A/B Testing
+Admin.
 
 > [!WARNING] Config as code wins
 > Where a repository or a pipeline owns Remote Config and publishes it, a change

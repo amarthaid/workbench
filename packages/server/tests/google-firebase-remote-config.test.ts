@@ -1190,9 +1190,23 @@ describe("experiments and rollouts", () => {
     }
   });
 
-  it("a 403 on delete names the Admin role", async () => {
+  it("a 403 on rollout delete names the Remote Config Admin role", async () => {
     const { ctx } = withNumber(() => json({ error: { code: 403, message: "denied" } }, 403));
-    await expect(deleteExperiment.handler(ctx, { projectId: "acme-prod", experimentId: "1" })).rejects.toThrow(/Firebase Remote Config Admin role/);
+    await expect(deleteRollout.handler(ctx, { projectId: "acme-prod", rolloutId: "r1" })).rejects.toThrow(/Firebase Remote Config Admin role/);
+  });
+
+  it("a 403 on experiments names A/B Testing, not a Remote Config role", async () => {
+    // Live: a Remote-Config-Viewer-only account got this on the list while every
+    // Remote Config read worked.
+    const { ctx } = withNumber(() => json({ error: { code: 403, status: "PERMISSION_DENIED", message: "The caller does not have permission" } }, 403));
+    for (const call of [
+      () => listExperiments.handler(ctx, { projectId: "acme-prod" }),
+      () => deleteExperiment.handler(ctx, { projectId: "acme-prod", experimentId: "1" }),
+    ]) {
+      const err = await call().then(() => null, (e: Error) => e.message);
+      expect(err).toMatch(/Experiments belong to Firebase A\/B Testing, which Remote Config roles do not cover/);
+      expect(err).not.toMatch(/Remote Config Viewer on the project|Remote Config Admin role/);
+    }
   });
 });
 
