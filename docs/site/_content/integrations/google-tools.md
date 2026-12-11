@@ -3,7 +3,7 @@ title: Gmail, Drive, Docs & more
 description: Scopes and complete tool lists for each of the eight google-* plugins.
 ---
 
-Eight plugins, 43 tools between them, each connected independently. Operator setup — Cloud project, consent screen, and the eight OAuth clients — is on [Google setup & scopes](google.md). This page is the per-plugin breakdown.
+Eight plugins, 52 tools between them, each connected independently. Operator setup — Cloud project, consent screen, and the eight OAuth clients — is on [Google setup & scopes](google.md). This page is the per-plugin breakdown.
 
 | Plugin | Tools | Proxy base |
 |---|---|---|
@@ -14,7 +14,7 @@ Eight plugins, 43 tools between them, each connected independently. Operator set
 | `google-sheets` | 5 | `https://sheets.googleapis.com/v4` |
 | `google-slides` | 5 | `https://slides.googleapis.com/v1` |
 | `google-gemini` | 1 | `https://generativelanguage.googleapis.com/v1beta` |
-| `google-firebase-remote-config` | 4 | none (no curl proxy) |
+| `google-firebase-remote-config` | 13 | none (no curl proxy) |
 
 ## Gmail
 
@@ -127,16 +127,30 @@ Google quota-limits the Generative Language API independently of the other Googl
 
 **Scope:** `https://www.googleapis.com/auth/cloud-platform`
 
-Firebase Remote Config, read-only, as the connected Google account: it reads what that
-person's own roles allow (Firebase Remote Config Viewer is enough). Why `cloud-platform`
-and what it does and does not grant: [Firebase Remote Config](google.md#firebase-remote-config). A Space never lends its owner's access to these tools (`delegable: false`): each viewer reads with their own.
+Firebase Remote Config as the connected Google account: it reads and changes what that
+person's own roles allow. Firebase Remote Config Viewer is enough for every read tool;
+the write tools need Firebase Remote Config Admin, and Google refuses them for a Viewer.
+Why `cloud-platform`, what it does and does not grant, and how writes are guarded:
+[Firebase Remote Config](google.md#firebase-remote-config). A Space never lends its owner's access to these tools (`delegable: false`): each viewer acts with their own.
 
-| Tool | Purpose |
-|---|---|
-| `google_firebase_rc_list_projects` | Firebase projects the account can see, to find a project ID |
-| `google_firebase_rc_get` | The live Remote Config template or a past version, filtered by key, prefix or group |
-| `google_firebase_rc_list_versions` | Published Remote Config versions: who, when, how, rollbacks |
-| `google_firebase_rc_diff` | What changed between two Remote Config versions |
+| Tool | Effect | Purpose |
+|---|---|---|
+| `google_firebase_rc_list_projects` | read | Firebase projects the account can see, to find a project ID |
+| `google_firebase_rc_get` | read | The live Remote Config template or a past version, filtered by key, prefix or group |
+| `google_firebase_rc_list_versions` | read | Published Remote Config versions: who, when, how, rollbacks |
+| `google_firebase_rc_diff` | read | What changed between two Remote Config versions |
+| `google_firebase_rc_preview_update` | read | Apply edit operations in memory: the diff, local errors, Google's validate-only result and the `baseVersion` to publish from. Publishes nothing |
+| `google_firebase_rc_update` | destructive | Publish the same operations as one new version, refused if the live version is no longer `baseVersion` |
+| `google_firebase_rc_publish_template` | destructive | Publish a whole template (imports, bulk changes), with the same version check |
+| `google_firebase_rc_rollback` | destructive | Restore an earlier version, refused unless the live version is `expectedCurrentVersion` |
+| `google_firebase_rc_download_defaults` | read | The template's defaults as an in-app defaults file: `XML`, `PLIST` or `JSON` |
+| `google_firebase_rc_list_experiments` | read | A/B testing experiments |
+| `google_firebase_rc_list_rollouts` | read | Remote Config rollouts |
+| `google_firebase_rc_delete_experiment` | destructive | Delete an experiment |
+| `google_firebase_rc_delete_rollout` | destructive | Delete a rollout |
+
+The template tools take `template: "client"` (the default, what apps fetch) or `"server"`
+(the server-side template, namespace `firebase-server`).
 
 Remote Config templates are often larger than one tool result. `google_firebase_rc_get` with `namesOnly: true` lists every key with its group and type; fetch values with `keys`, `prefix` or `group`.
 

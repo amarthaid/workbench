@@ -123,17 +123,23 @@ GOOGLE_FIREBASE_REMOTE_CONFIG_CLIENT_SECRET=...
 ## Firebase Remote Config
 
 `google-firebase-remote-config` asks for `cloud-platform`, because no narrower scope lets a person
-grant an app Remote Config read access (`firebase.remoteconfig` works for service
+grant an app Remote Config access (`firebase.remoteconfig` works for service
 accounts only). That sounds broader than it is:
 
 - **A scope adds no permission.** The token can do only what the person's own IAM
   roles allow. Someone whose only role is **Firebase Remote Config Viewer** connects,
   and the plugin can view Remote Config on the projects where they hold it, and
-  nothing else. Nobody needs a new role or Cloud console access to use the plugin.
-- **Read-only is the plugin's guarantee.** Every tool sends `GET`, and the manifest
-  declares no curl proxy, so an agent cannot send a write with the stored token. A
-  person with an editor role still holds a token that could write if it leaked; it is
-  stored encrypted like every other connection.
+  nothing else: Google refuses every write tool for them. Nobody needs a new role or
+  Cloud console access to use the plugin.
+- **IAM decides who can write; the tools decide how.** Writes are on for everyone, and
+  publishing needs **Firebase Remote Config Admin**. On top of that role, every write
+  goes through a tool that checks it first (see [Writes](#writes)): it is based on a
+  version the caller saw and sent with Google's `If-Match` guard, values that belong to
+  a running experiment, rollout or personalization are left alone, and the result is
+  validated locally and by Google before it is published. The manifest declares no curl
+  proxy, so an agent cannot send a raw request that skips those checks. A person with
+  an editor role still holds a token that could write if it leaked; it is stored
+  encrypted like every other connection.
 - **Google's consent screen** shows its fixed text for this scope ("See, edit,
   configure, and delete your Google Cloud data"), whatever the person's roles are.
 - `cloud-platform` is a sensitive scope: an External app needs Google's verification
@@ -146,25 +152,85 @@ accounts only). That sounds broader than it is:
   that plugin's token carries `cloud-platform` too, and those plugins do have a curl
   proxy.
 
-### Whose access each read uses
+### Whose access each call uses
 
-Every read runs with the Google access of whoever connected, never someone else's:
+Every call, read or write, runs with the Google access of whoever connected, never
+someone else's:
 
-| Caller | Reads with | Limited by |
+| Caller | Acts with | Limited by |
 |---|---|---|
 | A person, through their agent | their own connection | their IAM roles |
 | A Space | each viewer's own connection | that viewer's IAM roles |
 | An agent with its own Google account | the agent's connection | the roles that account holds |
 
-- **Spaces never lend the owner's access.** All four tools are `delegable: false`, so a
+- **Spaces never lend the owner's access.** All thirteen tools are `delegable: false`, so a
   Space with **Delegate my access** turned on refuses them (`403 TOOL_NOT_DELEGABLE`)
-  and a delegated Space action cannot use them. A viewer sees only the Remote Config
-  their own account can see.
+  and a delegated Space action cannot use them. A viewer sees, and can change, only
+  the Remote Config their own account can.
 - **Give an agent's Google account only Firebase Remote Config Viewer**, on the
-  projects it needs. Its grant is `cloud-platform` like everyone else's, so its roles
-  are the only thing that narrows it. An account holding just that role lists those
-  projects and reads their Remote Config, and is refused everywhere else
-  (`403 ... GET_TEMPLATE`).
+  projects it needs, unless it is meant to publish. Its grant is `cloud-platform` like
+  everyone else's, so its roles are the only thing that narrows it. An account holding
+  just that role lists those projects and reads their Remote Config, is refused
+  everywhere else (`403 ... GET_TEMPLATE`), and cannot publish.
+
+### Writes
+
+What Google's API can change, and so what the plugin can:
+
+| Can | Cannot (Firebase console only) |
+|---|---|
+| Parameters: add, change, delete, move between groups | Create or edit A/B tests, rollouts or personalizations |
+| Conditions: add, change, reorder, delete | Change a value that a running experiment, rollout or personalization holds |
+| Parameter group descriptions | |
+| Publish a whole template, roll back to a version | |
+| Delete an experiment or a rollout | |
+
+A change is two calls:
+
+1. **`google_firebase_rc_preview_update`** takes a list of edit operations
+   (`set_parameter`, `delete_parameter`, `move_parameter`, `set_group`,
+   `set_condition`, `delete_condition`), applies them to the live template in memory and
+   returns the diff, every local error, Google's validate-only result and
+   `baseVersion`, the live version it started from. It publishes nothing, so it is a
+   read tool: an agent or a Space can be allowed to preview without being allowed to
+   publish.
+2. **`google_firebase_rc_update`** takes the same operations and that `baseVersion`. It
+   reads the template again and refuses if the live version is no longer `baseVersion`
+   ("preview again"), then validates and publishes once, with the read's ETag in
+   `If-Match`. If someone publishes between that read and the publish, Google refuses it
+   and the error says to preview again. All operations in one call make one version.
+
+The same rules hold for the other writes:
+
+- **Never forced.** `google_firebase_rc_publish_template` needs `baseVersion` too.
+  `google_firebase_rc_rollback` needs `expectedCurrentVersion`: Google's rollback is
+  a forced update, so that check is the only thing between a rollback and someone's
+  newer publish.
+- **Running tests are left alone.** An update, a whole-template publish or a rollback
+  that would change or remove a value held by an experiment, rollout or
+  personalization is refused, with the parameter named. Change those in the Firebase
+  console.
+- **Checked before Google sees it.** Values must match the parameter's `valueType`
+  (`NUMBER` a finite number, `BOOLEAN` `true` or `false`, `JSON` parseable), every
+  conditional value must name an existing condition, a condition still in use cannot
+  be deleted, and Google's limits hold (3,000 parameters, 2,000 conditions, keys up to
+  256 characters starting with a letter or `_`, names and descriptions up to 256,
+  1,000,000 characters of values). Then Google's own validate-only check runs.
+- **Marked as ours.** Every version published through workbench carries the
+  description `workbench: <the caller's description>`, so the version history shows
+  where it came from.
+- Conditions are evaluated in order and the first match wins, so `set_condition` takes
+  a `position`, and the preview reports a reorder.
+
+**To stay read-only, grant Firebase Remote Config Viewer, not Admin.** The plugin has no
+switch of its own for this: the role is the gate, and a Viewer gets a `403` from every
+write tool.
+
+> [!WARNING] Config as code wins
+> Where a repository or a pipeline owns Remote Config and publishes it, a change
+> published through workbench is overwritten by the next pipeline run. Keep people and
+> agents on Firebase Remote Config Viewer there, and change Remote Config through the
+> repository.
 
 ## Connect
 

@@ -1,11 +1,12 @@
-# google-firebase-remote-config: the name prefix, and why Remote Config read needs `cloud-platform`
+# google-firebase-remote-config: the name prefix, why Remote Config needs `cloud-platform`, and guarded writes
 
 **Date:** 2026-12-04
 
 `google-firebase-remote-config` reads Firebase Remote Config: the live template or any past version,
 the version history, and a diff between two versions, plus a project list to find
-project IDs. It runs as the connected user, like every other plugin. Four things about
-it were not obvious from the manifest format alone.
+project IDs. Since section 5 it also previews and publishes changes, rolls back, and
+lists and deletes experiments and rollouts. It runs as the connected user, like every
+other plugin. These things about it were not obvious from the manifest format alone.
 
 ## 1. A Google plugin must be named `google-*`, or it loses its refresh token
 
@@ -57,13 +58,15 @@ Viewer**, granted `cloud-platform`:
 
 So nobody needs a new role or Cloud console access to use the plugin: it reuses the
 Firebase roles people already have. What `cloud-platform` does widen is what a stolen
-token could do for someone with broad roles (an editor's token could write). Read-only
-is therefore the plugin's own guarantee, not the grant's:
+token could do for someone with broad roles (an editor's token could write). The first
+release was read-only by its own guarantee (GET-only tools); since the write tools
+(section 5) the role is the gate for writing, and the plugin's guarantee is narrower:
 
-- every tool is `effect: "read"` and sends only `GET`;
+- every write goes through a tool with its own guards (section 5);
 - the manifest declares no `proxy`, so `curl_session` refuses the integration and an
-  agent cannot send a raw request with the stored token. A proxy would also have been
-  one host only, and Firebase spans several API hosts.
+  agent cannot send a raw request with the stored token, which would skip those
+  guards. A proxy would also have been one host only, and Firebase spans several API
+  hosts.
 
 `ctx.http()` applies no host guard to oauth2 integrations (see `context.md`), so every
 URL is built from fixed hosts and the project ID is checked against a pattern and
@@ -86,14 +89,15 @@ request Cloud scopes and can set a Google Cloud session length that forces recon
 reconnect: narrowing a manifest's scopes does not narrow existing grants until the
 app's access is removed in the Google account.
 
-### Each caller reads with its own access, so Spaces may not delegate
+### Each caller acts with its own access, so Spaces may not delegate
 
 The callers are people (through their agents), Spaces (as each viewer) and agents with
 their own Google accounts. Each must read with its own grant. A Space's **Delegate my
 access** would show viewers Remote Config through the owner's `cloud-platform` grant,
-including viewers who hold no access of their own, so all four tools are
+including viewers who hold no access of their own, so every tool is
 `delegable: false` (refused with `403 TOOL_NOT_DELEGABLE`, and rejected in a delegated
-Space action). `delegable: false` was introduced for tools that rewrite their own
+Space action). With the write tools this matters more: a delegated Space would let any
+viewer publish with the owner's Admin role. `delegable: false` was introduced for tools that rewrite their own
 credential; here it encodes "this data is read only with the reader's own access". An
 agent's Google account should hold only Firebase Remote Config Viewer: its grant cannot
 be narrowed below `cloud-platform`, so its roles are the only limit.
@@ -120,6 +124,74 @@ been used in project N before or it is disabled"), even though the user can open
 project in the Firebase console. `firebaseApiError()` recognises that response and
 names the project to fix; it also tells a missing scope ("reconnect") apart from a
 missing role ("ask for Remote Config Viewer").
+
+## 5. Writes: on by default, IAM is the gate, the tools add the guards
+
+Nine tools were added after the read-only release: `preview_update`, `update`,
+`publish_template`, `rollback`, `download_defaults`, and list/delete for experiments
+and rollouts. Decisions and why:
+
+- **No feature flag.** Writes are on for every connection. Google already refuses a
+  publish without `cloudconfig.configs.update` (Firebase Remote Config Admin), so a
+  flag would duplicate IAM and would have to be per-project to be useful. Staying
+  read-only is a role choice: grant Viewer. Where config is managed as code, a publish
+  through workbench is overwritten by the next pipeline run, so the docs say to keep
+  people and agents on Viewer there.
+- **Preview and update are two tools.** A tool has one `effect`. `preview_update` is
+  `read` (it publishes nothing), `update` is `destructive`, so an approval policy or a
+  Space can allow the dry run without allowing the publish. The preview's only `PUT`
+  goes through a helper that always appends the validate-only parameter; the publish
+  has its own helper, so a flag cannot be dropped by mistake.
+- **Optimistic concurrency, never forced.** `update` and `publish_template` take the
+  `baseVersion` the caller previewed or read, re-read the live template, refuse if its
+  version moved, and publish with that read's `ETag` in `If-Match` (never `*`, never
+  the validate response's `-0` ETag). A read without an `ETag` fails closed.
+  firebase-admin-node sends `Accept-Encoding: gzip` because Google can omit the ETag
+  otherwise, so the read asks for gzip too. Rollback is a forced update on Google's
+  side (`:rollback` takes no ETag), so `expectedCurrentVersion` is its only guard.
+- **Stale ETag errors.** Google's docs give both a 409 and a 400 "version mismatch".
+  Both, plus a 412 and a 400 naming the ETag or If-Match, map to "changed since you
+  read it; preview again". A write 403 names the Admin role instead of Viewer.
+- **Running tests are never broken silently.** A value is a oneof: `value`,
+  `useInAppDefault`, `experimentValue`, `rolloutValue`, `personalizationValue`, and
+  the API cannot create the last three. `protectedViolations(live, next)` compares the
+  live template with the result, slot by slot (default value, each conditional value):
+  any change to or removal of a protected value, adding one, or changing the
+  `valueType` of a parameter that holds one is refused with "change it in the Firebase
+  console". One function covers `update`, `publish_template` and `rollback`; a
+  rollback to a version from before an experiment is refused too, since rolling back
+  in the console is the deliberate path for that.
+- **Local validation before Google's.** Values against `valueType`, conditional values
+  naming existing conditions, no deleting a condition still in use, and Google's
+  documented limits. Value types and key rules are checked only on parameters that
+  differ from the live template, so an old value that Google accepted and these rules
+  would not can never block an unrelated edit. Then Google's validate-only call, in
+  the preview and again just before the publish.
+- **Edit operations, not a template.** `update` takes operations applied to a fresh
+  read, so the caller never has to send a 186 KB template back (larger than one tool
+  result) and cannot accidentally drop parameters it did not fetch. `publish_template`
+  exists for imports and bulk changes, where "what it leaves out is deleted" is the
+  point. A no-op is not published.
+- **Version description stamp.** `workbench: <description>`, trimmed to 1,024
+  characters, so the version history shows where a version came from. The publish
+  body carries `conditions`, `parameters`, `parameterGroups` and only the description
+  of `version`; the other version fields are output-only.
+- **Client and server templates.** `template: "server"` uses the `firebase-server`
+  namespace paths. Server-template conditions are structured objects, not
+  `expression` strings (per firebase-admin-node), so `set_condition` is refused there.
+- Every tool is still `delegable: false`, and the manifest still has no `proxy`.
+
+The dry run sends `validate_only=true`, the spelling Google's publishing guide and
+firebase-admin-node use (the REST reference says `validateOnly`). Because a dry run
+that Google took as a publish would make a read tool write, the reply is checked:
+Google answers a real dry run with an ETag ending in `-0`, and any other reply stops
+with `DryRunNotConfirmedError`, which the preview never softens into a validation
+result and which stops an update before its real publish.
+
+Not verified live (mocked tests only): the dry run itself; which status a stale ETag returns; the
+server-template paths (firebase-admin-node reads the server template from
+`namespaces/firebase-server/serverRemoteConfig`, not `.../remoteConfig`); and the
+experiments and rollouts endpoints and response shapes.
 
 ## Smaller points
 
@@ -148,6 +220,5 @@ token (the `google-` prefix at work) and only `cloud-platform`; with a
 Remote-Config-Viewer-only account every tool works and the limits in section 3 hold.
 
 Not tested: an Internal (Workspace) consent screen and Workspace policies on Cloud
-scopes; a write attempt with the stored token (the plugin has no write tool to make
-one); and section 4's quota rule, because the OAuth client and the Firebase project
+scopes; any write (section 5 lists what is unverified); and section 4's quota rule, because the OAuth client and the Firebase project
 were the same Cloud project, so this test cannot tell whose project pays.
