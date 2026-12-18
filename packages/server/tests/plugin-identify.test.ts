@@ -8,6 +8,7 @@ import docs from "../../plugins/google-docs/manifest";
 import sheets from "../../plugins/google-sheets/manifest";
 import slides from "../../plugins/google-slides/manifest";
 import gemini from "../../plugins/google-gemini/manifest";
+import firebase from "../../plugins/google-firebase-remote-config/manifest";
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const ctx = (res: Response | Error) =>
@@ -55,8 +56,8 @@ describe("github identify", () => {
   });
 });
 
-describe("google identify (all seven integrations)", () => {
-  for (const [name, m] of Object.entries({ gmail, drive, calendar, docs, sheets, slides, gemini })) {
+describe("google identify (all eight integrations)", () => {
+  for (const [name, m] of Object.entries({ gmail, drive, calendar, docs, sheets, slides, gemini, firebase })) {
     it(`${name}: the subject is the identity, the email only the label`, async () => {
       expect(await m.identify(ctx(json({ sub: "1098765", email: "Dev@Example.com" })))).toEqual({ remoteId: "1098765", label: "Dev@Example.com" });
     });

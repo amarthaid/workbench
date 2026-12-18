@@ -27,7 +27,7 @@ Docker image it is baked in. Locally, Playwright installs it as a dependency.
 | `packages/shared` | `@workbench/shared` | Types and zod schemas shared by server and portal |
 | `packages/server` | `@workbench/server` | Fastify app: MCP endpoint, HTTP API, auth, plugin loader |
 | `packages/portal` | `@workbench/portal` | Vite + React connection-management UI |
-| `packages/plugins` | — | The 16 built-in integrations, one directory each |
+| `packages/plugins` | — | The 17 built-in integrations, one directory each |
 | `packages/sample-oauth` | `@workbench/sample-oauth` | A throwaway OAuth provider for testing the connect flow |
 
 ## Commands
