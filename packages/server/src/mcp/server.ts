@@ -78,21 +78,53 @@ export async function handleMcpRequest(body: Record<string, unknown>, userId: st
     // or inside an `execute_tools` `{ results: [{ result }] }` batch (which may
     // carry several screenshots). Any sentinels found become image blocks;
     // otherwise the whole result is text-wrapped.
-    type ImageSentinel = { _mcpImage?: { data: string; mimeType: string } };
-    const collectImages = (node: unknown): { data: string; mimeType: string }[] => {
-      if (!node || typeof node !== "object") return [];
-      const direct = (node as ImageSentinel)._mcpImage;
-      if (direct) return [direct];
-      const wrapped = (node as { result?: unknown }).result;
-      if (wrapped !== undefined) return collectImages(wrapped);
-      const batch = (node as { results?: unknown }).results;
-      if (Array.isArray(batch)) return batch.flatMap(collectImages);
-      return [];
+    type Img = { data: string; mimeType: string };
+    const isImg = (v: unknown): v is Img =>
+      !!v && typeof v === "object" &&
+      typeof (v as Img).data === "string" && typeof (v as Img).mimeType === "string";
+    const MAX_DEPTH = 8;
+    // Walks the value (any nesting, so `return` projections and batches work too).
+    const collectImages = (node: unknown, depth = 0): Img[] => {
+      if (!node || typeof node !== "object" || depth > MAX_DEPTH) return [];
+      if (Array.isArray(node)) return node.flatMap((n) => collectImages(n, depth + 1));
+      const rec = node as Record<string, unknown>;
+      const own: Img[] = [];
+      if (isImg(rec._mcpImage)) own.push(rec._mcpImage);
+      if (Array.isArray(rec._mcpImages)) own.push(...rec._mcpImages.filter(isImg));
+      for (const [k, v] of Object.entries(rec)) {
+        if (k === "_mcpImage" || k === "_mcpImages") continue;
+        own.push(...collectImages(v, depth + 1));
+      }
+      return own;
+    };
+    // The same value without image payloads, so any text/errors beside an image
+    // still reach the caller. Parts that held only images prune away.
+    const stripImages = (node: unknown, depth = 0): unknown => {
+      if (!node || typeof node !== "object" || depth > MAX_DEPTH) return node;
+      if (Array.isArray(node)) {
+        const out = node
+          .filter((n) => !(n && typeof n === "object" && (n as { data?: unknown }).data === "<image omitted>"))
+          .map((n) => stripImages(n, depth + 1))
+          .filter((n) => n !== undefined);
+        return out.length === 0 && node.length > 0 ? undefined : out;
+      }
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+        if (k === "_mcpImage" || k === "_mcpImages" || v === undefined) continue;
+        const sv = stripImages(v, depth + 1);
+        if (sv !== undefined) out[k] = sv;
+      }
+      return Object.keys(out).length === 0 && Object.keys(node as object).length > 0 ? undefined : out;
     };
     const images = collectImages(result);
-    const content = images.length
-      ? images.map((img) => ({ type: "image", data: img.data, mimeType: img.mimeType }))
-      : [{ type: "text", text: await renderResultText(userId, result) }];
+    let content: Array<Record<string, unknown>>;
+    if (images.length) {
+      content = images.map((img) => ({ type: "image", data: img.data, mimeType: img.mimeType }));
+      const rest = stripImages(result);
+      if (rest !== undefined) content.push({ type: "text", text: await renderResultText(userId, rest) });
+    } else {
+      content = [{ type: "text", text: await renderResultText(userId, result) }];
+    }
 
     return {
       jsonrpc: "2.0",

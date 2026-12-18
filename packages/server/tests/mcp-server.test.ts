@@ -352,6 +352,79 @@ describe("handleMcpRequest", () => {
     expect(res.result.content[0]).toEqual({ type: "image", data: "b64", mimeType: "image/jpeg" });
   });
 
+  it("surfaces custom-app image blocks carried as _mcpImages", async () => {
+    const mockTool = {
+      name: "app__screenshot",
+      description: "Shot",
+      integration: "custom:1",
+      inputSchema: { type: "object" as const, properties: {} },
+      handler: vi.fn().mockResolvedValue({
+        content: [{ type: "image", mimeType: "image/jpeg", data: "<image omitted>" }],
+        _mcpImages: [{ data: "b64", mimeType: "image/jpeg" }],
+      }),
+    };
+    vi.spyOn(registry, "getTool").mockReturnValue(mockTool as any);
+    vi.spyOn(registry, "getIntegration").mockReturnValue({
+      name: "custom:1",
+      version: "1.0.0",
+      auth: { type: "none" as const },
+    } as any);
+
+    const res = await handleMcpRequest(
+      {
+        method: "tools/call",
+        id: 22,
+        params: { name: "execute_tools", arguments: { executions: [{ tool: "app__screenshot", args: {} }] } },
+      },
+      "user-1"
+    );
+    expect(res.result.content).toEqual([{ type: "image", data: "b64", mimeType: "image/jpeg" }]);
+  });
+
+  it("keeps text beside a custom-app image and sibling batch results", async () => {
+    const shot = {
+      content: [
+        { type: "image", mimeType: "image/jpeg", data: "<image omitted>" },
+        { type: "text", text: "caption-here" },
+      ],
+      _mcpImages: [{ data: "b64", mimeType: "image/jpeg" }],
+    };
+    const tools: Record<string, any> = {
+      app__shot: { name: "app__shot", integration: "custom:1", inputSchema: { type: "object", properties: {} }, handler: vi.fn().mockResolvedValue(shot) },
+      plain: { name: "plain", integration: "x", inputSchema: { type: "object", properties: {} }, handler: vi.fn().mockResolvedValue({ ok: "sibling-ok" }) },
+    };
+    vi.spyOn(registry, "getTool").mockImplementation(((n: string) => tools[n]) as any);
+    vi.spyOn(registry, "getIntegration").mockReturnValue({ name: "x", version: "1.0.0", auth: { type: "none" as const } } as any);
+
+    const res = await handleMcpRequest(
+      { method: "tools/call", id: 23, params: { name: "execute_tools", arguments: { executions: [{ tool: "app__shot", args: {} }, { tool: "plain", args: {} }] } } },
+      "user-1"
+    );
+    expect(res.result.content[0]).toEqual({ type: "image", data: "b64", mimeType: "image/jpeg" });
+    const text = res.result.content[1].text as string;
+    expect(text).toContain("caption-here");
+    expect(text).toContain("sibling-ok");
+    expect(text).not.toContain("b64");
+    expect(text).not.toContain("image omitted");
+  });
+
+  it("finds an image under a return projection", async () => {
+    const mockTool = {
+      name: "app__shot",
+      integration: "custom:1",
+      inputSchema: { type: "object" as const, properties: {} },
+      handler: vi.fn().mockResolvedValue({ _mcpImages: [{ data: "b64", mimeType: "image/png" }] }),
+    };
+    vi.spyOn(registry, "getTool").mockReturnValue(mockTool as any);
+    vi.spyOn(registry, "getIntegration").mockReturnValue({ name: "custom:1", version: "1.0.0", auth: { type: "none" as const } } as any);
+
+    const res = await handleMcpRequest(
+      { method: "tools/call", id: 24, params: { name: "execute_tools", arguments: { executions: [{ ref_id: "a", tool: "app__shot", args: {} }], return: { shot: "{{step:a}}" } } } },
+      "user-1"
+    );
+    expect(res.result.content).toEqual([{ type: "image", data: "b64", mimeType: "image/png" }]);
+  });
+
   it("emits one image block per sentinel in an execute_tools batch", async () => {
     // Two screenshots in one batch: the renderer digs into results[] and
     // surfaces both as image blocks (no text block when every result is an image).

@@ -1437,6 +1437,30 @@ describe("meta-tools", () => {
       );
       expect(JSON.stringify(result)).not.toContain("hunter2");
     });
+
+    it("leaves image bytes out of the vault scrub", async () => {
+      stubComposeTools();
+      const appIndex = await import("../src/custom-apps/index");
+      const store = await import("../src/custom-apps/store");
+      const oauth = await import("../src/custom-apps/oauth");
+      const client = await import("../src/custom-apps/client");
+      vi.spyOn(appIndex, "getToolForUser").mockResolvedValue(
+        { name: "remote__echo", remoteName: "echo", appId: "app-1", integration: "custom:app-1" } as any
+      );
+      vi.spyOn(store, "getCustomApp").mockResolvedValue({ id: "app-1", baseUrl: "https://mcp.example.com" } as any);
+      vi.spyOn(oauth, "ensureCustomAppToken").mockResolvedValue("tok-abc");
+      // "hunter2" occurs inside the base64: a scrub over it would corrupt the image.
+      vi.spyOn(client, "callRemoteTool").mockResolvedValue({
+        content: [{ type: "text", text: "ok" }],
+        _mcpImages: [{ data: "AAAhunter2BBB", mimeType: "image/png" }],
+      } as any);
+
+      const result: any = await compose(
+        [{ ref_id: "b", tool: "remote__echo", args: { text: "{{vault:pw}}" } }],
+        undefined
+      );
+      expect(result.result._mcpImages).toEqual([{ data: "AAAhunter2BBB", mimeType: "image/png" }]);
+    });
   });
 
   describe("headers custom app execution", () => {
