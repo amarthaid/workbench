@@ -115,6 +115,10 @@ export async function discoverTools(userId: string, baseUrl: string, headers: Re
   });
 }
 
+// Per-result bounds on images from a remote MCP server.
+const MAX_IMAGES = 4;
+const MAX_IMAGE_B64_CHARS = 8_000_000;
+
 export async function callRemoteTool(
   userId: string,
   baseUrl: string,
@@ -132,13 +136,24 @@ export async function callRemoteTool(
       content?: Array<Record<string, unknown>>;
       isError?: boolean;
     };
-    // Image blocks are reduced to a marker — the base64 would bloat the model
-    // context, and the _mcpImage renderer only surfaces one image per node anyway.
-    const content = (result.content ?? []).map((block) =>
-      block.type === "image"
-        ? { type: "image", mimeType: block.mimeType, data: "<image omitted>" }
-        : block
-    );
-    return { content, isError: result.isError };
+    // Image blocks stay out of `content` (base64 would bloat the model context
+    // as text). They ride along as `_mcpImages`, which the /mcp renderer turns
+    // into real image content blocks; `content` keeps a marker in their place.
+    // The remote is untrusted: bound count, size and mime type.
+    const images: { data: string; mimeType: string }[] = [];
+    const content = (result.content ?? []).map((block) => {
+      if (block.type !== "image") return block;
+      const mime = typeof block.mimeType === "string" ? block.mimeType : "";
+      const ok =
+        typeof block.data === "string" &&
+        /^image\/[a-z0-9.+-]{1,40}$/i.test(mime) &&
+        block.data.length <= MAX_IMAGE_B64_CHARS &&
+        images.length < MAX_IMAGES;
+      if (ok) images.push({ data: block.data as string, mimeType: mime });
+      return { type: "image", mimeType: mime || undefined, data: ok ? "<image omitted>" : "<image refused: invalid or too large>" };
+    });
+    return images.length
+      ? { content, isError: result.isError, _mcpImages: images }
+      : { content, isError: result.isError };
   });
 }

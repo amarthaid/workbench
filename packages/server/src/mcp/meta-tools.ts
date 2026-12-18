@@ -793,9 +793,8 @@ async function runSingle(
 // through unvalidated (JSON Schema, no zod) — the remote server rejects bad
 // args. Vault refs still interpolate and the result is still scrub-checked.
 // ponytail: does not wire the recent-substitution ring (scrub covers this
-// call's substitutions only) and does not render image blocks (data dropped
-// to a marker). Add both if custom apps start round-tripping vault values or
-// returning images.
+// call's substitutions only). Add it if custom apps start round-tripping
+// vault values. Image blocks come back as `_mcpImages` (see callRemoteTool).
 export async function executeCustomAppSingle(
   userId: string,
   tool: IndexedTool,
@@ -864,11 +863,17 @@ export async function executeCustomAppSingle(
       }
 
       try {
-        const result = scrubVaultValues(
-          await callRemoteTool(userId, app.baseUrl, authHeaders, tool.remoteName, effectiveArgs),
-          scrubEntries,
-          substringOk
-        ) as { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
+        // Image bytes are detached from the scrub: a short secret could match
+        // inside base64 and corrupt the picture; they are not text a vault
+        // value can legitimately appear in.
+        const { _mcpImages, ...remote } = (await callRemoteTool(
+          userId, app.baseUrl, authHeaders, tool.remoteName, effectiveArgs
+        )) as { _mcpImages?: unknown } & Record<string, unknown>;
+        const scrubbed = scrubVaultValues(remote, scrubEntries, substringOk) as {
+          content?: Array<{ type?: string; text?: string }>;
+          isError?: boolean;
+        };
+        const result = _mcpImages === undefined ? scrubbed : { ...scrubbed, _mcpImages };
         const duration_ms = Date.now() - start;
 
         if (result.isError) {
