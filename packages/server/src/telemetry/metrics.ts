@@ -95,3 +95,10 @@ export const browserHostLeaseFailures = new Gauge({
   help: "Consecutive failed refreshes of this process's host lease (0 when the last one succeeded); at 3 or more other servers may soon treat its browser locks as stale",
   registers: [metricsRegistry],
 });
+
+// Space rooms (src/spaces/rooms): the only thing rooms count. No audit rows.
+export const roomJoinsTotal = new Counter({
+  name: "workbench_space_room_joins_total",
+  help: "Joins of a Space room by a tab (a rejoin of a room it is already in is not counted)",
+  registers: [metricsRegistry],
+});

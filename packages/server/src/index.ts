@@ -37,6 +37,7 @@ import { startHostLease, type HostLease } from "./auth/profile-lease";
 import cluster from "node:cluster";
 import { availableParallelism } from "node:os";
 import { db } from "./db.js";
+import { closeRoomBus } from "./spaces/rooms/bus";
 import "./telemetry/tracing";
 import { recordHttpRequest } from "./telemetry/http-metrics";
 import { browserHostLeaseFailures } from "./telemetry/metrics";
@@ -235,7 +236,9 @@ function registerShutdown() {
             stopPulse: shutdownAllPulse,
             flushAudit: (ms, o) =>
               Promise.all([flushAuditDestinations(ms, o), o.final ? flushNotifications(ms) : undefined]),
-            closeDb: () => db.close(),
+            // The room bus's Redis connections go with the database: room
+            // streams were already ended with the other long-lived responses.
+            closeDb: async () => { await closeRoomBus(); await db.close(); },
           },
           budget
         ),

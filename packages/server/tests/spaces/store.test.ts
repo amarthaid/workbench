@@ -610,3 +610,52 @@ describe("spaces/store: actions and the contract hash", () => {
     expect(consentHash({ ...a, actions: null }, "u2")).toBe(consentHash({ ...a, actions: null }, "u2"));
   });
 });
+
+describe("spaces/store: room", () => {
+  it("defaults to false, is stored by a deploy and replaced by a redeploy", async () => {
+    await upsertSpace({ name: "s1", ...base });
+    expect((await getSpace("s1"))!.room).toBe(false);
+    await upsertSpace({ name: "s1", ...base, room: true });
+    expect((await getSpace("s1"))!.room).toBe(true);
+    // A redeploy replaces the contract: absent means false.
+    await upsertSpace({ name: "s1", ...base });
+    expect((await getSpace("s1"))!.room).toBe(false);
+  });
+
+  it("updateSpaceMeta toggles it and keeps it when absent", async () => {
+    await upsertSpace({ name: "s1", ...base });
+    const on = await meta(updateSpaceMeta("s1", "u1", { room: true }));
+    expect(on!.space.room).toBe(true);
+    expect((await getSpace("s1"))!.room).toBe(true);
+    await meta(updateSpaceMeta("s1", "u1", { title: "New" }));
+    expect((await getSpace("s1"))!.room).toBe(true);
+    await meta(updateSpaceMeta("s1", "u1", { room: false }));
+    expect((await getSpace("s1"))!.room).toBe(false);
+  });
+
+  it("the contract hash is unchanged without a room and differs with one", () => {
+    const tools = ["acme_list_items", "acme_delete_item"];
+    const literal = "63f32315e179d0ecb35e5d5b3c942eac57e622793bbbf4a0c1e7cdc39c90e013";
+    expect(spaceContractHash({ tools, actions: null, room: false })).toBe(literal);
+    expect(spaceContractHash({ tools, actions: null })).toBe(literal);
+    const withRoom = spaceContractHash({ tools, actions: null, room: true });
+    expect(withRoom).not.toBe(literal);
+    expect(withRoom).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("turning the room on asks viewers to approve again", async () => {
+    await upsertSpace({ name: "s1", ...base });
+    const s = (await getSpace("s1"))!;
+    await grantConsent(s, "u2");
+    expect(await hasConsent(s, "u2")).toBe(true);
+    await meta(updateSpaceMeta("s1", "u1", { room: true }));
+    expect(await hasConsent((await getSpace("s1"))!, "u2")).toBe(false);
+  });
+
+  it("a Space with a room is never static, even with no tools", async () => {
+    const { isStaticSpace } = await import("../../src/spaces/store");
+    expect(isStaticSpace({ tools: [], actions: null })).toBe(true);
+    expect(isStaticSpace({ tools: [], actions: null, room: false })).toBe(true);
+    expect(isStaticSpace({ tools: [], actions: null, room: true })).toBe(false);
+  });
+});

@@ -37,6 +37,16 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      # Space rooms: the Redis bus tests run against it (REDIS_TEST_URL below).
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -93,6 +103,7 @@ jobs:
         env:
           ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
           TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/workbench_test
+          REDIS_TEST_URL: redis://localhost:6379
 
       - name: Brand tests
         run: npm test -w @a-workbench/brand
