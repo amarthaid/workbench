@@ -72,6 +72,27 @@ export async function closeRoomBus(): Promise<void> {
 
 export type Usable = { ok: true } | { ok: false; reason: string };
 
+/**
+ * roomsUsable, but a bus that is still connecting gets up to `waitMs` to come
+ * up. The Redis client is created by the first room request of a process, so
+ * without this that request always found it connecting and answered 503.
+ */
+export async function roomsUsableNow(b?: RoomBus, waitMs = 2500): Promise<Usable> {
+  const first = roomsUsable(b);
+  if (first.ok || !config.ROOMS_ENABLED || (config.CLUSTER_ENABLED && !config.REDIS_URL)) return first;
+  const bus = b ?? getRoomBus();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    bus.ready().catch(() => {}),
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+      timer.unref?.();
+    }),
+  ]);
+  clearTimeout(timer);
+  return roomsUsable(bus);
+}
+
 /** Whether rooms can run in this process right now. Never creates a Redis connection when rooms are off. */
 export function roomsUsable(b?: RoomBus): Usable {
   if (!config.ROOMS_ENABLED) return { ok: false, reason: "Rooms are turned off on this server." };

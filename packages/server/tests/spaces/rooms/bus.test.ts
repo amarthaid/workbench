@@ -182,3 +182,38 @@ describe.skipIf(!redisUrl)(redisUrl ? "RoomBus: redis" : "RoomBus: redis (SKIPPE
     }
   });
 });
+
+describe("roomsUsableNow", () => {
+  // The Redis client is created on the first room request, so that request
+  // finds it still connecting. It must wait briefly, not answer 503.
+  function connecting(after: number | null): RoomBus {
+    let up = false;
+    const base = createMemoryBus();
+    return {
+      ...base,
+      available: () => up,
+      ready: () =>
+        after === null
+          ? new Promise<void>(() => {})
+          : new Promise<void>((resolve) => setTimeout(() => { up = true; resolve(); }, after)),
+    };
+  }
+
+  it("waits for a bus that is still connecting", async () => {
+    const { roomsUsableNow } = await import("../../../src/spaces/rooms/bus");
+    expect(await roomsUsableNow(connecting(30), 1000)).toEqual({ ok: true });
+  });
+
+  it("gives up after the wait and reports unavailable", async () => {
+    const { roomsUsableNow } = await import("../../../src/spaces/rooms/bus");
+    const t0 = Date.now();
+    const r = await roomsUsableNow(connecting(null), 100);
+    expect(r.ok).toBe(false);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it("answers at once for a bus that is up", async () => {
+    const { roomsUsableNow } = await import("../../../src/spaces/rooms/bus");
+    expect(await roomsUsableNow(createMemoryBus(), 1000)).toEqual({ ok: true });
+  });
+});
