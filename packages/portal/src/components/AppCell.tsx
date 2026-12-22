@@ -33,7 +33,11 @@ export function AppCell({
       <span className="wb-app-cell-text">
         <span className="wb-app-cell-name">{label}</span>
         <span className="wb-app-cell-meta">
-          {i.custom ? `${i.toolCount} tools · MCP server` : `v${i.version} · ${i.toolCount} tools`}
+          {i.custom
+            ? i.toolCount === null
+              ? "MCP server"
+              : `${i.toolCount} tools · MCP server`
+            : `v${i.version} · ${i.toolCount ?? 0} tools`}
         </span>
       </span>
     </>

@@ -30,6 +30,7 @@ vi.mock("../src/config", () => ({
 vi.mock("../src/custom-apps/index", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../src/custom-apps/index")>()),
   ensureIndex: vi.fn(async () => []),
+  peekIndex: vi.fn(async () => []),
 }));
 
 // Header-app verify goes through discoverTools; never touch the network.
@@ -97,6 +98,7 @@ vi.mock("../src/auth/cookie", async () => {
     getCookies: vi.fn(() => null),
     cookieRowId: vi.fn(async () => 1),
     hasValidCookies: vi.fn(() => false),
+    validCookieRows: vi.fn(async (_u: string, _i: string, ids: number[]) => new Map(ids.map((id) => [id, false]))),
     deleteCookies: vi.fn(),
     resetBrowserProfile: vi.fn(() => Promise.resolve()),
     // Real expiry logic: drives the smart-capture "already logged in?" branch.
@@ -1447,7 +1449,16 @@ describe("API routes", () => {
       expect(conns).toContainEqual({ name: "browser", connected: true, accounts: 0 });
     });
 
+    // Only integrations with a connection row are looked up; the row's content
+    // is irrelevant here because getToken and the cookie check are mocked.
+    const seedRow = (integration: string) =>
+      db.run("INSERT INTO connections (user_id, integration, access_token) VALUES (?, ?, ?)", ["user-1", integration, Buffer.from("tok-abc")]);
+    afterEach(async () => {
+      await db.run("DELETE FROM connections WHERE user_id = ?", ["user-1"]);
+    });
+
     it("returns connection status for oauth2 integrations", async () => {
+      await seedRow("slack");
       const { getToken } = await import("../src/auth/tokens");
       vi.mocked(getToken).mockResolvedValue({ accessToken: "tok", scopes: "" });
       vi.spyOn(registry, "listIntegrations").mockReturnValue([
@@ -1464,8 +1475,9 @@ describe("API routes", () => {
     });
 
     it("returns connection status for cookie integrations", async () => {
-      const { hasValidCookies } = await import("../src/auth/cookie");
-      vi.mocked(hasValidCookies).mockResolvedValue(true);
+      await seedRow("legacy");
+      const { validCookieRows } = await import("../src/auth/cookie");
+      vi.mocked(validCookieRows).mockImplementationOnce(async (_u, _i, ids) => new Map(ids.map((id) => [id, true])));
       vi.spyOn(registry, "listIntegrations").mockReturnValue([
         { name: "legacy", version: "1.0.0", auth: { type: "cookie" as const, loginUrl: "", targetDomain: "" } },
       ]);

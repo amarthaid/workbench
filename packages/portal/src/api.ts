@@ -99,7 +99,9 @@ export interface IntegrationSummary {
   description?: string;
   categories?: string[];
   logo?: string;
-  toolCount: number;
+  // Null for a custom app whose tools the server has not discovered yet: the
+  // list never waits on a live tools/list, so the count is shown when known.
+  toolCount: number | null;
   configured?: boolean;
   authType?: string;
   // True for a per-user custom app (external MCP server).
