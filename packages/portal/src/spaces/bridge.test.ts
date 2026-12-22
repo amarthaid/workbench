@@ -11,6 +11,7 @@ import {
   ROUTE_PUSH_WINDOW_MS,
 } from "./bridge";
 import { SpaceApiError, type SpaceActionCall, type SpaceAction, type SpaceCallBody, type SpaceDetail } from "../spaces-api";
+import type { RoomClient } from "./room-client";
 
 const SPACE: SpaceDetail = {
   name: "pr-timeline",
@@ -971,5 +972,126 @@ describe("actions", () => {
     api.action.mockRejectedValueOnce(new SpaceApiError(403, { code: "DELEGATION_OFF", message: "m", reason: "actions_required" }));
     await space.send("action", { name: "list_orders" }).reply;
     expect(onDelegationOff).toHaveBeenCalledWith("actions_required", "m");
+  });
+});
+
+describe("room", () => {
+  function fakeRoom(over: Partial<RoomClient> = {}) {
+    const client: RoomClient = {
+      join: vi.fn(async () => ({
+        self: { conn: "c_1", peer: "p_me", name: "Ana", owner: false, state: {}, v: 0, visible: true },
+        peers: [],
+        count: 2,
+      })),
+      leave: vi.fn(async () => undefined),
+      setPresence: vi.fn(async () => undefined),
+      send: vi.fn(async () => undefined),
+      setVisibility: vi.fn(async () => ({ name: null })),
+      visibilityChanged: vi.fn(),
+      dispose: vi.fn(),
+      ...over,
+    };
+    return client;
+  }
+
+  it("each request type reaches the room client with the right arguments", async () => {
+    const client = fakeRoom();
+    const { space } = started({ room: () => client });
+    expect(await space.send("room.join", { ns: "doc1" }).reply).toMatchObject({ ok: true, result: { count: 2 } });
+    expect(await space.send("room.presence", { ns: "doc1", patch: { x: 1 } }).reply).toMatchObject({ ok: true });
+    expect(await space.send("room.presence", { ns: "doc1", patch: null }).reply).toMatchObject({ ok: true });
+    expect(await space.send("room.send", { ns: "doc1", data: [1, "two"] }).reply).toMatchObject({ ok: true });
+    expect(await space.send("room.send", { ns: "doc1", data: null }).reply).toMatchObject({ ok: true });
+    expect(await space.send("room.leave", { ns: "doc1" }).reply).toMatchObject({ ok: true });
+    expect(client.join).toHaveBeenCalledWith("doc1");
+    expect(client.setPresence).toHaveBeenNthCalledWith(1, "doc1", { x: 1 });
+    expect(client.setPresence).toHaveBeenNthCalledWith(2, "doc1", null);
+    expect(client.send).toHaveBeenNthCalledWith(1, "doc1", [1, "two"]);
+    expect(client.send).toHaveBeenNthCalledWith(2, "doc1", null);
+    expect(client.leave).toHaveBeenCalledWith("doc1");
+  });
+
+  it("validates namespaces and payloads before the room client sees them", async () => {
+    const client = fakeRoom();
+    const { space } = started({ room: () => client });
+    const bad: Array<[string, unknown]> = [
+      ["room.join", {}],
+      ["room.join", { ns: "" }],
+      ["room.join", { ns: "x".repeat(257) }],
+      ["room.join", { ns: "a\u0000" }],
+      ["room.join", "doc1"],
+      ["room.leave", { ns: 5 }],
+      ["room.presence", { ns: "doc1", patch: [1] }],
+      ["room.presence", { ns: "doc1", patch: "x" }],
+      ["room.presence", { ns: "doc1" }],
+      ["room.send", { ns: "doc1" }],
+    ];
+    for (const [type, payload] of bad) {
+      expect(await space.send(type, payload).reply).toMatchObject({ ok: false, error: { code: "INVALID_ARGS" } });
+    }
+    expect(client.join).not.toHaveBeenCalled();
+    expect(client.setPresence).not.toHaveBeenCalled();
+    expect(client.send).not.toHaveBeenCalled();
+  });
+
+  it("answers ROOM_NOT_DECLARED without a room, ROOM_UNAVAILABLE when the client is missing", async () => {
+    const none = started();
+    expect(await none.space.send("room.join", { ns: "*" }).reply).toMatchObject({
+      ok: false,
+      error: { code: "ROOM_NOT_DECLARED" },
+    });
+    const off = started({ room: () => null, getSpace: () => ({ ...SPACE, room: true }) });
+    expect(await off.space.send("room.join", { ns: "*" }).reply).toMatchObject({
+      ok: false,
+      error: { code: "ROOM_UNAVAILABLE" },
+    });
+  });
+
+  it("maps room errors to replies, keeping retryAfterMs", async () => {
+    const client = fakeRoom({
+      send: vi.fn(async () => {
+        throw new SpaceApiError(200, { code: "RATE_LIMITED", message: "slow down", retryAfterMs: 250 });
+      }),
+    });
+    const { space } = started({ room: () => client });
+    expect(await space.send("room.send", { ns: "doc1", data: 1 }).reply).toMatchObject({
+      ok: false,
+      error: { code: "RATE_LIMITED", message: "slow down", retryAfterMs: 250 },
+    });
+  });
+
+  it("roomEvent posts a room event to the page, with the fixed fields winning", async () => {
+    const { space, bridge } = started({ room: () => fakeRoom() });
+    bridge.roomEvent("doc1", { kind: "message", from: { conn: "c_b", peer: "p_b", name: "B", owner: false }, data: { t: 1 }, seq: 3, ts: 9 });
+    bridge.roomEvent("doc1", { kind: "status", state: "open", gap: true, ...({ type: "spoof", ns: "other", __wb: 2 } as object) } as never);
+    await tick();
+    expect(space.replies).toEqual([
+      { __wb: 1, type: "event", name: "room", ns: "doc1", kind: "message", from: { conn: "c_b", peer: "p_b", name: "B", owner: false }, data: { t: 1 }, seq: 3, ts: 9 },
+      { __wb: 1, type: "event", name: "room", ns: "doc1", kind: "status", state: "open", gap: true },
+    ]);
+  });
+
+  it("roomEvent after dispose posts nothing, and dispose disposes the room client it used", async () => {
+    const client = fakeRoom();
+    const room = vi.fn(() => client);
+    const { space, bridge } = started({ room });
+    await space.send("room.join", { ns: "doc1" }).reply;
+    bridge.dispose();
+    bridge.roomEvent("doc1", { kind: "status", state: "closed" });
+    await tick();
+    expect(space.replies.filter((r) => r.type === "event")).toEqual([]);
+    expect(client.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("a navigation away disposes the room client; a bridge that never used rooms does not create one", async () => {
+    const client = fakeRoom();
+    const used = started({ room: () => client });
+    await used.space.send("room.join", { ns: "doc1" }).reply;
+    used.load();
+    expect(client.dispose).toHaveBeenCalledTimes(1);
+    const room = vi.fn(() => fakeRoom());
+    const unused = started({ room });
+    unused.bridge.dispose();
+    expect(room).not.toHaveBeenCalled();
   });
 });

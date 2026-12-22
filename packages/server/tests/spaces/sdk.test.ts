@@ -581,3 +581,242 @@ describe("Space SDK: actions", () => {
     await expect(p).rejects.toMatchObject({ code: "ACTION_DENIED", message: "nope" });
   });
 });
+
+describe("Space SDK: room", () => {
+  /** A shell end that answers room requests and can push room events. */
+  function roomShell(result: (msg: any) => any = () => null, fail?: (msg: any) => any) {
+    const ch = new MessageChannel();
+    open.push(ch.port1, ch.port2);
+    const seen: any[] = [];
+    ch.port1.on("message", (msg: any) => {
+      seen.push(msg);
+      const error = fail?.(msg);
+      if (error) ch.port1.postMessage({ __wb: 1, id: msg.id, ok: false, error });
+      else ch.port1.postMessage({ __wb: 1, id: msg.id, ok: true, result: result(msg) });
+    });
+    const event = (ev: Record<string, unknown>) => ch.port1.postMessage({ __wb: 1, type: "event", name: "room", ...ev });
+    return { port2: ch.port2, seen, event };
+  }
+
+  const SELF = { conn: "c_me", peer: "p_me", name: "Ana", owner: false, state: {}, v: 0, visible: true };
+  const BOB = { conn: "c_bob", peer: "p_bob", name: "Bob", owner: true, state: { x: 1 }, v: 3 };
+  const joined = (m: any) => (m.type === "room.join" ? { self: SELF, peers: [BOB], count: 2 } : undefined);
+
+  function connected(result = joined, fail?: (msg: any) => any) {
+    const l = load();
+    const s = roomShell(result, fail);
+    l.dispatch(handshake(l.parent, s.port2));
+    return { ...l, s };
+  }
+
+  it("room() joins the whole-Space room as * and returns the same object for the same namespace", async () => {
+    const { win, s } = connected();
+    const a = win.workbench.room();
+    const b = win.workbench.room("*");
+    expect(a).toBe(b);
+    expect(a.ns).toBe("*");
+    const c = win.workbench.room("gdoc:1");
+    expect(c).not.toBe(a);
+    await a.ready;
+    await c.ready;
+    expect(s.seen.map((m) => [m.type, m.payload])).toEqual([
+      ["room.join", { ns: "*" }],
+      ["room.join", { ns: "gdoc:1" }],
+    ]);
+  });
+
+  it("validates the namespace synchronously with INVALID_ARGS", () => {
+    const { win } = load();
+    for (const bad of ["", 5, null, {}, "a\u0000b", "a\nb", "x".repeat(257)]) {
+      let err: any;
+      try {
+        win.workbench.room(bad);
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(win.workbench.WorkbenchError);
+      expect(err.code).toBe("INVALID_ARGS");
+    }
+    expect(win.workbench.room("x".repeat(256)).ns).toBe("x".repeat(256));
+  });
+
+  it("join result sets self, peers (with the self flag), count and fires presence listeners", async () => {
+    const { win } = connected();
+    const room = win.workbench.room("doc1");
+    const seen: any[] = [];
+    room.onPresence((peers: any[]) => seen.push(peers));
+    expect(room.self).toBeNull();
+    expect(room.peers).toEqual([]);
+    await room.ready;
+    expect(room.self).toEqual(SELF);
+    expect(room.count).toBe(2);
+    expect(room.peers).toEqual([{ ...BOB, self: false }]);
+    expect(seen).toEqual([[{ ...BOB, self: false }]]);
+  });
+
+  it("routes presence, message and status events by namespace", async () => {
+    const { win, s } = connected();
+    const one = win.workbench.room("doc1");
+    const two = win.workbench.room("doc2");
+    await one.ready;
+    await two.ready;
+    const log: any[] = [];
+    one.onPresence((p: any[]) => log.push(["p1", p]));
+    two.onPresence((p: any[]) => log.push(["p2", p]));
+    one.onMessage((m: any) => log.push(["m1", m]));
+    two.onMessage((m: any) => log.push(["m2", m]));
+    one.onStatus((st: any) => log.push(["s1", st]));
+    s.event({ ns: "doc2", kind: "presence", peers: [SELF, BOB], count: 4 });
+    s.event({ ns: "doc1", kind: "message", from: { conn: "c_bob", peer: "p_bob", name: "Bob", owner: true }, data: { text: "<b>hi</b>" }, seq: 7, ts: 5 });
+    s.event({ ns: "doc1", kind: "status", state: "connecting", reason: "TAB_HIDDEN" });
+    s.event({ ns: "nope", kind: "message", data: 1 });
+    s.event({ ns: "doc1", kind: "weird" });
+    await flush();
+    expect(log).toEqual([
+      ["p2", [{ ...SELF, self: true }, { ...BOB, self: false }]],
+      ["m1", { from: { conn: "c_bob", peer: "p_bob", name: "Bob", owner: true }, data: { text: "<b>hi</b>" }, seq: 7, ts: 5 }],
+      ["s1", { state: "connecting", reason: "TAB_HIDDEN" }],
+    ]);
+    expect(two.count).toBe(4);
+    expect(one.count).toBe(2);
+  });
+
+  it("a throwing listener is reported and does not stop the others", async () => {
+    const { win, s } = connected();
+    const room = win.workbench.room("doc1");
+    await room.ready;
+    const got: unknown[] = [];
+    room.onMessage(() => {
+      throw new Error("broken");
+    });
+    room.onMessage((m: any) => got.push(m.data));
+    s.event({ ns: "doc1", kind: "message", from: {}, data: 42, seq: 1, ts: 1 });
+    await flush();
+    expect(got).toEqual([42]);
+    expect(win.reportError).toHaveBeenCalledTimes(1);
+  });
+
+  it("listeners unsubscribe, and a non-function listener throws", async () => {
+    const { win, s } = connected();
+    const room = win.workbench.room("doc1");
+    await room.ready;
+    const got: unknown[] = [];
+    const off = room.onMessage((m: any) => got.push(m.data));
+    off();
+    s.event({ ns: "doc1", kind: "message", from: {}, data: 1, seq: 1, ts: 1 });
+    await flush();
+    expect(got).toEqual([]);
+    expect(() => room.onPresence("x")).toThrow();
+    expect(() => room.onStatus(null)).toThrow();
+  });
+
+  it("setPresence and send copy their input and send room.presence / room.send", async () => {
+    const { win, s } = connected();
+    const room = win.workbench.room("doc1");
+    const patch = { cursor: { x: 1 } };
+    const p1 = room.setPresence(patch);
+    patch.cursor.x = 99;
+    const p2 = room.setPresence(null);
+    const p3 = room.send({ type: "chat", text: "hi" });
+    expect(await p1).toBeUndefined();
+    expect(await p2).toBeUndefined();
+    expect(await p3).toBeUndefined();
+    expect(s.seen.map((m) => [m.type, m.payload])).toEqual([
+      ["room.join", { ns: "doc1" }],
+      ["room.presence", { ns: "doc1", patch: { cursor: { x: 1 } } }],
+      ["room.presence", { ns: "doc1", patch: null }],
+      ["room.send", { ns: "doc1", data: { type: "chat", text: "hi" } }],
+    ]);
+  });
+
+  it("setPresence and send validate locally", async () => {
+    const { win, s } = connected();
+    const room = win.workbench.room("doc1");
+    await room.ready;
+    for (const bad of [undefined, 5, "x", [1], new Date(), { f: () => 1 }]) {
+      await expect(room.setPresence(bad)).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    }
+    for (const bad of [undefined, () => 1, { f: () => 1 }]) {
+      await expect(room.send(bad)).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    }
+    await flush();
+    expect(s.seen.map((m) => m.type)).toEqual(["room.join"]);
+  });
+
+  it("surfaces room error codes with retryAfterMs", async () => {
+    const { win } = connected(joined, (m) =>
+      m.type === "room.send" ? { code: "RATE_LIMITED", message: "slow down", retryAfterMs: 400 } : undefined
+    );
+    const room = win.workbench.room("doc1");
+    const err: any = await room.send({ a: 1 }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(win.workbench.WorkbenchError);
+    expect(err).toMatchObject({ code: "RATE_LIMITED", message: "slow down", retryAfterMs: 400 });
+  });
+
+  it("a failed join rejects ready, reports closed and frees the namespace", async () => {
+    const { win, s } = connected(joined, (m) => (m.type === "room.join" ? { code: "ROOM_LIMIT", message: "four rooms" } : undefined));
+    const room = win.workbench.room("doc5");
+    const status: any[] = [];
+    room.onStatus((st: any) => status.push(st));
+    await expect(room.ready).rejects.toMatchObject({ code: "ROOM_LIMIT" });
+    expect(status).toEqual([{ state: "closed", reason: "ROOM_LIMIT" }]);
+    expect(win.workbench.room("doc5")).not.toBe(room);
+    await flush();
+    expect(s.seen.filter((m) => m.type === "room.join")).toHaveLength(2);
+  });
+
+  it("an unobserved failed join does not leave an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const { win } = connected(joined, () => ({ code: "ROOM_UNAVAILABLE", message: "off" }));
+      win.workbench.room("doc1");
+      await flush();
+      await flush();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+  });
+
+  it("leave sends room.leave once, stops events, and a later room() joins again", async () => {
+    const { win, s } = connected();
+    const room = win.workbench.room("doc1");
+    await room.ready;
+    const got: unknown[] = [];
+    room.onMessage((m: any) => got.push(m.data));
+    expect(await room.leave()).toBeUndefined();
+    expect(await room.leave()).toBeUndefined();
+    s.event({ ns: "doc1", kind: "message", from: {}, data: 1, seq: 1, ts: 1 });
+    await flush();
+    expect(got).toEqual([]);
+    await expect(room.send({ a: 1 })).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    await expect(room.setPresence({ a: 1 })).rejects.toMatchObject({ code: "INVALID_ARGS" });
+    const again = win.workbench.room("doc1");
+    expect(again).not.toBe(room);
+    await again.ready;
+    expect(s.seen.map((m) => [m.type, m.payload])).toEqual([
+      ["room.join", { ns: "doc1" }],
+      ["room.leave", { ns: "doc1" }],
+      ["room.join", { ns: "doc1" }],
+    ]);
+  });
+
+  it("the room object is frozen and room is on workbench", () => {
+    const { win } = load();
+    expect(typeof win.workbench.room).toBe("function");
+    const room = win.workbench.room("doc1");
+    expect(Object.isFrozen(room)).toBe(true);
+    expect(room.count).toBe(0);
+  });
+
+  it("joins made before the handshake are queued", async () => {
+    const { win, parent, dispatch } = load();
+    const room = win.workbench.room("doc1");
+    const s = roomShell(joined);
+    dispatch(handshake(parent, s.port2));
+    await room.ready;
+    expect(room.count).toBe(2);
+  });
+});

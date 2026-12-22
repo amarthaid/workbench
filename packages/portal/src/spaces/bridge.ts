@@ -23,6 +23,7 @@ import {
   type SpaceErrorBody,
   type SpaceTool,
 } from "../spaces-api";
+import { ROOM_MAX_NS, type RoomClient, type RoomPortEvent } from "./room-client";
 
 export interface FrameLike {
   addEventListener(type: "load", listener: () => void): void;
@@ -107,6 +108,12 @@ export interface BridgeOptions {
   onConsentRequired?(): void;
   onPaused?(): void;
   onNavigatedAway?(): void;
+  /**
+   * The tab's room client, created by the shell when the Space declares a
+   * room. Asked for on the first room request only, so a page that never joins
+   * opens no stream. null: rooms are unavailable right now.
+   */
+  room?: () => RoomClient | null;
   now?(): number;
 }
 
@@ -118,6 +125,8 @@ export interface SpaceBridge {
    * route the Space already has.
    */
   routeChanged(route: string): void;
+  /** Forward a room event from the RoomClient to the page (nothing once disposed). */
+  roomEvent(ns: string, event: RoomPortEvent): void;
 }
 
 /** More than this many confirmation requests inside the window pauses the Space. */
@@ -188,6 +197,9 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
   let currentRoute = "/";
   let pushTimes: number[] = [];
   let lastPushAt = -Infinity;
+  // The room client this bridge used, so dispose closes the stream when the
+  // frame navigates away. The shell owns it and disposes it too.
+  let roomClient: RoomClient | null = null;
 
   function onLoad() {
     if (disposed) return;
@@ -214,6 +226,7 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     if (disposed) return;
     disposed = true;
     opts.frame.removeEventListener("load", onLoad);
+    roomClient?.dispose();
     if (port) {
       port.onmessage = null;
       port.close();
@@ -459,6 +472,54 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
     port.postMessage({ __wb: 1, type: "event", name: "route", route: next });
   }
 
+  function nsOf(payload: unknown): string {
+    const ns = isObject(payload) ? payload.ns : undefined;
+    if (typeof ns !== "string" || ns.length < 1 || ns.length > ROOM_MAX_NS || /[\u0000-\u001f\u007f]/.test(ns)) {
+      fail("INVALID_ARGS", `A room namespace is 1 to ${ROOM_MAX_NS} characters with no control characters`);
+    }
+    return ns;
+  }
+
+  function roomOf(): RoomClient {
+    if (!roomClient) roomClient = opts.room?.() ?? null;
+    if (!roomClient) {
+      if (opts.getSpace().room) fail("ROOM_UNAVAILABLE", "Rooms are not available right now");
+      fail("ROOM_NOT_DECLARED", "This Space did not declare a room");
+    }
+    return roomClient;
+  }
+
+  // Room payloads are passed through as JSON: they arrived over the port, so
+  // they are already structured-cloneable, and the server checks size and depth.
+  async function runRoom(type: string, payload: unknown): Promise<unknown> {
+    const ns = nsOf(payload);
+    const p = payload as Record<string, unknown>;
+    if (type === "room.presence" && !(p.patch === null || isObject(p.patch))) {
+      fail("INVALID_ARGS", "room.presence needs { ns, patch } (a plain object or null)");
+    }
+    if (type === "room.send" && p.data === undefined) fail("INVALID_ARGS", "room.send needs { ns, data }");
+    const client = roomOf();
+    switch (type) {
+      case "room.join":
+        return client.join(ns);
+      case "room.leave":
+        await client.leave(ns);
+        return undefined;
+      case "room.presence":
+        await client.setPresence(ns, p.patch as Record<string, unknown> | null);
+        return undefined;
+      default:
+        await client.send(ns, p.data);
+        return undefined;
+    }
+  }
+
+  function roomEvent(ns: string, event: RoomPortEvent) {
+    if (disposed || !port) return;
+    // The fixed fields come last so nothing in the event can replace them.
+    port.postMessage({ ...event, __wb: 1, type: "event", name: "room", ns });
+  }
+
   async function dispatch(type: string, payload: unknown): Promise<unknown> {
     switch (type) {
       case "call":
@@ -492,6 +553,11 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
         return undefined;
       case "kv.keys":
         return opts.api.kvKeys();
+      case "room.join":
+      case "room.leave":
+      case "room.presence":
+      case "room.send":
+        return runRoom(type, payload);
       default:
         return fail("INVALID_ARGS", `Unknown request type: ${type}`);
     }
@@ -572,5 +638,5 @@ export function createSpaceBridge(opts: BridgeOptions): SpaceBridge {
   }
 
   opts.frame.addEventListener("load", onLoad);
-  return { dispose, routeChanged };
+  return { dispose, routeChanged, roomEvent };
 }
