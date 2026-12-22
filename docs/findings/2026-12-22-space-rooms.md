@@ -65,5 +65,11 @@ is counted and cannot send (`NOT_VISIBLE`), the shell strip shows the people and
 `+1 watching`, leaving a namespace removes the viewer from the other room and
 stops its messages, a burst of 25 sends had 15 refused with `RATE_LIMITED`, and
 turning hidden in the shell removes the viewer from everyone's peers.
-Cross-process delivery and prune were checked with two hubs on one Redis in the
-server suite, not with two real servers.
+Then with two real server processes (3001 and 3002) sharing PostgreSQL and
+Redis, a viewer on each: presence and messages crossed both ways, and a hidden
+viewer on one pod was counted on the other. A tab sent to the background stayed
+present with no leave and rejoin for its first minute, closed its stream after
+60 s (peers saw it leave at about 70 s, the hidden close plus the 10 s grace),
+and on becoming visible rejoined with `gap: true`. Killing the second server
+with SIGKILL removed its visible viewer from the first pod's peers after 50 s and
+brought the hidden count back to 0: the prune, not a goodbye, did it.
