@@ -32,6 +32,10 @@ services:
       - PORTAL_URL=${PORTAL_URL:-http://localhost:3000}
       # LOCAL ONLY (do not commit): load external plugins from the mounted dir.
       - PLUGINS_DIR=/app/custom-plugins
+      # Space rooms (live presence between viewers) relay through Redis. One
+      # server process works without it; remove this line and the redis
+      # service if you never run more than one.
+      - REDIS_URL=redis://redis:6379
     volumes:
       # Files only: browser profiles, the agent workspace, Spaces and jots.
       # The database lives in the postgres service's own volume.
@@ -40,6 +44,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_started
     # Room for the graceful shutdown (SHUTDOWN_TIMEOUT_MS, 25 s by default):
     # Docker's default of 10 s SIGKILLs the server before it has closed its
     # browsers. See docs/findings/2026-12-04-graceful-shutdown-rolling-deploy.md.
@@ -78,6 +84,12 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # Pub/sub for Space rooms. Nothing in it needs to survive a restart, so no
+  # volume and no persistence.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
 
   sample-oauth:
     build:

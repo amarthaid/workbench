@@ -119,6 +119,7 @@ function space(over: Partial<Space> = {}): Space {
     visibility: "org",
     accessMode: "viewer",
     delegatedToolsHash: null,
+    room: false,
     createdAt: 0,
     updatedAt: 0,
     ...over,

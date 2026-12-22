@@ -290,6 +290,8 @@ async function initPostgresSchema(db: DbAdapter): Promise<void> {
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS delegate_accounts_state TEXT;
     ALTER TABLE spaces ADD COLUMN IF NOT EXISTS actions TEXT;
+    -- Space rooms (src/spaces/rooms): whether viewers may share presence and messages.
+    ALTER TABLE spaces ADD COLUMN IF NOT EXISTS room BOOLEAN NOT NULL DEFAULT false;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS auto_tools TEXT;
     ALTER TABLE space_consents ADD COLUMN IF NOT EXISTS space_updated_at BIGINT;

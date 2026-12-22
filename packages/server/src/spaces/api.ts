@@ -3,7 +3,7 @@ import { effectOf } from "@a-workbench/shared";
 import { noteRequestAuth, currentAuditContext, runWithAuditContext } from "../audit/context";
 import { auditLogger } from "../audit/logger";
 import { db } from "../db";
-import { verifySession } from "../auth/session";
+import { verifySession, verifySessionJwt } from "../auth/session";
 import { getUserById } from "../auth/users";
 import { getToken } from "../auth/tokens";
 import { hasValidCookies } from "../auth/cookie";
@@ -73,6 +73,9 @@ import { pinnedConnection, pinsValid, resolveOwnerPins, runsAsFor, viewerAccount
 import { config } from "../config";
 import { takeOwnerToken, takeToken } from "./rate-limit";
 import { getSettings } from "../settings/instance-settings";
+import { registerRoomRoutes } from "./rooms/routes";
+import { kickRoom as kickRoomDefault } from "./rooms/kick";
+import type { RoomHub } from "./rooms/hub";
 import type { SpaceOriginUse } from "../settings/space-origins";
 
 // The portal API behind the Space shell. Portal session only: the shell is the
@@ -466,7 +469,10 @@ async function buildActionList(space: Space, viewerId: string, rows: ApprovalRow
   return out;
 }
 
-export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void> {
+export async function registerSpaceApiRoutes(app: FastifyInstance, opts: { roomHub?: RoomHub } = {}): Promise<void> {
+  // Open room streams recheck access after a change. Through the hub these
+  // routes use (one per process, or the one a test passes in).
+  const kickRoom = (name: string) => (opts.roomHub ? opts.roomHub.kick(name) : kickRoomDefault(name));
   await app.register(
     async (scope) => {
       // Authorization: Bearer <portal session JWT> only. The shared
@@ -474,16 +480,25 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
       // that header is ignored. verifySession also refuses disabled users.
       scope.addHook("preHandler", async (request, reply) => {
         const auth = request.headers.authorization;
+        // Room POSTs are the hot path of a live cursor: they verify the token
+        // without the database. Their conn exists only while its stream does,
+        // and the stream rechecks the full session every 60 s (rooms/routes.ts).
+        const relay = (request.routeOptions.config as { roomRelay?: boolean } | undefined)?.roomRelay === true;
         let session: { userId: string; email: string } | null = null;
         if (typeof auth === "string" && auth.startsWith("Bearer ")) {
           try {
-            session = await verifySession(auth.slice(7));
+            session = relay ? await verifySessionJwt(auth.slice(7)) : await verifySession(auth.slice(7));
           } catch {
             session = null;
           }
         }
         if (!session) {
           return fail(reply, 401, { code: "UNAUTHENTICATED", message: "Sign in to the portal to open Spaces." });
+        }
+        if (relay) {
+          viewers.set(request, { userId: session.userId, email: null });
+          noteRequestAuth(request, "session");
+          return;
         }
         // The email from the database, not the JWT: a token minted before an
         // email change must not keep matching the old share list.
@@ -588,6 +603,8 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           updatedAt: space.updatedAt,
           tools,
           has_actions: space.actions !== null,
+          // Viewers who have the Space open together share presence and messages.
+          room: space.room,
           static: isStaticSpace(space),
           actions,
           consented: consent.consented,
@@ -671,6 +688,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           return fail(reply, 403, { code: "FORBIDDEN", message: "Only the owner can delete this Space." });
         }
         await deleteSpace(space.name);
+        kickRoom(space.name);
         await recordSpaceDelete(space, viewer.userId);
         return { deleted: true };
       });
@@ -899,6 +917,8 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           }
           users = changed;
         }
+        // Someone removed from the list must not keep listening to the room.
+        kickRoom(space.name);
         return {
           visibility,
           users,
@@ -1010,6 +1030,7 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
         const space = await openable(request.params.name, viewer);
         if (!space) return notFound(reply);
         await revokeConsent(space.name, viewer.userId);
+        kickRoom(space.name);
         return { ok: true };
       });
 
@@ -1367,6 +1388,14 @@ export async function registerSpaceApiRoutes(app: FastifyInstance): Promise<void
           ...(outcome.ok && outcome.compared ? { compared: outcome.compared } : {}),
           viewer: previewViewer(def, identity),
         };
+      });
+
+      // ---- rooms: live presence and messages between viewers ----
+      registerRoomRoutes(scope, {
+        viewerOf,
+        openable,
+        consented: async (space, userId) => (await checkConsent(space, userId, await policyRows(space, userId))).consented,
+        ...(opts.roomHub ? { hub: () => opts.roomHub as RoomHub } : {}),
       });
 
       // ---- per-viewer KV: access and consent required ----

@@ -14,6 +14,7 @@ import { mint } from "../../spaces/pending";
 import { validateSpaceActions } from "../../spaces/actions/wiring";
 import type { Actions } from "../../spaces/actions/types";
 import { delegationFor, recordModeReset } from "../../spaces/delegation";
+import { kickRoom } from "../../spaces/rooms/kick";
 import {
   changeShares,
   delegationSuspended,
@@ -145,7 +146,10 @@ const HOW_TO_BUILD =
   "Failures reject with a WorkbenchError carrying `code` (NOT_CONNECTED, DENIED, TOOL_NOT_DECLARED, TOOL_UNAVAILABLE, INVALID_ARGS, UPSTREAM_ERROR, RATE_LIMITED, CONSENT_REQUIRED, TOO_LARGE, TIMEOUT, UNAUTHENTICATED, DELEGATION_OFF, TOOL_NOT_DELEGABLE, LINK_NOT_ALLOWED, EMBED_NOT_ALLOWED; for actions also ACTIONS_ONLY, ACTION_DENIED, INVALID_PARAMS (with `param`), REAUTH_REQUIRED, RESULT_SHAPE, RESULT_TRUNCATED, RESULT_TOO_LARGE), `message`, `integration`, `tool`, and `param` and `action` when the error names one; render them in the page instead of failing silently. " +
   "Only tools listed in `tools` (or used by an action) can be called; viewers approve that list once (a Space with no tools and no actions needs no approval), and every destructive call shows them a confirmation they can deny (DENIED). At most 60 calls per minute per viewer. " +
   "The page has NO network access: the CSP sets connect-src 'none' (no fetch/XHR/WebSocket) and forms and nested frames are blocked. Scripts, styles, images, media and fonts load from the Space's own files or inline (data:/blob: for images, fonts and media); a remote host works only if an admin added it to the trusted origins for that use. So bundle or inline every asset by default (no CDNs, no Google Fonts), and get all data through workbench.call or workbench.action. " +
-  "Relative URLs resolve inside the Space, so ./app.js and ./style.css work. Vault references ({{vault:...}}) are refused in arguments.";
+  "Relative URLs resolve inside the Space, so ./app.js and ./style.css work. Vault references ({{vault:...}}) are refused in arguments. " +
+  "ROOM: set `room: true` to let viewers who have the Space open at the same time share presence and small messages with `workbench.room(namespace)`; it is part of what viewers approve. Peer data is untrusted: render it with textContent. " +
+  "`const room = workbench.room(ns)` (ns optional, 1 to 256 characters; one room per namespace, at most 4 per tab, so a Space showing document X can use `workbench.room(\"doc:\" + id)`): `room.self`, `room.count` (hidden viewers), `room.onPresence(cb)` (cb(peers), each { conn, peer, name, owner, self, state }), `room.onMessage(cb)` (cb({ from, data, seq, ts })), `room.onStatus(cb)`, `room.setPresence(patch)` (shallow merge, null deletes a key, 1 KB), `room.send(data)` (JSON, 4 KB, at most 10 a second, not echoed), `room.leave()`. Viewers are hidden until they turn on Visible in the portal; a hidden viewer can listen but not send. Namespaces are labels, not access control: put in presence and messages only what everyone who can open the Space may see. Everything is best effort and ephemeral (no history). " +
+  "Room errors: ROOM_NOT_DECLARED (no `room: true`), ROOM_UNAVAILABLE, ROOM_LIMIT (a fifth room), ROOM_FULL (50 in a room, 5 tabs for one person), NOT_VISIBLE, TOO_LARGE, INVALID_DATA, RATE_LIMITED, ACCESS_REVOKED.";
 
 type Resolved =
   | { ok: true; tools: string[]; actions: Actions | null }
@@ -219,6 +223,7 @@ const tools: PluginTool[] = [
       description: z.string().optional(),
       tools: z.array(z.string()).optional(),
       actions: z.record(z.string(), z.unknown()).optional(),
+      room: z.boolean().optional(),
       visibility: z.enum(["private", "org", "users"]),
       users: z.array(z.string()).optional(),
       delegate_access: z.boolean().optional(),
@@ -257,10 +262,13 @@ const tools: PluginTool[] = [
         description: args.description ?? null,
         tools: resolved.tools,
         actions: resolved.actions,
+        room: args.room === true,
         visibility: args.visibility as Visibility,
         ...(args.delegate_access === false ? { accessMode: "viewer" as const } : {}),
       });
       if (saved.result === "taken") return { error: "SPACE_NAME_TAKEN" };
+      // Open room streams recheck access now (room turned off, consent changed).
+      kickRoom(args.name);
       if (saved.modeReset) {
         await recordModeReset({ name: args.name }, ctx.userId, args.delegate_access === false);
       }
@@ -273,12 +281,13 @@ const tools: PluginTool[] = [
         maxBytes: config.SPACES_MAX_BYTES,
         url: spaceUrl(args.name),
         has_actions: resolved.actions !== null,
+        room: args.room === true,
       };
       const after = await getSpace(args.name);
       if (after) Object.assign(out, await delegationFields(after));
       // Still delegated, and this redeploy changed the confirmed tool list.
       const stillOwner = existing?.accessMode === "owner" && !saved.modeReset;
-      if (stillOwner && !delegationSuspended(existing) && spaceContractHash({ tools: resolved.tools, actions: resolved.actions }) !== existing.delegatedToolsHash) {
+      if (stillOwner && !delegationSuspended(existing) && spaceContractHash({ tools: resolved.tools, actions: resolved.actions, room: args.room === true }) !== existing.delegatedToolsHash) {
         Object.assign(out, { delegation_suspended: true, note: SUSPENDED_NOTE });
       }
       return out;
@@ -301,6 +310,7 @@ const tools: PluginTool[] = [
       description: z.string().optional(),
       tools: z.array(z.string()).optional(),
       actions: z.record(z.string(), z.unknown()).nullable().optional(),
+      room: z.boolean().optional(),
       visibility: z.enum(["private", "org", "users"]).optional(),
       users: z.array(z.string()).optional(),
       add_users: z.array(z.string()).optional(),
@@ -401,6 +411,7 @@ const tools: PluginTool[] = [
         description: args.description,
         tools: toolList,
         ...(actionsPatch !== undefined ? { actions: actionsPatch } : {}),
+        ...(args.room !== undefined ? { room: args.room === true } : {}),
         visibility,
         ...(args.delegate_access === false ? { accessMode: "viewer" as const } : {}),
       });
@@ -408,6 +419,7 @@ const tools: PluginTool[] = [
       // "tools_changed" only answers a delegation confirm, which this tool never sends.
       if (!meta || meta === "tools_changed") return { error: "FORBIDDEN" };
       const updated = meta.space;
+      kickRoom(updated.name);
       if (meta.modeReset) {
         await recordModeReset(updated, ctx.userId, args.delegate_access === false);
       }
@@ -432,6 +444,7 @@ const tools: PluginTool[] = [
           description: updated.description,
           tools: updated.tools,
           has_actions: updated.actions !== null,
+          room: updated.room,
           visibility: updated.visibility,
           users: await getShares(updated.name),
           ...(await delegationFields(updated)),
@@ -452,7 +465,7 @@ const tools: PluginTool[] = [
   {
     name: "list_spaces",
     description:
-      "List the Spaces you own (name, title, visibility, tools, `has_actions`, users (the share list), url, updatedAt; `live` is false until the first upload lands; `delegate_access` is the stored setting (you turned delegated access on in the portal), `delegation_active` whether calls run with your connections right now, `delegation_suspended` true when the tool list changed since you confirmed it). Admins may pass `all: true` to list every Space with its owner's email.",
+      "List the Spaces you own (name, title, visibility, tools, `has_actions`, `room`, users (the share list), url, updatedAt; `live` is false until the first upload lands; `delegate_access` is the stored setting (you turned delegated access on in the portal), `delegation_active` whether calls run with your connections right now, `delegation_suspended` true when the tool list changed since you confirmed it). Admins may pass `all: true` to list every Space with its owner's email.",
     integration: SPACES_INTEGRATION_NAME,
     effect: "read",
     inputSchema: z.object({ all: z.boolean().optional() }),
@@ -467,6 +480,7 @@ const tools: PluginTool[] = [
             visibility: s.visibility,
             tools: s.tools,
             has_actions: s.actions !== null,
+            room: s.room,
             users: await getShares(s.name),
             url: spaceUrl(s.name),
             updatedAt: s.updatedAt,
@@ -485,6 +499,7 @@ const tools: PluginTool[] = [
           visibility: s.visibility,
           tools: s.tools,
           has_actions: s.actions !== null,
+          room: s.room,
           users: await getShares(s.name),
           url: spaceUrl(s.name),
           updatedAt: s.updatedAt,
@@ -523,6 +538,7 @@ const tools: PluginTool[] = [
       if (!space) return { error: "NOT_FOUND" };
       if (space.ownerId !== ctx.userId && !(await isAdmin(ctx.userId))) return { error: "FORBIDDEN" };
       await deleteSpace(args.name);
+      kickRoom(args.name);
       return { ok: true, name: args.name };
     },
   },

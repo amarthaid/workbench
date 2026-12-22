@@ -153,6 +153,16 @@ boot.
 
 Space uploads use `JOTS_UPLOAD_TTL_SECONDS` for their token lifetime.
 
+## Space rooms
+
+[Live presence and messages](../guides/spaces.md#live-presence-and-messages) between viewers of a Space. Best effort: when rooms are unavailable, Spaces keep working and `workbench.room` answers `ROOM_UNAVAILABLE`.
+
+| Variable | Type / validation | Default | Required | Purpose |
+|---|---|---|---|---|
+| `REDIS_URL` | `redis://` or `rediss://` URL | unset | with more than one server process | The bus that carries room traffic between processes and pods, and holds presence for people who join later. Unset, rooms use an in-process bus that only reaches viewers on the same process; with `CLUSTER_ENABLED` and no `REDIS_URL`, rooms are refused |
+| `ROOMS_ENABLED` | `"true"` \| `"false"` \| `"1"` \| `"0"` | `true` | no | Turns rooms off for the whole instance |
+| `ROOM_MAX_STREAMS` | integer, 1 to 100000 | `2000` | no | Most open room streams one server process holds; past it new ones are refused |
+
 ## Cluster
 
 | Variable | Type / validation | Default | Required | Purpose |

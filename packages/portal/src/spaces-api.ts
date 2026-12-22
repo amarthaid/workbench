@@ -2,6 +2,8 @@
 // (an API key or OAuth token gets a 401), so every request carries the
 // viewer's Bearer token and nothing else.
 
+import type { RoomOp, RoomOpResult } from "./spaces/room-client";
+
 const API_URL = import.meta.env.VITE_API_URL || "";
 
 export type ToolEffect = "read" | "write" | "destructive";
@@ -150,6 +152,8 @@ export interface SpaceDetail {
   delegatedAs?: RunsAsEntry[];
   /** Set with consented false when the viewer had approved before: why they are asked again. */
   reconsent_reason?: "tools" | "approvals" | "page";
+  /** The Space declared a room: viewers who have it open share presence and messages. */
+  room?: boolean;
 }
 
 /**
@@ -186,6 +190,8 @@ export interface SpaceErrorBody {
   action?: string;
   /** CANARY_FAILED: the actions that returned rows the viewer should not see (`rows`). CANARY_UNCHECKED: the actions that could not be checked (`reason`). */
   actions?: SpaceCanaryAction[];
+  /** RATE_LIMITED: how long to wait before trying again. */
+  retryAfterMs?: number;
 }
 
 /** One action named in a CANARY_FAILED (`rows`) or CANARY_UNCHECKED (`reason`) refusal. */
@@ -231,6 +237,7 @@ export class SpaceApiError extends Error {
       ...(this.param ? { param: this.param } : {}),
       ...(this.action ? { action: this.action } : {}),
       ...(this.actions ? { actions: this.actions } : {}),
+      ...(this.retryAfterMs !== undefined ? { retryAfterMs: this.retryAfterMs } : {}),
     };
   }
 }
@@ -466,4 +473,28 @@ export async function putSpaceKv(name: string, key: string, value: unknown): Pro
 
 export async function deleteSpaceKv(name: string, key: string): Promise<void> {
   await request<unknown>(`/api/spaces/${seg(name)}/kv/${seg(key)}`, { method: "DELETE" });
+}
+
+/**
+ * Open the tab's room stream (GET .../room/events). Read through fetch, not
+ * EventSource, because EventSource cannot send the Authorization header. The
+ * caller reads the status and body; a 401 still sends the viewer to sign in.
+ */
+export async function openRoomStream(name: string, query: string, signal: AbortSignal): Promise<Response> {
+  const res = await fetch(`${API_URL}/api/spaces/${seg(name)}/room/events${query ? `?${query}` : ""}`, {
+    headers: { Accept: "text/event-stream", ...bearer() },
+    cache: "no-store",
+    signal,
+  });
+  if (res.status === 401) redirectToLogin();
+  return res;
+}
+
+/** Send a batch of room ops for this tab's conn. One result per op, in order. */
+export async function postRoomOps(name: string, conn: string, ops: RoomOp[]): Promise<RoomOpResult[]> {
+  const data = await request<{ results?: RoomOpResult[] }>(`/api/spaces/${seg(name)}/room`, {
+    method: "POST",
+    body: { conn, ops },
+  });
+  return Array.isArray(data.results) ? data.results : [];
 }

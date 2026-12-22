@@ -22,6 +22,13 @@
 //   { __wb: 1, type: "event", name: "route", route } when the viewer goes Back,
 //   Forward or edits the address. See
 //   docs/findings/2026-12-03-space-routing-and-links.md.
+// - Rooms: workbench.room(ns) sends "room.join" { ns } (no argument is the
+//   whole-Space room, "*") and answers one object per namespace; then
+//   "room.presence" { ns, patch }, "room.send" { ns, data }, "room.leave" { ns }.
+//   The shell pushes { __wb: 1, type: "event", name: "room", ns, kind, ... }
+//   with kind "presence" (peers, count), "message" (from, data, seq, ts) or
+//   "status" (state, reason?, gap?). See
+//   docs/superpowers/specs/2026-12-22-space-rooms-design.md.
 
 export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/spaces. */
 (function () {
@@ -40,6 +47,8 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
       // INVALID_PARAMS names the parameter at fault; action errors name the action.
       if (extra && typeof extra.param === "string") this.param = extra.param;
       if (extra && typeof extra.action === "string") this.action = extra.action;
+      // RATE_LIMITED from a room says how long to wait.
+      if (extra && typeof extra.retryAfterMs === "number") this.retryAfterMs = extra.retryAfterMs;
     }
   }
 
@@ -87,6 +96,7 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     var msg = ev.data;
     if (msg && msg.__wb === 1 && msg.type === "event") {
       if (msg.name === "route") routeEvent(msg.route);
+      else if (msg.name === "room") roomEvent(msg);
       return;
     }
     settle(msg);
@@ -234,14 +244,11 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     return out.length > MAX_ROUTE ? null : out;
   }
 
-  function routeEvent(r) {
-    var next = normaliseRoute(r);
-    if (next === null) return;
-    currentRoute = next;
-    var list = routeListeners.slice();
+  function notify(listeners, value) {
+    var list = listeners.slice();
     for (var i = 0; i < list.length; i++) {
       try {
-        list[i](next);
+        list[i](value);
       } catch (err) {
         // A broken listener must not stop the others; report it like an
         // uncaught error without throwing out of the port handler.
@@ -249,6 +256,13 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
         else if (typeof console !== "undefined") console.error(err);
       }
     }
+  }
+
+  function routeEvent(r) {
+    var next = normaliseRoute(r);
+    if (next === null) return;
+    currentRoute = next;
+    notify(routeListeners, next);
   }
 
   function navigate(type, r) {
@@ -357,6 +371,158 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     return request("link.open", { url: url, newTab: newTab === true });
   }
 
+  // Rooms: presence and small messages between viewers who have this Space
+  // open. The shell holds the network side; the page only talks to the port.
+  // Everything a room delivers comes from other viewers and is untrusted: it is
+  // passed through as data and never interpreted here.
+  var MAX_NS = 256;
+  var rooms = new Map();
+
+  function isPlainObject(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v) &&
+      (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+  }
+
+  function roomEvent(msg) {
+    if (typeof msg.ns !== "string") return;
+    var r = rooms.get(msg.ns);
+    if (r) r._event(msg);
+  }
+
+  function room(ns) {
+    if (ns === undefined) ns = "*";
+    if (typeof ns !== "string" || ns.length < 1 || ns.length > MAX_NS || CONTROL.test(ns)) {
+      throw new WorkbenchError("INVALID_ARGS", "namespace must be 1 to " + MAX_NS + " characters with no control characters");
+    }
+    var existing = rooms.get(ns);
+    if (existing) return existing.api;
+
+    var self = null;
+    var peers = [];
+    var count = 0;
+    var left = false;
+    var presenceListeners = [];
+    var messageListeners = [];
+    var statusListeners = [];
+
+    function listen(list, name) {
+      return function (cb) {
+        if (typeof cb !== "function") throw new WorkbenchError("INVALID_ARGS", name + " needs a function");
+        var entry = function (v) { cb(v); };
+        list.push(entry);
+        return function () {
+          var i = list.indexOf(entry);
+          if (i !== -1) list.splice(i, 1);
+        };
+      };
+    }
+
+    // The self flag is the only thing added to a peer; every other field is
+    // copied as the shell sent it.
+    function setPeers(list) {
+      var mine = self && typeof self.conn === "string" ? self.conn : null;
+      var out = [];
+      if (Array.isArray(list)) {
+        for (var i = 0; i < list.length; i++) {
+          var p = list[i];
+          if (!p || typeof p !== "object") continue;
+          var copy = {};
+          for (var k in p) if (Object.prototype.hasOwnProperty.call(p, k)) copy[k] = p[k];
+          copy.self = mine !== null && p.conn === mine;
+          out.push(copy);
+        }
+      }
+      peers = out;
+      notify(presenceListeners, peers.slice());
+    }
+
+    function gone() {
+      return Promise.reject(new WorkbenchError("INVALID_ARGS", "This room was left; call workbench.room() again"));
+    }
+
+    var entry = {
+      _event: function (msg) {
+        if (left) return;
+        if (msg.kind === "presence") {
+          if (typeof msg.count === "number") count = msg.count;
+          setPeers(msg.peers);
+        } else if (msg.kind === "message") {
+          notify(messageListeners, { from: msg.from, data: msg.data, seq: msg.seq, ts: msg.ts });
+        } else if (msg.kind === "status") {
+          var st = { state: msg.state };
+          if (msg.reason !== undefined) st.reason = msg.reason;
+          if (msg.gap !== undefined) st.gap = msg.gap;
+          notify(statusListeners, st);
+        }
+      },
+    };
+
+    var joined = request("room.join", { ns: ns }).then(
+      function (result) {
+        if (left) return api;
+        if (result && typeof result === "object") {
+          self = result.self && typeof result.self === "object" ? result.self : null;
+          if (typeof result.count === "number") count = result.count;
+          setPeers(result.peers);
+        }
+        return api;
+      },
+      function (err) {
+        // A room that could not be joined frees its namespace, so the page can
+        // try again with workbench.room(ns).
+        if (rooms.get(ns) === entry) rooms.delete(ns);
+        // A page that left before the join answered asked for this: no status.
+        if (!left) notify(statusListeners, { state: "closed", reason: err && err.code });
+        left = true;
+        throw err;
+      }
+    );
+    // A page that never looks at ready must not get an unhandled rejection.
+    joined.catch(function () {});
+
+    var api = Object.freeze({
+      ns: ns,
+      get self() { return self; },
+      get count() { return count; },
+      get peers() { return peers.slice(); },
+      ready: joined,
+      onPresence: listen(presenceListeners, "onPresence"),
+      onMessage: listen(messageListeners, "onMessage"),
+      onStatus: listen(statusListeners, "onStatus"),
+      setPresence: function (patch) {
+        if (left) return gone();
+        if (patch !== null && !isPlainObject(patch)) return invalid("presence must be a plain object or null");
+        var copy;
+        try {
+          copy = patch === null ? null : snapshot(patch);
+        } catch (err) {
+          return invalid("presence could not be copied: " + (err && err.message));
+        }
+        return request("room.presence", { ns: ns, patch: copy }).then(function () { return undefined; });
+      },
+      send: function (data) {
+        if (left) return gone();
+        if (data === undefined) return invalid("data must be a JSON value");
+        var copy;
+        try {
+          copy = snapshot(data);
+        } catch (err) {
+          return invalid("data could not be copied: " + (err && err.message));
+        }
+        return request("room.send", { ns: ns, data: copy }).then(function () { return undefined; });
+      },
+      leave: function () {
+        if (left) return Promise.resolve(undefined);
+        left = true;
+        if (rooms.get(ns) === entry) rooms.delete(ns);
+        return request("room.leave", { ns: ns }).then(function () { return undefined; });
+      },
+    });
+    entry.api = api;
+    rooms.set(ns, entry);
+    return api;
+  }
+
   var workbench = Object.freeze({
     call: call,
     action: action,
@@ -366,6 +532,7 @@ export const SDK_SOURCE = String.raw`/* workbench Space SDK. See /docs: guides/s
     video: video,
     route: route,
     openLink: openLink,
+    room: room,
     WorkbenchError: WorkbenchError,
   });
 

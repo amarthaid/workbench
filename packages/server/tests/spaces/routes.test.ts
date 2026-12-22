@@ -9,6 +9,7 @@ vi.mock("../../src/spaces/dir", () => ({ spacesRoot: () => tmp }));
 
 import { config } from "../../src/config";
 import { registerSpaceRoutes, spaceCsp } from "../../src/spaces/routes";
+import { WEBRTC_GUARD } from "../../src/spaces/webrtc-guard";
 import { mint } from "../../src/spaces/pending";
 import { mintSig, SIG_TTL_MS } from "../../src/spaces/sig";
 import { getSpace, upsertSpace, deleteSpace } from "../../src/spaces/store";
@@ -225,7 +226,8 @@ describe("spaces/routes app files", () => {
     const sig = mintSig("s1", "u1");
     const res = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/` });
     expect(res.statusCode).toBe(200);
-    expect(res.body).toBe("<p>space</p>");
+    // The WebRTC guard runs before any author script; nothing else changes.
+    expect(res.body).toBe(`<script>${WEBRTC_GUARD}</script><p>space</p>`);
     expect(res.headers["content-type"]).toBe("text/html; charset=utf-8");
     expect(res.headers["content-security-policy"]).toBe(EXPECTED_CSP);
     expect(spaceCsp()).toBe(EXPECTED_CSP);
@@ -236,11 +238,12 @@ describe("spaces/routes app files", () => {
 
     const js = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/js/app.js` });
     expect(js.statusCode).toBe(200);
+    expect(js.body).toBe("run()");
     expect(js.headers["content-type"]).toBe("text/javascript; charset=utf-8");
     expect(js.headers["content-security-policy"]).toBe(EXPECTED_CSP);
 
     const dir = await app.inject({ method: "GET", url: `/s/s1/app/${sig}/sub/` });
-    expect(dir.body).toBe("sub");
+    expect(dir.body).toBe(`<script>${WEBRTC_GUARD}</script>sub`);
   });
 
   it("the CSP lists the server and portal origins, once each", async () => {

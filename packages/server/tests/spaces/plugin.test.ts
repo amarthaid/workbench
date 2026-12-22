@@ -12,6 +12,10 @@ vi.mock("../../src/spaces/store", async (importOriginal) => {
   return { ...actual, getSpace: vi.fn(actual.getSpace), updateSpaceMeta: vi.fn(actual.updateSpaceMeta) };
 });
 
+// Open room streams are told to recheck access after any change; observed here.
+const kicks = vi.hoisted(() => ({ kickRoom: vi.fn() }));
+vi.mock("../../src/spaces/rooms/kick", () => kicks);
+
 import { config } from "../../src/config";
 import { db } from "../../src/db";
 import { consume } from "../../src/spaces/pending";
@@ -646,3 +650,69 @@ describe("spaces plugin: actions", () => {
 function delegationSuspendedNow(s: Awaited<ReturnType<typeof getSpace>>): boolean {
   return s!.accessMode === "owner" && s!.delegatedToolsHash !== spaceContractHash(s!);
 }
+
+describe("spaces plugin: room", () => {
+  it("both tools accept room in their schema", () => {
+    for (const name of ["deploy_space", "update_space"]) {
+      const schema = spacesPlugin.tools.find((t) => t.name === name)!.inputSchema;
+      expect(schema.safeParse({ ...ok, room: true }).success).toBe(true);
+      expect(schema.safeParse({ ...ok, room: "yes" }).success).toBe(false);
+    }
+  });
+
+  it("deploy stores room, a redeploy without it turns it off, and list shows it", async () => {
+    const r = await deploy("u1", { ...ok, room: true });
+    expect(r.room).toBe(true);
+    expect((await getSpace("s1"))!.room).toBe(true);
+    expect((await list("u1", {})).spaces[0].room).toBe(true);
+    await deploy("u1", ok);
+    expect((await getSpace("s1"))!.room).toBe(false);
+    expect((await list("u1", {})).spaces[0].room).toBe(false);
+  });
+
+  it("update toggles room, keeps it when absent, and changes the consent hash", async () => {
+    await deploy("u1", ok);
+    const before = spaceContractHash((await getSpace("s1"))!);
+    const on = await update("u1", { name: "s1", room: true });
+    expect(on.applied.room).toBe(true);
+    const after = (await getSpace("s1"))!;
+    expect(after.room).toBe(true);
+    expect(spaceContractHash(after)).not.toBe(before);
+    await update("u1", { name: "s1", title: "Renamed" });
+    expect((await getSpace("s1"))!.room).toBe(true);
+    await update("u1", { name: "s1", room: false });
+    expect((await getSpace("s1"))!.room).toBe(false);
+    expect(spaceContractHash((await getSpace("s1"))!)).toBe(before);
+  });
+
+  it("turning room on for a delegated Space pauses delegation like a tool change", async () => {
+    await deploy("u1", ok);
+    await setPermission({ userId: "u1", capability: "spaces.delegate_access", effect: "allow", grantedBy: "admin" });
+    const s = (await getSpace("s1"))!;
+    await updateSpaceMeta("s1", "u1", { accessMode: "owner", confirmDelegation: true, expectedToolsHash: toolsHash(s.tools) });
+    const r = await update("u1", { name: "s1", room: true });
+    expect(r.delegation_suspended).toBe(true);
+    const redeploy = await deploy("u1", { ...ok, room: false });
+    expect(redeploy.delegation_suspended).toBeUndefined();
+    const again = await deploy("u1", { ...ok, room: true });
+    expect(again.delegation_suspended).toBe(true);
+  });
+
+  it("deploy, update and delete tell open room streams to recheck", async () => {
+    await deploy("u1", { ...ok, room: true });
+    expect(kicks.kickRoom).toHaveBeenLastCalledWith("s1");
+    kicks.kickRoom.mockClear();
+    await update("u1", { name: "s1", title: "T2" });
+    expect(kicks.kickRoom).toHaveBeenCalledWith("s1");
+    kicks.kickRoom.mockClear();
+    await del("u1", { name: "s1" });
+    expect(kicks.kickRoom).toHaveBeenCalledWith("s1");
+  });
+
+  it("the description says how rooms work and that peer data is untrusted", () => {
+    const d = spacesPlugin.tools.find((t) => t.name === "deploy_space")!.description;
+    expect(d).toContain("workbench.room(namespace)");
+    expect(d).toContain("textContent");
+    for (const code of ["ROOM_NOT_DECLARED", "ROOM_UNAVAILABLE", "ROOM_LIMIT", "ROOM_FULL", "NOT_VISIBLE"]) expect(d).toContain(code);
+  });
+});

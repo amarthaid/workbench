@@ -217,6 +217,7 @@ workbench.route.replace(route): Promise<void>
 workbench.route.title(text): Promise<void>
 workbench.route.onChange(cb: (route: string) => void): () => void
 workbench.route.syncHash(): () => void
+workbench.room(namespace?): Room   // see Live presence and messages
 ```
 
 `tool` is the fully-qualified name (`github_list_prs`) or its bare suffix (`list_prs`). The store is per viewer and per Space: at most 64 KiB per value and 256 KiB in total.
@@ -230,6 +231,53 @@ workbench.route.syncHash(): () => void
 `openLink` asks the portal to open another workbench page (same tab by default) or an outside https link (new tab, only for hosts an admin allowed for links, `LINK_NOT_ALLOWED` for any other). Allowed links open at once. Call it from a click handler: without a recent click the portal shows an **Open link** button instead, and the call resolves `{ opened: false }` if the viewer cancels it. See [Opening links](../integrations/spaces.md#opening-links).
 
 Failures reject with a `WorkbenchError` that has `code`, `message`, `integration` and `tool`, plus `param` and `action` when the error names one. The codes are `TOOL_NOT_DECLARED`, `TOOL_UNAVAILABLE`, `NOT_CONNECTED`, `DENIED`, `INVALID_ARGS`, `EMBED_NOT_ALLOWED`, `LINK_NOT_ALLOWED`, `UPSTREAM_ERROR`, `RATE_LIMITED`, `UNAUTHENTICATED`, `CONSENT_REQUIRED`, `TOO_LARGE` and `TIMEOUT` (no answer within 120 seconds). Actions add `ACTIONS_ONLY`, `ACTION_DENIED`, `INVALID_PARAMS` (the message names the param), `REAUTH_REQUIRED`, `RESULT_SHAPE`, `RESULT_TRUNCATED` and `RESULT_TOO_LARGE`. Show them in the page: `NOT_CONNECTED` in particular is normal for a viewer who has not connected one of the integrations, and the shell already offers them a Connect link.
+
+## Live presence and messages
+
+A Space can show who else has it open right now and let their pages talk: cursors, "Ana is editing this card", a typing indicator, short chat lines. Deploy it with `room: true`. It is part of what viewers approve, so turning it on asks them again.
+
+```ts
+const room = workbench.room(namespace?: string)   // no argument: the whole Space
+room.self          // { conn, peer, name, visible }
+room.count         // viewers here who are hidden
+room.peers         // the latest list, as onPresence gives it
+room.ready         // Promise: resolves to the room once joined, rejects with the join error
+room.onPresence(cb: (peers: { conn, peer, name, owner, self, state }[]) => void): () => void
+room.onMessage(cb: (msg: { from: { conn, peer, name, owner }, data, seq, ts }) => void): () => void
+room.onStatus(cb: (s: { state: "connecting" | "open" | "closed", reason?, gap? }) => void): () => void
+room.setPresence(patch: object | null): Promise<void>
+room.send(data: unknown): Promise<void>
+room.leave(): Promise<void>
+```
+
+- **Presence** is your state as everyone else sees it: any plain JSON object of up to 1 KB. Keys merge at the top level (a nested object is replaced whole), a `null` value removes a key, and `setPresence(null)` clears it. Someone who opens the Space later gets the current presence of everyone at once, so it is the place for a cursor, the field being edited, or a draft.
+- **Messages** are any JSON value of up to 4 KB, sent to everyone else in the room, not back to you. Nothing is stored: a message reaches whoever is connected at that moment. Keep data that must last in an action, and use a message to tell the others to reload.
+- **Namespaces** keep rooms apart inside one Space. A page that shows one Google Drive document at a time joins `workbench.room("gdoc:" + fileId)`, so people on document X never see people on document Z. Up to 4 rooms per tab; `leave()` frees one.
+- **Viewers are hidden until they choose otherwise.** A hidden viewer receives everything, is counted in `room.count`, and cannot `send` or `setPresence` (`NOT_VISIBLE`). The viewer turns on **Visible** in the portal bar above the Space and picks the name others see. The page cannot change it.
+- `from` and the peer list carry the name the viewer chose, an id that is stable for that person in this Space (`peer`), and `owner` for the Space owner. They are set by the server; nothing in `state` or `data` can change them.
+
+```js
+const room = workbench.room("gdoc:" + fileId);
+room.onPresence((peers) => drawCursors(peers.filter((p) => !p.self)));
+room.onMessage(({ from, data }) => {
+  if (data.type === "chat") addLine(from.name, data.text);   // textContent, never innerHTML
+});
+document.addEventListener("pointermove", (e) =>
+  room.setPresence({ cursor: { x: e.clientX / innerWidth, y: e.clientY / innerHeight } }));
+title.addEventListener("focus", () => room.setPresence({ field: "title" }));
+title.addEventListener("input", () => room.setPresence({ draft: title.value.slice(0, 900) }));
+title.addEventListener("blur", async () => {
+  await workbench.action("save_title", { fileId, title: title.value });
+  await room.setPresence({ field: null, draft: null });
+  await room.send({ type: "saved", field: "title" });
+});
+```
+
+Treat everything from other viewers as untrusted input. Any viewer can send any JSON, so render names, messages and presence with `textContent` (never `innerHTML`), and open links only with `workbench.openLink`.
+
+A namespace keeps rooms apart; it does not protect what is in them. Anyone who can open the Space can join a namespace whose name they know. Put content in presence or messages only if everyone who can open the Space may see it.
+
+It is a sense of working together, not a data path: updates are best effort. Under load the server drops old messages rather than queueing them, a reconnect does not replay what was missed (`onStatus` reports `gap: true`), and when rooms are unavailable the rest of the Space keeps working. Room errors: `ROOM_NOT_DECLARED`, `ROOM_UNAVAILABLE`, `ROOM_LIMIT` (a fifth room), `ROOM_FULL` (50 people, or 5 tabs of one person), `NOT_VISIBLE`, `INVALID_DATA`, `TOO_LARGE`, `RATE_LIMITED` (more than 10 messages a second) and `ACCESS_REVOKED`.
 
 ## Example: a PR timeline
 

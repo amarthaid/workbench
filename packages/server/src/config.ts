@@ -303,6 +303,18 @@ export const configSchema = z.object({
     .enum(["true", "false", "1", "0"])
     .default("false")
     .transform((v) => v === "true" || v === "1"),
+  // Space rooms (src/spaces/rooms): live presence and small messages between
+  // viewers of one Space. Redis carries them between processes; unset means
+  // an in-process bus, which is only correct with a single process, so with
+  // CLUSTER_ENABLED and no REDIS_URL rooms answer ROOM_UNAVAILABLE.
+  REDIS_URL: z.string().optional(),
+  // The off switch: false answers ROOM_UNAVAILABLE everywhere; Spaces keep working.
+  ROOMS_ENABLED: z
+    .enum(["true", "false", "1", "0"])
+    .default("true")
+    .transform((v) => v === "true" || v === "1"),
+  // Open room streams one process accepts before refusing new ones.
+  ROOM_MAX_STREAMS: z.coerce.number().int().min(1).max(100000).default(2000),
   // Dedicated scrape credential for GET /metrics (Prometheus process/app
   // metrics, including the full internal route table and tool-execution
   // counters). Unset = the endpoint is closed: metrics were previously

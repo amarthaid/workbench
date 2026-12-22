@@ -53,6 +53,10 @@ export interface Space {
   // the pin cannot be trusted until the owner confirms again; a restart never
   // re-pins it.
   delegateState?: "pinned" | "paused" | null;
+  // Viewers who have the Space open at the same time may share presence and
+  // small messages (src/spaces/rooms). Declared by the deploy, part of the
+  // contract the viewer approves.
+  room: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -96,6 +100,7 @@ interface SpaceRow {
   delegated_tools_hash: string | null;
   delegate_accounts?: string | null;
   delegate_accounts_state?: string | null;
+  room?: boolean | null;
   created_at: number | string;
   updated_at: number | string;
 }
@@ -128,8 +133,12 @@ export function toolsHash(tools: readonly string[]): string {
  * The hash the delegation pin and the consent hash use. A Space without
  * actions hashes exactly as before (toolsHash), so nothing stored changes.
  */
-export function spaceContractHash(space: Pick<Space, "tools" | "actions">): string {
-  return space.actions ? contractHash(space.tools, space.actions) : toolsHash(space.tools);
+export function spaceContractHash(space: Pick<Space, "tools" | "actions"> & { room?: boolean }): string {
+  const base = space.actions ? contractHash(space.tools, space.actions) : toolsHash(space.tools);
+  // A room is part of what a viewer approves (the page can talk to other
+  // viewers), so turning it on changes the hash. Off hashes as before, so
+  // existing consents and delegation pins keep matching.
+  return space.room ? crypto.createHash("sha256").update(JSON.stringify([base, "room"])).digest("hex") : base;
 }
 
 /**
@@ -137,7 +146,9 @@ export function spaceContractHash(space: Pick<Space, "tools" | "actions">): stri
  * viewer to approve, so it needs no consent. A Space whose actions column is
  * corrupt (decoded to {}) is static only when its tool list is empty too.
  */
-export function isStaticSpace(space: Pick<Space, "tools" | "actions">): boolean {
+export function isStaticSpace(space: Pick<Space, "tools" | "actions"> & { room?: boolean }): boolean {
+  // A room Space talks to other viewers, which is something to approve.
+  if (space.room) return false;
   return space.tools.length === 0 && (!space.actions || Object.keys(space.actions).length === 0);
 }
 
@@ -183,13 +194,14 @@ function fromRow(r: SpaceRow): Space {
     delegatedToolsHash: r.delegated_tools_hash ?? null,
     delegateAccounts: decodePins(r.delegate_accounts),
     delegateState: r.delegate_accounts_state === "pinned" || r.delegate_accounts_state === "paused" ? r.delegate_accounts_state : null,
+    room: r.room === true,
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };
 }
 
 const COLUMNS =
-  "name, owner_id, title, description, tools, actions, visibility, access_mode, delegated_tools_hash, created_at, updated_at";
+  "name, owner_id, title, description, tools, actions, visibility, access_mode, delegated_tools_hash, room, created_at, updated_at";
 // What a read selects: COLUMNS plus the pin, which is never part of an insert.
 const SELECT_COLUMNS = `${COLUMNS}, delegate_accounts, delegate_accounts_state`;
 
@@ -230,6 +242,8 @@ export async function upsertSpace(input: {
   // null stores NULL, so a redeploy without actions removes them (and, because
   // the contract hash changes, suspends delegation).
   actions?: Actions | null;
+  // Same redeploy semantics as actions: absent stores false.
+  room?: boolean;
   visibility: Visibility;
   accessMode?: "viewer";
 }): Promise<{ result: "ok" | "taken"; modeReset: boolean }> {
@@ -242,12 +256,13 @@ export async function upsertSpace(input: {
       [input.name]
     );
     const row = await tx.get<{ access_mode: string }>(
-      `INSERT INTO spaces (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'viewer', NULL, ?, ?)
+      `INSERT INTO spaces (${COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, 'viewer', NULL, ?, ?, ?)
        ON CONFLICT (name) DO UPDATE SET
          title = excluded.title,
          description = excluded.description,
          tools = excluded.tools,
          actions = excluded.actions,
+         room = excluded.room,
          visibility = excluded.visibility,
          access_mode = CASE WHEN ? = 1 THEN 'viewer' ELSE spaces.access_mode END,
          delegated_tools_hash = CASE WHEN ? = 1 THEN NULL ELSE spaces.delegated_tools_hash END,
@@ -265,6 +280,7 @@ export async function upsertSpace(input: {
         JSON.stringify(normalizeTools(input.tools)),
         encodeActions(input.actions),
         input.visibility,
+        input.room === true,
         t, // created_at
         t, // updated_at
         // ON CONFLICT: the same flag for access_mode, then delegated_tools_hash
@@ -287,6 +303,8 @@ export interface SpaceMetaPatch {
   tools?: readonly string[];
   // undefined keeps the stored actions; null removes them.
   actions?: Actions | null;
+  // undefined keeps the stored flag.
+  room?: boolean;
   visibility?: Visibility;
   accessMode?: AccessMode;
   // With accessMode "owner": record the tool list as the confirmed one (turn
@@ -306,7 +324,7 @@ export type SpaceMetaResult = { space: Space; modeReset: boolean } | "tools_chan
 export type SpaceMetaSnapshot = Pick<
   SpaceRow,
   "title" | "description" | "tools" | "actions" | "visibility" | "access_mode" | "delegated_tools_hash"
-> & { delegate_accounts?: string | null; delegate_accounts_state?: string | null };
+> & { delegate_accounts?: string | null; delegate_accounts_state?: string | null; room?: boolean | null };
 
 /**
  * Apply a partial metadata change as `ownerId`. Unset fields keep their value.
@@ -338,6 +356,7 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
     description: patch.description === undefined ? cur.description : patch.description,
     tools: patch.tools ? normalizeTools(patch.tools) : cur.tools,
     actions: patch.actions === undefined ? cur.actions : patch.actions,
+    room: patch.room ?? cur.room,
     visibility: patch.visibility ?? cur.visibility,
     updatedAt: cur.updatedAt,
   };
@@ -384,10 +403,10 @@ export async function updateSpaceMeta(name: string, ownerId: string, patch: Spac
  */
 export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnapshot): Promise<boolean> {
   const { changes } = await db.run(
-    `UPDATE spaces SET title = ?, description = ?, tools = ?, actions = ?, visibility = ?, access_mode = ?, delegated_tools_hash = ?,
+    `UPDATE spaces SET title = ?, description = ?, tools = ?, actions = ?, room = ?, visibility = ?, access_mode = ?, delegated_tools_hash = ?,
        delegate_accounts = ?, delegate_accounts_state = ?, updated_at = ?
      WHERE name = ? AND owner_id = ?
-       AND title = ? AND COALESCE(description, '') = ? AND tools = ? AND COALESCE(actions, '') = ? AND visibility = ?
+       AND title = ? AND COALESCE(description, '') = ? AND tools = ? AND COALESCE(actions, '') = ? AND room = ? AND visibility = ?
        AND access_mode = ? AND COALESCE(delegated_tools_hash, '') = ? AND COALESCE(delegate_accounts, '') = ?
        AND COALESCE(delegate_accounts_state, '') = ?`,
     [
@@ -396,6 +415,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       next.description,
       JSON.stringify(next.tools),
       encodeActions(next.actions),
+      next.room === true,
       next.visibility,
       next.accessMode,
       next.delegatedToolsHash,
@@ -409,6 +429,7 @@ export async function writeSpaceMetaIfUnchanged(next: Space, read: SpaceMetaSnap
       read.description ?? "",
       read.tools,
       read.actions ?? "",
+      read.room === true,
       read.visibility,
       read.access_mode ?? "viewer",
       read.delegated_tools_hash ?? "",
@@ -443,7 +464,7 @@ export async function countDelegatedSpaces(ownerId: string): Promise<number> {
 
 export async function listAllSpaces(): Promise<Array<Space & { ownerEmail: string | null }>> {
   const rows = await db.all<SpaceRow & { owner_email: string | null }>(
-    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.actions, s.visibility, s.access_mode, s.delegated_tools_hash, s.delegate_accounts, s.delegate_accounts_state,
+    `SELECT s.name, s.owner_id, s.title, s.description, s.tools, s.actions, s.room, s.visibility, s.access_mode, s.delegated_tools_hash, s.delegate_accounts, s.delegate_accounts_state,
             s.created_at, s.updated_at,
             u.email AS owner_email
        FROM spaces s LEFT JOIN users u ON u.id = s.owner_id

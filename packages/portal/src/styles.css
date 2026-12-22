@@ -1786,6 +1786,33 @@ button.wb-app-cell-link:focus-visible { outline: none; }
   white-space: nowrap;
 }
 
+/* Live presence in a Space (rooms): who is here, and the viewer's own Visible switch. */
+.room-presence { display: flex; align-items: center; gap: var(--s-8); min-width: 0; }
+.room-presence-people { display: flex; align-items: center; gap: var(--s-4); min-width: 0; overflow: hidden; }
+.room-avatar {
+  width: 24px; height: 24px; flex: none; border-radius: 50%;
+  display: grid; place-items: center;
+  background: var(--surface-2, var(--surface)); color: var(--text-2);
+  border: 1px solid var(--border-strong); font-size: 11px; font-weight: 600;
+}
+.room-avatar-self { border-color: var(--ok); color: var(--ok); }
+.room-avatar-owner { border-color: var(--warn); }
+.room-presence-hidden { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.room-presence-off { color: var(--text-3); font-size: 12px; white-space: nowrap; }
+.room-presence-btn {
+  font: inherit; font-size: 12px; min-height: 28px; padding: 0 var(--s-8);
+  border-radius: var(--radius); border: 1px solid var(--border-strong);
+  background: var(--surface); color: var(--text-2); cursor: pointer; white-space: nowrap;
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+}
+.room-presence-btn:focus-visible { outline: 2px solid var(--focus, var(--ok)); outline-offset: 2px; }
+.room-presence-on { color: var(--ok); border-color: var(--ok); }
+.room-presence-form { display: flex; align-items: center; gap: var(--s-4); }
+.room-presence-form input {
+  font: inherit; font-size: 14px; width: 150px; min-height: 28px; padding: 0 var(--s-8);
+  border-radius: var(--radius); border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
+}
+
 .space-menu { position: relative; }
 .space-menu-list {
   position: absolute;
