@@ -66,7 +66,12 @@ async function open(s: SpaceDetail = space(), stale: SpaceDetail = s) {
   vi.mocked(fetchSpace).mockResolvedValue(s);
   render(<SharingModal open space={stale} onClose={onClose} onSaved={onSaved} />);
   await screen.findByText("Who can open this Space");
-  return screen.getByRole("dialog");
+  // The form's Modal focuses its panel from a passive effect once the fetch
+  // lands. On a slow runner that can run after a test has moved focus (say to
+  // a tab), pulling it back to the panel. Wait for it before handing over.
+  const dialog = screen.getByRole("dialog");
+  await waitFor(() => expect(dialog).toHaveFocus());
+  return dialog;
 }
 
 const primary = (root: HTMLElement = screen.getByRole("dialog")) =>
