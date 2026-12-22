@@ -22,9 +22,13 @@ import {
   type SpaceSharing,
   type SpaceTool,
   fetchSpaceEmbedOrigins,
+  openRoomStream,
+  postRoomOps,
 } from "../spaces-api";
 import { createSpaceBridge, runsAsOwner, type ConfirmRequest, type SpaceBridge } from "../spaces/bridge";
 import { routeFromHash, routeToHash, type LinkTarget } from "../spaces/links";
+import { createRoomClient, type Peer, type RoomClient } from "../spaces/room-client";
+import { RoomPresence, loadRoomIdentity, presenceSummary, saveRoomIdentity, type PresenceSummary, type RoomIdentity } from "../spaces/RoomPresence";
 import { LinkPromptModal, type LinkPrompt } from "../spaces/LinkPromptModal";
 import { RunsAsLines } from "../spaces/RunsAs";
 import { SpaceCapabilities } from "../spaces/ActionList";
@@ -249,6 +253,29 @@ function SpaceRunner({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Live presence: the viewer's choice (hidden unless they chose otherwise),
+  // what the shell shows of who is here, and why rooms are off if they are.
+  const [roomIdentity, setRoomIdentity] = useState<RoomIdentity>(() => loadRoomIdentity(space.name));
+  const roomIdentityRef = useRef(roomIdentity);
+  roomIdentityRef.current = roomIdentity;
+  const [roomSummary, setRoomSummary] = useState<PresenceSummary>({ people: [], hidden: 0 });
+  const [roomOff, setRoomOff] = useState<string | null>(null);
+  const roomRef = useRef<RoomClient | null>(null);
+
+  const changeRoomIdentity = useCallback((next: RoomIdentity) => {
+    // Stored first: the client reads it when a stream (re)opens.
+    saveRoomIdentity(spaceRef.current.name, next);
+    roomIdentityRef.current = next;
+    setRoomIdentity(next);
+    roomRef.current
+      ?.setVisibility(next.visible, next.name)
+      // The server may number a name another visible viewer already uses.
+      .then((r) => {
+        if (next.visible && r.name && r.name !== next.name) setRoomIdentity({ visible: true, name: r.name });
+      })
+      .catch(() => {});
+  }, []);
+
   // The bridge reads these through refs so it is created once per mount.
   const spaceRef = useRef(space);
   spaceRef.current = space;
@@ -269,9 +296,45 @@ function SpaceRunner({
     const trustedOrigins = () =>
       queryClient.fetchQuery({ queryKey: ["space-embed-origins"], queryFn: fetchSpaceEmbedOrigins, staleTime: 60_000 });
     const titleBefore = document.title;
+    // One room client per open, created only for a Space that declares rooms.
+    // It opens nothing until the page joins a room.
+    let room: RoomClient | null = null;
+    const roomsByNs = new Map<string, { peers: Peer[]; count: number }>();
+    const showRooms = () => setRoomSummary(presenceSummary(roomsByNs, room?.currentConn() ?? null));
+    if (spaceRef.current.room) {
+      const client = createRoomClient({
+        spaceName: name,
+        fetchStream: (query, signal) => openRoomStream(name, query, signal),
+        postOps: (conn, ops) => postRoomOps(name, conn, ops),
+        identity: () => roomIdentityRef.current,
+        onEvent: (ns, event) => bridgeRef.current?.roomEvent(ns, event),
+        onPeers: (ns, peers, count) => {
+          roomsByNs.set(ns, { peers, count });
+          showRooms();
+        },
+        onClosed: (reason) => {
+          roomsByNs.clear();
+          showRooms();
+          setRoomOff(reason);
+        },
+      });
+      // The bridge calls leave; the strip must forget that room too.
+      room = {
+        ...client,
+        leave: async (ns) => {
+          await client.leave(ns);
+          roomsByNs.delete(ns);
+          showRooms();
+        },
+      };
+      roomRef.current = room;
+    }
+    const onTabVisibility = () => room?.visibilityChanged();
+    document.addEventListener("visibilitychange", onTabVisibility);
     const bridge = createSpaceBridge({
       frame,
       getSpace: () => spaceRef.current,
+      room: () => room,
       api: {
         call: (body) => callSpaceTool(name, body),
         action: (body) => callSpaceAction(name, body),
@@ -372,6 +435,9 @@ function SpaceRunner({
       window.removeEventListener("hashchange", onAddress);
       bridge.dispose();
       bridgeRef.current = null;
+      document.removeEventListener("visibilitychange", onTabVisibility);
+      room?.dispose();
+      roomRef.current = null;
       document.title = titleBefore;
       pendingRef.current?.resolve(false);
       pendingRef.current = null;
@@ -417,6 +483,9 @@ function SpaceRunner({
           <span className="space-bar-owner">by {space.ownerEmail}</span>
         </div>
         <div className="space-bar-right">
+          {space.room && (
+            <RoomPresence summary={roomSummary} identity={roomIdentity} onChange={changeRoomIdentity} unavailable={roomOff} />
+          )}
           {runsAsOwner(space) ? (
             <span className="space-bar-as space-bar-as-delegated" title={`Tools run with ${space.ownerEmail}'s access`}>
               Using {space.ownerEmail}'s delegated access

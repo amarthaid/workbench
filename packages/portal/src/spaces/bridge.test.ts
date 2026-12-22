@@ -989,8 +989,9 @@ describe("room", () => {
       setVisibility: vi.fn(async () => ({ name: null })),
       visibilityChanged: vi.fn(),
       dispose: vi.fn(),
+      currentConn: () => "c_1",
       ...over,
-    };
+    } as RoomClient;
     return client;
   }
 

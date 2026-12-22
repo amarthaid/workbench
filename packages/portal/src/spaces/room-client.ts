@@ -93,6 +93,8 @@ export interface RoomClient {
   /** Call on document visibilitychange. */
   visibilityChanged(): void;
   dispose(): void;
+  /** This tab's conn while a stream is open, else null. */
+  currentConn(): string | null;
 }
 
 export const ROOM_FLUSH_MS = 100;
@@ -896,5 +898,8 @@ export function createRoomClient(opts: RoomClientOptions): RoomClient {
     held.clear();
   }
 
-  return { join, leave, setPresence, send, setVisibility, visibilityChanged, dispose };
+  // The shell marks its own entry in the presence strip with this.
+  const currentConn = () => conn;
+
+  return { join, leave, setPresence, send, setVisibility, visibilityChanged, dispose, currentConn };
 }
