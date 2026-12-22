@@ -15,7 +15,7 @@ import { isUserDisabled } from "../../auth/user-status";
 import { trackLongLived } from "../../shutdown";
 import type { Viewer } from "../access";
 import type { Space } from "../store";
-import { roomsUsable } from "./bus";
+import { roomsUsableNow } from "./bus";
 import { getRoomHub, type ConnRecord, type RoomHub } from "./hub";
 import { MAX_BODY_BYTES, MAX_OPS, OpContext, runOps } from "./ops";
 import { checkDisplayName, newConnId, peerId } from "./protocol";
@@ -90,7 +90,7 @@ export function registerRoomRoutes(scope: FastifyInstance, deps: RoomRouteDeps):
     async (request, reply) => {
       const hub = hubOf();
       const viewer = deps.viewerOf(request);
-      const usable = roomsUsable(hub.bus);
+      const usable = await roomsUsableNow(hub.bus);
       if (!usable.ok) return refuse(reply, unavailable(usable.reason));
       const space = await deps.openable(request.params.name, viewer);
       if (!space) return refuse(reply, NOT_FOUND);
@@ -206,7 +206,7 @@ export function registerRoomRoutes(scope: FastifyInstance, deps: RoomRouteDeps):
     async (request, reply) => {
       const hub = hubOf();
       const userId = deps.viewerOf(request).userId;
-      const usable = roomsUsable(hub.bus);
+      const usable = await roomsUsableNow(hub.bus);
       if (!usable.ok) return refuse(reply, unavailable(usable.reason));
       const body = request.body as { conn?: unknown; ops?: unknown } | null;
       if (!body || typeof body !== "object" || typeof body.conn !== "string" || !Array.isArray(body.ops)) {
