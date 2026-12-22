@@ -63,6 +63,26 @@ export async function ensureIndex(userId: string): Promise<IndexedTool[]> {
   return run;
 }
 
+/**
+ * The cached index without waiting for discovery, for listings that only need
+ * a tool count (the portal Apps page). The cache is per process with a short
+ * TTL, so with several pods most page loads would otherwise wait on a live
+ * tools/list against every custom server. Returns the cached tools whatever
+ * their age, and null when this process never indexed the user; a missing or
+ * stale entry starts one background discovery (shared with ensureIndex through
+ * the single-flight map) so the next load has it.
+ */
+export async function peekIndex(userId: string): Promise<IndexedTool[] | null> {
+  if (!(await can(userId, "custom_apps.create"))) return [];
+  const cached = cache.get(userId);
+  if (!cached || Date.now() - cached.at >= TTL_MS) {
+    // ensureIndex re-reads the permission; one extra read is the price of
+    // reusing its single-flight instead of duplicating it here.
+    ensureIndex(userId).catch(() => {});
+  }
+  return cached ? cached.tools : null;
+}
+
 async function discover(userId: string): Promise<IndexedTool[]> {
   // Never throw — executeSingle's contract is "never throws", and a DB hiccup
   // here would otherwise propagate up through getToolForUser. Degrade to "no

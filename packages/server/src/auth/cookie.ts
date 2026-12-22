@@ -348,3 +348,15 @@ export async function hasValidCookies(userId: string, integration: string, sel?:
   if (!data || isCookieExpired(data)) return false;
   return !(await getReconnectState(userId, integration, sel)).deadAt;
 }
+
+/**
+ * hasValidCookies for each of the given connection rows, keyed by row id. The
+ * one rule for "connected" of a cookie account everywhere it is shown (the
+ * Apps list, the accounts route, list_integrations): a row merely holding a
+ * jar is not connected, because a tool call on it answers NOT_CONNECTED once
+ * every cookie expired or reconnect gave up.
+ */
+export async function validCookieRows(userId: string, integration: string, ids: number[]): Promise<Map<number, boolean>> {
+  const valid = await Promise.all(ids.map((id) => hasValidCookies(userId, integration, { connectionId: id })));
+  return new Map(ids.map((id, i) => [id, valid[i]]));
+}

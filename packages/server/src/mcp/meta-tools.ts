@@ -15,7 +15,7 @@ import { getCustomApp, listCustomApps, integrationKey, isCustomAppConnected } fr
 import { resolveAuthHeaders, upstreamAuthHint, redactHeaderValues } from "../custom-apps/auth";
 import { callRemoteTool } from "../custom-apps/client";
 import { getUserById } from "../auth/users";
-import { hasValidCookies } from "../auth/cookie";
+import { hasValidCookies, validCookieRows } from "../auth/cookie";
 import { ensureCookieSession } from "../auth/reconnect/runner";
 import { withSpan } from "../telemetry/tracing";
 import { toolExecutionsTotal, toolExecutionDuration } from "../telemetry/metrics";
@@ -1120,10 +1120,14 @@ export const metaTools = [
       const integrations = registry.listIntegrations();
       const items = await Promise.all(
         integrations.map(async (i) => {
-          const rows =
+          const listed =
             config.MULTI_ACCOUNT_ENABLED && i.auth.type !== "none" && i.multiAccount !== false
               ? await listAccounts(ctx.userId, i.name)
               : [];
+          // listAccounts counts any stored jar as connected; a cookie account is
+          // connected only while its jar is usable (the rule tool calls apply).
+          const valid = i.auth.type === "cookie" && listed.length > 0 ? await validCookieRows(ctx.userId, i.name, listed.map((r) => r.id)) : null;
+          const rows = valid ? listed.map((r) => ({ ...r, connected: valid.get(r.id) ?? false })) : listed;
           return {
             name: i.name,
             ...(i.displayName ? { displayName: agentLabel(i.displayName) } : {}),
@@ -1132,7 +1136,7 @@ export const metaTools = [
               i.auth.type === "none"
                 ? true
                 : i.auth.type === "cookie"
-                  ? (await hasValidCookies(ctx.userId, i.name)) || rows.some((r) => r.connected)
+                  ? rows.some((r) => r.connected) || (await hasValidCookies(ctx.userId, i.name))
                   : !!(await getToken(ctx.userId, i.name)) || rows.some((r) => r.connected),
             // Only past one account: a single account looks exactly as before.
             ...(rows.length >= 2

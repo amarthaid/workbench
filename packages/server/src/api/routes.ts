@@ -34,7 +34,7 @@ import {
   storeCookies,
   clearReconnectFailure,
   getCookies,
-  hasValidCookies,
+  validCookieRows,
   deleteCookies,
   resetBrowserProfile,
   cookieRowId,
@@ -77,7 +77,7 @@ import {
   handleCustomAppCallback,
 } from "../custom-apps/oauth";
 import { normalizeBaseUrl } from "../custom-apps/ssrf";
-import { invalidateIndex, ensureIndex } from "../custom-apps/index";
+import { invalidateIndex, ensureIndex, peekIndex } from "../custom-apps/index";
 import { can } from "../permissions/store";
 import { evictSession } from "../custom-apps/client";
 import { pauseSpacesPinnedTo } from "../spaces/pins";
@@ -594,9 +594,11 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
 
     // Custom apps (per-user external MCP servers) sit beside native apps in
     // the same list — distinguished by `custom: true`. Their tool count comes
-    // from the cached per-user index (live discovery, single-flighted).
+    // from this process's cached index, never from a live discovery: the cache
+    // is per process, so behind several pods most loads would wait seconds on
+    // tools/list. Unknown (null) until a discovery here has finished.
     const customApps = await listCustomApps(user.userId);
-    const customIndex = await ensureIndex(user.userId);
+    const customIndex = customApps.length > 0 ? await peekIndex(user.userId) : [];
     return {
       integrations: [
         ...registry.listIntegrations().map((i) => ({
@@ -620,7 +622,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
           authType: isHeadersApp(c) ? ("apikey" as const) : ("oauth2" as const),
           headerNames: isHeadersApp(c) ? (c.headers ?? []).map((h) => h.name) : undefined,
           custom: true,
-          toolCount: customIndex.filter((t) => t.appId === c.id).length,
+          toolCount: customIndex ? customIndex.filter((t) => t.appId === c.id).length : null,
           configured: true,
         })),
       ],
@@ -1225,8 +1227,8 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     const integrations = registry.listIntegrations();
     // Accounts per integration, additive: one account (or none) is 0 or 1 and
     // nothing else about an entry changes.
-    const accountRows = await db.all<{ integration: string; label: string | null; account: string; is_default: unknown }>(
-      "SELECT integration, label, account, is_default FROM connections WHERE user_id = ? ORDER BY is_default DESC, id ASC",
+    const accountRows = await db.all<{ id: number; integration: string; label: string | null; account: string; is_default: unknown }>(
+      "SELECT id, integration, label, account, is_default FROM connections WHERE user_id = ? ORDER BY is_default DESC, id ASC",
       [user.userId]
     );
     const byIntegration = new Map<string, typeof accountRows>();
@@ -1234,6 +1236,9 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     const connections = await Promise.all(
       integrations.map(async (i) => {
         const rows = byIntegration.get(i.name) ?? [];
+        // No row means nothing to look up: most of the ~35 integrations are
+        // unconnected, and each lookup is several queries plus a decrypt.
+        if (rows.length === 0) return { name: i.name, connected: i.auth.type === "none", accounts: 0 };
         const isDef = (v: unknown) => v === true || v === 1;
         const def = rows.find((r) => isDef(r.is_default));
         return {
@@ -1242,7 +1247,8 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
             i.auth.type === "none"
               ? true
               : i.auth.type === "cookie"
-                ? await hasValidCookies(user.userId, i.name)
+                ? // Any account with a usable jar, as list_integrations counts it.
+                  [...(await validCookieRows(user.userId, i.name, rows.map((r) => r.id))).values()].some(Boolean)
                 : // With several accounts and no default, getToken has no single answer: any account counts.
                   !!(await getToken(user.userId, i.name)) || (config.MULTI_ACCOUNT_ENABLED && rows.length > 1),
           autoReconnect: i.auth.type === "cookie" ? await autoReconnectStatus(user.userId, i.name) : undefined,
@@ -1285,6 +1291,9 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     const accounts = await listAccounts(userId, integration);
     const auth = registry.getIntegration(integration)?.auth;
     if (auth?.type !== "cookie") return { accounts: accounts.map(accountView) };
+    // listAccounts counts any stored jar as connected; for cookies the truth is
+    // whether the jar is still usable, the same rule the Apps list uses.
+    const valid = await validCookieRows(userId, integration, accounts.map((a) => a.id));
     // A cookie integration with an instance: each account's host, so the
     // portal can tell which instances already have an account (and show it on
     // the row). With a reconnect recipe: each account's own auto-reconnect
@@ -1301,6 +1310,7 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
       accounts: await Promise.all(
         accounts.map(async (a) => ({
           ...accountView(a),
+          connected: valid.get(a.id) ?? false,
           ...(auth.instance ? { instanceHost: hostOf.get(a.id) ?? null } : {}),
           ...(recipe
             ? { autoReconnect: reconnectView(recipe, await getReconnectState(userId, integration, { connectionId: a.id })) }

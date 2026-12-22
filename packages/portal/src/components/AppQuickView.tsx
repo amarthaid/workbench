@@ -60,9 +60,11 @@ export function AppQuickView({ integration: i, connected, accounts, busy, onConn
           <div className="space-detail-facts-line app-quick-facts">
             {i.authType && <span className="space-detail-fact">{i.authType === "none" ? "no sign-in" : i.authType}</span>}
             {!i.custom && <span className="space-detail-fact">v{i.version}</span>}
-            <span className="space-detail-fact">
-              {i.toolCount} {i.toolCount === 1 ? "tool" : "tools"}
-            </span>
+            {i.toolCount !== null && (
+              <span className="space-detail-fact">
+                {i.toolCount} {i.toolCount === 1 ? "tool" : "tools"}
+              </span>
+            )}
             {accounts !== undefined && accounts >= 2 && <span className="space-detail-fact">{accounts} accounts</span>}
           </div>
           {i.description && <p className="app-quick-desc">{i.description}</p>}
