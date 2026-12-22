@@ -12,6 +12,7 @@ import { getSpace, isValidSpaceName, spaceDir, touchSpace, walkFiles } from "./s
 import { sigExpiresAt, verifySig } from "./sig";
 import { realpathInside, sendFile, withTrailingSlash } from "../static/send-file";
 import { SDK_SOURCE } from "./sdk";
+import { withWebRtcGuard } from "./webrtc-guard";
 
 /** Strong ETag of the SDK text: it changes exactly when a deploy changes the SDK. */
 const SDK_ETAG = `"${crypto.createHash("sha256").update(SDK_SOURCE).digest("hex").slice(0, 32)}"`;
@@ -289,6 +290,25 @@ export async function registerSpaceRoutes(app: FastifyInstance): Promise<void> {
     // no-store until sendFile decides on 200, 206 or 304: a 404 or 416 must
     // not be cached.
     setSpaceHeaders(reply);
+    // HTML is the document that runs author script, so it carries the WebRTC
+    // guard ahead of it. Always a whole 200: HTML is no-store, so ranges and
+    // validators buy nothing, and they would describe the file, not the bytes sent.
+    if (type.startsWith("text/html")) {
+      let html: Buffer;
+      try {
+        // O_NOFOLLOW, as in sendFile: `real` was checked, a symlink now means the tree changed.
+        const fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+        try {
+          html = fs.readFileSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+      } catch {
+        return notFound(reply);
+      }
+      reply.header("content-type", type);
+      return reply.send(withWebRtcGuard(html));
+    }
     return sendFile(req, reply, real, { contentType: type, cacheControl: spaceCacheControl(type, sig) }) ?? notFound(reply);
   });
 }
