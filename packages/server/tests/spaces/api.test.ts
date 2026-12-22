@@ -1486,7 +1486,10 @@ describe("POST /api/spaces/:name/call, delegated", () => {
     expect(over.json()).toMatchObject({ code: "RATE_LIMITED", retryAfterMs: 200 });
     // Rate limiting is the one refusal not audited: it is what bounds the log.
     expect(await executeRows()).toEqual([]);
-  });
+    // 300 delegated calls against the real database, each writing an audit
+    // row: about 5 s on a loaded CI runner, the default per-test timeout. It
+    // failed the v0.38.0-rc.3 release run that way, so it gets its own budget.
+  }, 30_000);
 
   it("a delegated viewer's own 429 writes no audit row", async () => {
     const t = 8_000_000;
