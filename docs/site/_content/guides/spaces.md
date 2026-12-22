@@ -241,6 +241,7 @@ const room = workbench.room(namespace?: string)   // no argument: the whole Spac
 room.self          // { conn, peer, name, visible }
 room.count         // viewers here who are hidden
 room.peers         // the latest list, as onPresence gives it
+room.ready         // Promise: resolves to the room once joined, rejects with the join error
 room.onPresence(cb: (peers: { conn, peer, name, owner, self, state }[]) => void): () => void
 room.onMessage(cb: (msg: { from: { conn, peer, name, owner }, data, seq, ts }) => void): () => void
 room.onStatus(cb: (s: { state: "connecting" | "open" | "closed", reason?, gap? }) => void): () => void
